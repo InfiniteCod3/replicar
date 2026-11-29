@@ -22,7 +22,7 @@ fn invalid(why: String) -> Error {
     Error::Resimulation(format!("cannot restore the state: {why}"))
 }
 
-fn phys(body: &Body) -> PhysState {
+pub(crate) fn phys(body: &Body) -> PhysState {
     PhysState {
         pos: Vec3A::from(body.position),
         rot_mat: Mat3A::from_quat(Quat::from_array(body.rotation).normalize()),
@@ -31,7 +31,7 @@ fn phys(body: &Body) -> PhysState {
     }
 }
 
-fn controls(c: &Controls) -> CarControls {
+pub(crate) fn controls(c: &Controls) -> CarControls {
     CarControls {
         throttle: c.throttle,
         steer: c.steer,
@@ -48,7 +48,7 @@ fn controls(c: &Controls) -> CarControls {
 /// wheels go in through `set_contact_flags` (a touching wheel gets placeholder ray-hit fields), the previous
 /// controls through `set_prev_controls`, and the world-contact normal, which has no setter, through the state's
 /// serde form (ROCKETSIM_NOTES.md, "The car's contact cache has no full setter").
-fn car_state(car: &Car) -> Result<CarState, Error> {
+pub(crate) fn car_state(car: &Car) -> Result<CarState, Error> {
     let i = &car.internals;
     // Fields the file does not store (`jump_hold_broken`, `bump_cooldown_victim`, and any a later RocketSim
     // release adds) keep their defaults. (A struct literal cannot fill the private cache.)

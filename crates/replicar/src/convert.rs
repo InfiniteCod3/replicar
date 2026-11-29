@@ -336,6 +336,59 @@ fn run(
     let mut frames = rows.frames;
     crate::holds::apply(&mut frames, &rows.jump_ticks);
     crate::resets::backdate(&mut frames, simulation.diagnostics.flip_resets_observed > 0);
+    // REPLICAR_NO_REFINE: for measuring the pass against the conversion without it.
+    if matches!(rate, RowRate::Ticks(1)) && std::env::var_os("REPLICAR_NO_REFINE").is_none() {
+        let hitboxes: Vec<_> = simulation.players.iter().map(|p| p.hitbox).collect();
+        // The passes take turns: a press and a change of the driving controls are placed against the update ticks,
+        // and an update against the controls. REPLICAR_NO_PRESSES: the update pass alone, once.
+        // REPLICAR_NO_CHANGES: without the pass for the driving controls.
+        let with_presses = std::env::var_os("REPLICAR_NO_PRESSES").is_none();
+        let (mut seen_presses, mut seen_updates) =
+            (crate::refine::Seen::new(), crate::refine::Seen::new());
+        let mut seen_changes = crate::refine::Seen::new();
+        let mut ws = crate::refine::Workspace::new(&hitboxes, frames.len());
+        let mut changes = crate::refine::Changes::default();
+        let mut presses = crate::refine::Presses::default();
+        let mut refined = crate::refine::Refined::default();
+        for round in 0..if with_presses { REFINE_ROUNDS } else { 1 } {
+            if with_presses {
+                let placed = crate::refine::place_presses(
+                    &mut frames,
+                    &hitboxes,
+                    &mut seen_presses,
+                    &mut ws,
+                );
+                presses.moved += placed.moved;
+                if round == 0 {
+                    presses = placed;
+                }
+            }
+            let placed =
+                crate::refine::place_updates(&mut frames, &hitboxes, &mut seen_updates, &mut ws);
+            refined.moved += placed.moved;
+            if round == 0 {
+                refined = placed;
+            }
+            if with_presses && std::env::var_os("REPLICAR_NO_CHANGES").is_none() {
+                let placed = crate::refine::place_changes(
+                    &mut frames,
+                    &hitboxes,
+                    &mut seen_changes,
+                    &mut ws,
+                );
+                changes.searched = changes.searched.max(placed.searched);
+                changes.moved += placed.moved;
+            }
+        }
+        if with_presses {
+            presses.moved +=
+                crate::refine::place_presses(&mut frames, &hitboxes, &mut seen_presses, &mut ws)
+                    .moved;
+        }
+        if std::env::var_os("REPLICAR_REFINE_LOG").is_some() {
+            eprintln!("REFINE {refined:?} {presses:?} {changes:?}");
+        }
+    }
     fill_pings(network, &simulation, &mut frames);
     fill_stats(network, &simulation, &mut frames);
     let mut header = header(
@@ -809,6 +862,10 @@ pub(crate) fn car(c: &CarState) -> Car {
         },
     }
 }
+
+/// Rounds of the press pass and the update pass (`refine`). After the first, a pass searches only where rows
+/// changed, so the later rounds are cheap.
+const REFINE_ROUNDS: usize = 5;
 
 /// The `state` group: the simulation's state, each player's car status.
 fn state(simulated: &SimulatedFrame) -> State {

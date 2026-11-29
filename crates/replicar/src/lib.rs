@@ -20,6 +20,7 @@ mod holds;
 pub mod infer;
 mod meshes;
 mod network_columns;
+mod refine;
 mod resets;
 mod resimulate;
 pub mod restore;
