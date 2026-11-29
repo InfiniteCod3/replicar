@@ -157,6 +157,38 @@ fn actor_id(id: boxcars::ActorId) -> ActorId {
 }
 
 impl NetworkBody {
+    /// Whether `body` repeats the already-stored rigid body bit-for-bit while moving (`|v| > 10 UU/s`).
+    /// UE3 replay keyframes re-emit actors' cached prior state for timeline scrubbing, so an unchanged moving
+    /// rigid body on a keyframe is a snapshot repeat rather than a new server physics update.
+    fn is_moving_duplicate(&self, body: &RigidBody) -> bool {
+        let Some(vel) = body.linear_velocity else {
+            return false;
+        };
+        let vel_arr = vector(vel);
+        let speed_sq = vel_arr[0] * vel_arr[0] + vel_arr[1] * vel_arr[1] + vel_arr[2] * vel_arr[2];
+        if !speed_sq.is_finite() || speed_sq <= 100.0 {
+            return false;
+        }
+        let r = body.rotation;
+        self.position
+            .as_ref()
+            .is_some_and(|p| p.value == vector(body.location))
+            && self
+                .rotation
+                .as_ref()
+                .is_some_and(|q| q.value == [r.x, r.y, r.z, r.w])
+            && self
+                .sleeping
+                .as_ref()
+                .is_some_and(|s| s.value == body.sleeping)
+            && self
+                .linear_velocity
+                .as_ref()
+                .is_some_and(|v| v.value == vel_arr)
+            && self.angular_velocity_raw.as_ref().map(|w| w.value)
+                == body.angular_velocity.map(vector)
+    }
+
     fn update(&mut self, body: &RigidBody, frame: FrameIndex) {
         self.position = Some(NetworkValue::replay(vector(body.location), frame));
         let r = body.rotation;
@@ -346,7 +378,9 @@ impl Tracker {
         }
     }
 
-    /// The second pass over a frame's updates: the values themselves.
+    /// The second pass over a frame's updates: the values themselves. On a UE3 replay keyframe
+    /// (`is_keyframe`), unchanged cached properties re-emitted for seeking do not advance their update frame.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn observe(
         &mut self,
         actor: ActorId,
@@ -354,6 +388,7 @@ impl Tracker {
         attribute: &Attribute,
         state_names: &[String],
         frame: FrameIndex,
+        is_keyframe: bool,
         reports: &mut FrameReports,
     ) {
         let FrameReports {
@@ -365,13 +400,16 @@ impl Tracker {
                 if let Attribute::RigidBody(body) = attribute {
                     match self.actors.get(&actor).map(|a| &a.kind) {
                         Some(ActorKind::Car) => {
-                            if let Some(car) = self.cars.get_mut(&actor) {
+                            if let Some(car) = self.cars.get_mut(&actor)
+                                && !(is_keyframe && car.body.is_moving_duplicate(body))
+                            {
                                 car.body.update(body, frame);
                             }
                         }
                         Some(ActorKind::Ball) => {
                             if let Some((ball, state)) = self.ball.as_mut()
                                 && *ball == actor
+                                && !(is_keyframe && state.is_moving_duplicate(body))
                             {
                                 state.update(body, frame);
                             }
@@ -382,22 +420,43 @@ impl Tracker {
             }
             THROTTLE => {
                 if let (Some(car), Attribute::Byte(raw)) = (self.cars.get_mut(&actor), attribute) {
-                    car.inputs.throttle = Some(NetworkValue::replay(control_axis(*raw), frame));
+                    let value = control_axis(*raw);
+                    if !(is_keyframe
+                        && car
+                            .inputs
+                            .throttle
+                            .as_ref()
+                            .is_some_and(|v| v.value == value))
+                    {
+                        car.inputs.throttle = Some(NetworkValue::replay(value, frame));
+                    }
                 }
             }
             STEER => {
                 if let (Some(car), Attribute::Byte(raw)) = (self.cars.get_mut(&actor), attribute) {
-                    car.inputs.steer = Some(NetworkValue::replay(control_axis(*raw), frame));
+                    let value = control_axis(*raw);
+                    if !(is_keyframe && car.inputs.steer.as_ref().is_some_and(|v| v.value == value))
+                    {
+                        car.inputs.steer = Some(NetworkValue::replay(value, frame));
+                    }
                 }
             }
             HANDBRAKE => {
                 if let (Some(car), Attribute::Boolean(on)) = (self.cars.get_mut(&actor), attribute)
+                    && !(is_keyframe
+                        && car
+                            .inputs
+                            .handbrake
+                            .as_ref()
+                            .is_some_and(|v| v.value == *on))
                 {
                     car.inputs.handbrake = Some(NetworkValue::replay(*on, frame));
                 }
             }
             BOOST_AMOUNT => {
-                if let (Some(car), Attribute::Byte(raw)) = (self.component_car(actor), attribute) {
+                if let (Some(car), Attribute::Byte(raw)) = (self.component_car(actor), attribute)
+                    && !(is_keyframe && car.boost_raw.as_ref().is_some_and(|v| v.value == *raw))
+                {
                     car.boost_raw = Some(NetworkValue::replay(*raw, frame));
                     car.boost = Some(NetworkValue::replay(boost_amount(*raw), frame));
                 }
@@ -405,6 +464,11 @@ impl Tracker {
             BOOST => {
                 if let (Some(car), Attribute::ReplicatedBoost(boost)) =
                     (self.component_car(actor), attribute)
+                    && !(is_keyframe
+                        && car
+                            .boost_raw
+                            .as_ref()
+                            .is_some_and(|v| v.value == boost.boost_amount))
                 {
                     car.boost_raw = Some(NetworkValue::replay(boost.boost_amount, frame));
                     car.boost = Some(NetworkValue::replay(
@@ -426,15 +490,25 @@ impl Tracker {
                         Component::Dodge => &mut car.inputs.dodge_active_raw,
                         Component::FlipCar => &mut car.inputs.flip_car_active_raw,
                     };
-                    *counter = Some(NetworkValue::replay(*raw, frame));
+                    if !(is_keyframe && counter.as_ref().is_some_and(|v| v.value == *raw)) {
+                        *counter = Some(NetworkValue::replay(*raw, frame));
+                    }
                 }
             }
             DODGE_TORQUE => {
                 if let (Some(car), Attribute::Location(torque)) =
                     (self.component_car(actor), attribute)
                 {
-                    car.inputs.dodge_torque_raw =
-                        Some(NetworkValue::replay(vector(*torque), frame));
+                    let value = vector(*torque);
+                    if !(is_keyframe
+                        && car
+                            .inputs
+                            .dodge_torque_raw
+                            .as_ref()
+                            .is_some_and(|v| v.value == value))
+                    {
+                        car.inputs.dodge_torque_raw = Some(NetworkValue::replay(value, frame));
+                    }
                 }
             }
             TEAM_SCORE => {
@@ -877,6 +951,7 @@ mod tests {
             &attribute,
             &[],
             FrameIndex(0),
+            false,
             &mut reports,
         );
         reports.events
@@ -1048,6 +1123,7 @@ mod tests {
                 }),
                 &[],
                 FrameIndex(0),
+                false,
                 &mut reports,
             );
             reports.pad_records[0].repeat
@@ -1081,6 +1157,7 @@ mod tests {
                 &attribute,
                 &[],
                 FrameIndex(frame),
+                false,
                 &mut FrameReports::default(),
             );
         };
@@ -1101,5 +1178,313 @@ mod tests {
         ping(&mut tracker, 15, Attribute::Byte(0), 5);
         let later = tracker.snapshot(FrameIndex(6), 0.0, 0.0, FrameReports::default());
         assert_eq!(ping_of(&later, 15), Some((0, FrameIndex(5))));
+    }
+
+    /// On UE3 replay keyframes, exact duplicates of moving rigid bodies, boost, action counters, and controls
+    /// keep their prior update frame; genuinely changed values, stationary bodies, and non-keyframe frames
+    /// advance their frame normally.
+    #[test]
+    fn keyframe_exact_duplicates_do_not_restamp_frames() {
+        let mut tracker = Tracker::default();
+        tracker.announce(
+            ActorId(1),
+            "Archetypes.Car.Car_Default",
+            FrameIndex(0),
+            &no_trajectory(),
+        );
+        tracker.announce(
+            ActorId(2),
+            "Archetypes.Ball.Ball_Default",
+            FrameIndex(0),
+            &no_trajectory(),
+        );
+        tracker.announce(
+            ActorId(10),
+            "TAGame.CarComponent_Boost_TA",
+            FrameIndex(0),
+            &no_trajectory(),
+        );
+        tracker.announce(
+            ActorId(11),
+            "TAGame.CarComponent_Dodge_TA",
+            FrameIndex(0),
+            &no_trajectory(),
+        );
+        for comp in [10, 11] {
+            tracker.link(
+                ActorId(comp),
+                COMPONENT_VEHICLE,
+                &Attribute::ActiveActor(boxcars::ActiveActor {
+                    active: true,
+                    actor: boxcars::ActorId(1),
+                }),
+                FrameIndex(0),
+            );
+        }
+
+        let make_rb = |x: f32, vx: f32| {
+            Attribute::RigidBody(RigidBody {
+                sleeping: false,
+                location: Vector3f {
+                    x,
+                    y: 100.0,
+                    z: 200.0,
+                },
+                rotation: boxcars::Quaternion {
+                    x: 0.0,
+                    y: 0.0,
+                    z: 0.0,
+                    w: 1.0,
+                },
+                linear_velocity: Some(Vector3f {
+                    x: vx,
+                    y: 0.0,
+                    z: 0.0,
+                }),
+                angular_velocity: Some(Vector3f {
+                    x: 0.0,
+                    y: 1.0,
+                    z: 0.0,
+                }),
+            })
+        };
+        let send =
+            |tracker: &mut Tracker, actor: i32, prop: &str, attr: Attribute, fr: u32, kf: bool| {
+                tracker.observe(
+                    ActorId(actor),
+                    prop,
+                    &attr,
+                    &[],
+                    FrameIndex(fr),
+                    kf,
+                    &mut FrameReports::default(),
+                );
+            };
+
+        // Initial updates on a keyframe (frame 0) are stored normally.
+        send(&mut tracker, 1, RIGID_BODY, make_rb(500.0, 1000.0), 0, true);
+        send(&mut tracker, 2, RIGID_BODY, make_rb(0.0, 500.0), 0, true);
+        send(
+            &mut tracker,
+            10,
+            BOOST_AMOUNT,
+            Attribute::Byte(200),
+            0,
+            true,
+        );
+        send(
+            &mut tracker,
+            10,
+            COMPONENT_ACTIVE,
+            Attribute::Byte(5),
+            0,
+            true,
+        );
+        send(
+            &mut tracker,
+            11,
+            COMPONENT_ACTIVE,
+            Attribute::Byte(3),
+            0,
+            true,
+        );
+        send(&mut tracker, 1, THROTTLE, Attribute::Byte(255), 0, true);
+        send(
+            &mut tracker,
+            11,
+            DODGE_TORQUE,
+            Attribute::Location(Vector3f {
+                x: 0.0,
+                y: 2.24,
+                z: 0.0,
+            }),
+            0,
+            true,
+        );
+        assert_eq!(
+            tracker.cars[&ActorId(1)]
+                .body
+                .position
+                .as_ref()
+                .unwrap()
+                .frame,
+            FrameIndex(0)
+        );
+
+        // Frame 10 (non-keyframe): real updates advance frames.
+        send(
+            &mut tracker,
+            1,
+            RIGID_BODY,
+            make_rb(600.0, 1000.0),
+            10,
+            false,
+        );
+        send(&mut tracker, 2, RIGID_BODY, make_rb(50.0, 500.0), 10, false);
+        send(
+            &mut tracker,
+            10,
+            BOOST_AMOUNT,
+            Attribute::Byte(180),
+            10,
+            false,
+        );
+        send(
+            &mut tracker,
+            10,
+            COMPONENT_ACTIVE,
+            Attribute::Byte(7),
+            10,
+            false,
+        );
+        send(
+            &mut tracker,
+            11,
+            COMPONENT_ACTIVE,
+            Attribute::Byte(5),
+            10,
+            false,
+        );
+        send(&mut tracker, 1, THROTTLE, Attribute::Byte(200), 10, false);
+
+        // Frame 15 (keyframe): exact duplicates do NOT advance frames.
+        send(
+            &mut tracker,
+            1,
+            RIGID_BODY,
+            make_rb(600.0, 1000.0),
+            15,
+            true,
+        );
+        send(&mut tracker, 2, RIGID_BODY, make_rb(50.0, 500.0), 15, true);
+        send(
+            &mut tracker,
+            10,
+            BOOST_AMOUNT,
+            Attribute::Byte(180),
+            15,
+            true,
+        );
+        send(
+            &mut tracker,
+            10,
+            COMPONENT_ACTIVE,
+            Attribute::Byte(7),
+            15,
+            true,
+        );
+        send(
+            &mut tracker,
+            11,
+            COMPONENT_ACTIVE,
+            Attribute::Byte(5),
+            15,
+            true,
+        );
+        send(&mut tracker, 1, THROTTLE, Attribute::Byte(200), 15, true);
+        send(
+            &mut tracker,
+            11,
+            DODGE_TORQUE,
+            Attribute::Location(Vector3f {
+                x: 0.0,
+                y: 2.24,
+                z: 0.0,
+            }),
+            15,
+            true,
+        );
+        let car = &tracker.cars[&ActorId(1)];
+        assert_eq!(car.body.position.as_ref().unwrap().frame, FrameIndex(10));
+        assert_eq!(
+            tracker
+                .ball
+                .as_ref()
+                .unwrap()
+                .1
+                .position
+                .as_ref()
+                .unwrap()
+                .frame,
+            FrameIndex(10)
+        );
+        assert_eq!(car.boost.as_ref().unwrap().frame, FrameIndex(10));
+        assert_eq!(car.boost_raw.as_ref().unwrap().frame, FrameIndex(10));
+        assert_eq!(
+            car.inputs.boost_active_raw.as_ref().unwrap().frame,
+            FrameIndex(10)
+        );
+        assert_eq!(
+            car.inputs.dodge_active_raw.as_ref().unwrap().frame,
+            FrameIndex(10)
+        );
+        assert_eq!(car.inputs.throttle.as_ref().unwrap().frame, FrameIndex(10));
+        assert_eq!(
+            car.inputs.dodge_torque_raw.as_ref().unwrap().frame,
+            FrameIndex(0)
+        );
+
+        // Frame 16 (non-keyframe): even an identical moving rigid body still advances frame.
+        send(
+            &mut tracker,
+            1,
+            RIGID_BODY,
+            make_rb(600.0, 1000.0),
+            16,
+            false,
+        );
+        assert_eq!(
+            tracker.cars[&ActorId(1)]
+                .body
+                .position
+                .as_ref()
+                .unwrap()
+                .frame,
+            FrameIndex(16)
+        );
+
+        // Frame 20 (keyframe): genuinely changed values DO advance frames.
+        send(
+            &mut tracker,
+            1,
+            RIGID_BODY,
+            make_rb(700.0, 1000.0),
+            20,
+            true,
+        );
+        send(
+            &mut tracker,
+            10,
+            BOOST_AMOUNT,
+            Attribute::Byte(150),
+            20,
+            true,
+        );
+        assert_eq!(
+            tracker.cars[&ActorId(1)]
+                .body
+                .position
+                .as_ref()
+                .unwrap()
+                .frame,
+            FrameIndex(20)
+        );
+        assert_eq!(
+            tracker.cars[&ActorId(1)].boost.as_ref().unwrap().frame,
+            FrameIndex(20)
+        );
+
+        // Stationary car (|v| <= 10) on a keyframe keeps updating normally.
+        send(&mut tracker, 1, RIGID_BODY, make_rb(700.0, 0.0), 25, false);
+        send(&mut tracker, 1, RIGID_BODY, make_rb(700.0, 0.0), 30, true);
+        assert_eq!(
+            tracker.cars[&ActorId(1)]
+                .body
+                .position
+                .as_ref()
+                .unwrap()
+                .frame,
+            FrameIndex(30)
+        );
     }
 }

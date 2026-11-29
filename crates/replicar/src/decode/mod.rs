@@ -6,6 +6,8 @@ mod attributes;
 mod network;
 mod tracker;
 
+use std::collections::HashSet;
+
 use boxcars::{HeaderProp, Replay};
 use replicar_format::FrameIndex;
 
@@ -30,10 +32,16 @@ pub fn decode(replay: &Replay) -> Result<NetworkReplay, Error> {
             .and_then(|index| replay.objects.get(index))
             .map(String::as_str)
     };
+    let keyframes: HashSet<usize> = replay
+        .keyframes
+        .iter()
+        .map(|kf| kf.frame as usize)
+        .collect();
     let mut tracker = tracker::Tracker::default();
     let mut decoded = Vec::with_capacity(frames.len());
     let mut previous_time: Option<f32> = None;
     for (index, frame) in frames.iter().enumerate() {
+        let is_keyframe = keyframes.contains(&index);
         let index = FrameIndex(index as u32);
         if previous_time.is_some_and(|previous| frame.time < previous) {
             tracker.diagnostics.non_monotonic_frame_times += 1;
@@ -72,6 +80,7 @@ pub fn decode(replay: &Replay) -> Result<NetworkReplay, Error> {
                     &update.attribute,
                     &replay.names,
                     index,
+                    is_keyframe,
                     &mut reports,
                 );
             }
