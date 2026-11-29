@@ -28,6 +28,8 @@ pub struct Updates {
     pub car_seconds_since_update: Vec<Option<f32>>,
     pub ball_ticks_since_update: Option<u32>,
     pub car_ticks_since_update: Vec<Option<u32>>,
+    /// Per player: the replay tick this frame's update of the car was applied at, inferred or not.
+    pub car_applied_tick: Vec<Option<i64>>,
 }
 
 /// The update tick of an applied update, or `None` when it was not inferred.
@@ -90,6 +92,7 @@ impl UpdateTracker {
         let mut car_updated = Vec::with_capacity(players);
         let mut car_seconds_since_update = Vec::with_capacity(players);
         let mut car_ticks_since_update = Vec::with_capacity(players);
+        let mut car_applied_tick = vec![None; players];
         for (player, car) in player_cars.into_iter().enumerate() {
             let Some(car) = car else {
                 car_updated.push(None);
@@ -108,6 +111,7 @@ impl UpdateTracker {
                     .iter()
                     .find(|a| a.car == Some(car.life.actor));
                 self.cars[player] = Some((car.life, update_tick(replay_tick, applied)));
+                car_applied_tick[player] = applied.map(|a| replay_tick as i64 - a.ticks as i64);
             }
             car_updated.push(Some(updated));
             car_seconds_since_update.push(
@@ -126,6 +130,7 @@ impl UpdateTracker {
             car_seconds_since_update,
             ball_ticks_since_update: ticks_since(self.ball.flatten()),
             car_ticks_since_update,
+            car_applied_tick,
         }
     }
 }

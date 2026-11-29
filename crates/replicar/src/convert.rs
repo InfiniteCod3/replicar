@@ -335,6 +335,7 @@ fn run(
     )?;
     let mut frames = rows.frames;
     crate::holds::apply(&mut frames, &rows.jump_ticks);
+    crate::resets::backdate(&mut frames, simulation.diagnostics.flip_resets_observed > 0);
     fill_pings(network, &simulation, &mut frames);
     fill_stats(network, &simulation, &mut frames);
     let mut header = header(
@@ -467,8 +468,14 @@ impl<'a> Rows<'a> {
             seconds_until_segment_end: s.future_seconds_until_segment_end,
         });
         let mut frame_updates = frame_updates;
+        let applied_ticks: Vec<Option<u32>> = updates
+            .car_applied_tick
+            .iter()
+            .map(|t| t.and_then(|t| u32::try_from(t).ok()))
+            .collect();
         self.push_ticks(
             simulated,
+            &applied_ticks,
             network_frame.time,
             segment.map(|s| s.segment),
             &frame_state,
@@ -493,9 +500,11 @@ impl<'a> Rows<'a> {
     /// The rows of the ticks stepped before `simulated`'s own tick, and the previous row's controls: those its
     /// next step applied, known only now. A tick's updates are those of this frame applied at or before it (their
     /// update ticks), its game values the previous row's (what was known then), and it has no records.
+    #[allow(clippy::too_many_arguments)]
     fn push_ticks(
         &mut self,
         simulated: &SimulatedFrame,
+        applied_ticks: &[Option<u32>],
         frame_time: f32,
         segment: Option<u32>,
         frame_state: &State,
@@ -584,9 +593,17 @@ impl<'a> Rows<'a> {
                         .as_ref()
                         .and_then(|u| u.car_update_tick.get(p).copied().flatten())
                 };
+                // An update whose tick was not inferred has no update tick, and is on the row it was applied at.
+                let shown = frame_updates.car_updated[p] == Some(true)
+                    && applied_ticks
+                        .get(p)
+                        .copied()
+                        .flatten()
+                        .or(own)
+                        .is_some_and(|u| u <= tick);
                 updates.car_updated[p] =
-                    frame_updates.car_updated[p].map(|_| applied && !cars_placed[p]);
-                cars_placed[p] |= applied;
+                    frame_updates.car_updated[p].map(|_| shown && !cars_placed[p]);
+                cars_placed[p] |= shown;
                 updates.car_ticks_since_update[p] =
                     updates.car_update_tick[p].map(|u| tick.saturating_sub(u));
             }
@@ -651,6 +668,23 @@ fn set_controls(state: &mut State, record: &TickRecord) {
     for (p, car) in record.cars.iter().enumerate() {
         if let Some(Some(row)) = state.cars.get_mut(p) {
             row.controls = controls(&car.controls);
+            // If `infer_flip_resets` cleared jump/flip flags right before stepping the first tick of
+            // the new interval (at the same `sim_tick` as `previous`), propagate the cleared flags
+            // so `previous` is consistent with the press and `resets::backdate` can see the reset.
+            if !row.internals.is_on_ground
+                && !car.is_on_ground()
+                && !car.has_jumped
+                && !car.has_double_jumped
+                && !car.has_flipped
+                && (row.internals.has_jumped
+                    || row.internals.has_double_jumped
+                    || row.internals.has_flipped)
+            {
+                row.internals.has_jumped = false;
+                row.internals.has_double_jumped = false;
+                row.internals.has_flipped = false;
+                row.internals.air_time_since_jump = 0.0;
+            }
         }
         if let Some(sources) = record.control_sources.get(p) {
             if let Some(air) = state.air_controls_source.get_mut(p) {
@@ -717,7 +751,7 @@ fn quaternion(rotation: Mat3A) -> [f32; 4] {
     q.to_array()
 }
 
-fn body(phys: &PhysState) -> Body {
+pub(crate) fn body(phys: &PhysState) -> Body {
     Body {
         position: phys.pos.to_array(),
         velocity: phys.vel.to_array(),
@@ -739,7 +773,7 @@ fn controls(c: &CarControls) -> Controls {
     }
 }
 
-fn car(c: &CarState) -> Car {
+pub(crate) fn car(c: &CarState) -> Car {
     Car {
         body: body(&c.phys),
         boost: c.boost,
