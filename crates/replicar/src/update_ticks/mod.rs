@@ -42,6 +42,21 @@ pub struct UpdateTicks {
     pub car_runs: Vec<CarRun>,
     /// The run (index in `car_runs`) of each car update that belongs to one.
     pub car_run_of: BTreeMap<(CarLife, FrameIndex), usize>,
+    /// The ball's runs of chained updates, ordered by frame. Contact alignment may move whole runs.
+    pub ball_runs: Vec<BallRun>,
+    /// The run (index in `ball_runs`) of each ball update that belongs to one.
+    pub ball_run_of: Vec<Option<usize>>,
+}
+
+/// One run of the ball's chained updates on the integer tick timeline.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BallRun {
+    /// (frame, K): the update's server tick is `start + K` on the replay tick scale.
+    pub entries: Vec<(FrameIndex, i64)>,
+    /// The feasible starts, and the one chosen.
+    pub lo: i64,
+    pub hi: i64,
+    pub start: i64,
 }
 
 /// One run of a car's chained updates on the integer tick timeline.
@@ -80,6 +95,7 @@ pub fn lag_free(network: &NetworkReplay) -> UpdateTicks {
     let frames = &network.frames;
     let mut ticks = UpdateTicks {
         ball: vec![None; frames.len()],
+        ball_run_of: vec![None; frames.len()],
         car_median: vec![None; frames.len()],
         ..UpdateTicks::default()
     };
@@ -153,6 +169,25 @@ pub fn infer_bridged(
     withheld: Withheld,
     bridges: &BTreeMap<(CarLife, usize, usize), i64>,
 ) -> UpdateTicks {
+    infer_with_bridges(
+        network,
+        loadout_hitboxes,
+        withheld,
+        bridges,
+        &BTreeMap::new(),
+    )
+}
+
+/// As `infer_bridged`, also accepting exact ball intervals (first update's frame, second's) from a ball-only
+/// RocketSim rollout (`crate::bridge`) for bounces, slow motion, and multi-frame gaps.
+#[must_use]
+pub(crate) fn infer_with_bridges(
+    network: &NetworkReplay,
+    loadout_hitboxes: bool,
+    withheld: Withheld,
+    bridges: &BTreeMap<(CarLife, usize, usize), i64>,
+    ball_bridges: &BTreeMap<(usize, usize), i64>,
+) -> UpdateTicks {
     let frames = &network.frames;
     let active = |f: usize| {
         frames[f]
@@ -186,16 +221,26 @@ pub fn infer_bridged(
         |a, b| {
             // The implied interval is a displacement along the mean velocity: exact for constant
             // acceleration and biased only at second order in the turn angle, so smooth motion (rolling and
-            // low bounces included) is usable, sharp changes (hits, bounces) are not.
+            // low bounces included) is usable, sharp changes (hits, bounces) are not. Tick-based span keeps
+            // high-FPS replays (e.g. 120 Hz where ball updates arrive every 2-6 frames) from shattering.
             let (na, nb) = (norm(a.vel), norm(b.vel));
             bridge_ok(a.frame, b.frame)
-                && b.frame - a.frame <= 2
+                && timeline.tick(b.frame) - timeline.tick(a.frame) <= 12
                 && na.min(nb) > 300.0
                 && cosine(a.vel, b.vel) >= 0.97
                 && (na - nb).abs() <= 0.25 * na.max(nb)
         },
         |a, b, d_lo, d_hi| {
-            if !(bridge_ok(a.frame, b.frame) && b.frame - a.frame <= 3) {
+            if !bridge_ok(a.frame, b.frame) {
+                return None;
+            }
+            if let Some(&d) = ball_bridges.get(&(a.frame, b.frame))
+                && d >= d_lo.max(1)
+                && d <= d_hi
+            {
+                return Some(d);
+            }
+            if timeline.tick(b.frame) - timeline.tick(a.frame) > 16 {
                 return None;
             }
             let (d, ticks_after_a, ball_pos) = ball_hit_interval_ticks(a, b, d_lo, d_hi)?;
@@ -265,7 +310,7 @@ pub fn infer_bridged(
             |a, b| {
                 let (na, nb) = (norm(a.vel), norm(b.vel));
                 bridge_ok(a.frame, b.frame)
-                    && b.frame - a.frame <= 8
+                    && timeline.tick(b.frame) - timeline.tick(a.frame) <= 32
                     && na.min(nb) > 350.0
                     && cosine(a.vel, b.vel) >= 0.95
                     && (na - nb).abs() <= 0.4 * na.max(nb)
@@ -319,6 +364,7 @@ pub fn infer_bridged(
 
     let mut ticks = UpdateTicks {
         ball: vec![None; frames.len()],
+        ball_run_of: vec![None; frames.len()],
         car_median: vec![None; frames.len()],
         ball_car_offset: offset,
         bridged_hits: ball_hits.len(),
@@ -327,11 +373,23 @@ pub fn infer_bridged(
     let before_frame =
         |frame: usize, server_tick: i64| (timeline.tick(frame) - server_tick).max(0) as u32;
     for (run, owned) in ball_runs.iter().zip(&ball_owned) {
+        let index = ticks.ball_runs.len();
         for (&(frame, k), &own) in run.entries.iter().zip(owned) {
             if own {
                 ticks.ball[frame] = Some(before_frame(frame, run.start + k));
+                ticks.ball_run_of[frame] = Some(index);
             }
         }
+        ticks.ball_runs.push(BallRun {
+            entries: run
+                .entries
+                .iter()
+                .map(|&(f, k)| (FrameIndex(f as u32), k))
+                .collect(),
+            lo: run.lo,
+            hi: run.hi,
+            start: run.start,
+        });
     }
     let mut per_frame: Vec<Vec<u32>> = vec![Vec::new(); frames.len()];
     for ((life, run), owned) in car_runs.iter().zip(&car_owned) {
@@ -434,5 +492,30 @@ mod tests {
         let ticks = infer(&network, true, Withheld(Some(&withheld)));
         assert!(ticks.ball[5].is_none());
         assert!(ticks.ball[4].is_some() && ticks.ball[6].is_some());
+    }
+
+    /// High-FPS replays (e.g. 120 Hz, 1 tick per frame) where body updates arrive every 4 frames still chain
+    /// cleanly using tick-based spans rather than 30 Hz frame-count limits.
+    #[test]
+    fn high_fps_updates_chain_across_multi_frame_gaps() {
+        let mut frames = Vec::new();
+        for f in 0..40usize {
+            let mut fr = frame(f as u32, f as f32 / 120.0, 1.0 / 120.0);
+            if f % 4 == 0 {
+                let lag = (f / 4) % 2;
+                let server_tick = (f - lag) as f32;
+                let pos = [
+                    VELOCITY[0] * server_tick / 120.0,
+                    VELOCITY[1] * server_tick / 120.0,
+                    400.0,
+                ];
+                fr.ball = Some(moving_body(f as u32, pos, VELOCITY));
+            }
+            frames.push(fr);
+        }
+        let ticks = infer(&replay(frames), true, Withheld::default());
+        for f in (0..40).step_by(4) {
+            assert_eq!(ticks.ball[f], Some(((f / 4) % 2) as u32), "frame {f}");
+        }
     }
 }
