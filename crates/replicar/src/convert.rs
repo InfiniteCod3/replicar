@@ -385,8 +385,14 @@ fn run(
                 crate::refine::place_presses(&mut frames, &hitboxes, &mut seen_presses, &mut ws)
                     .moved;
         }
+        let teams: Vec<_> = simulation.players.iter().map(|p| p.team).collect();
+        let contact_refined = if std::env::var_os("REPLICAR_NO_CONTACT_REFINE").is_none() {
+            crate::contact_refine::refine_contacts(&mut frames, &hitboxes, &teams)
+        } else {
+            crate::contact_refine::ContactRefined::default()
+        };
         if std::env::var_os("REPLICAR_REFINE_LOG").is_some() {
-            eprintln!("REFINE {refined:?} {presses:?} {changes:?}");
+            eprintln!("REFINE {refined:?} {presses:?} {changes:?} {contact_refined:?}");
         }
     }
     fill_pings(network, &simulation, &mut frames);
