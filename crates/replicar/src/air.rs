@@ -88,8 +88,50 @@ pub fn pitch_lock_ticks(flip_time: f32) -> u32 {
         .max(0.0) as u32
 }
 
+#[inline]
+fn fly_step_tick(rot: &mut Mat3A, omega: &mut Vec3A, controls: AirControls, locked: &mut u32) {
+    const TICK: f32 = 1.0 / 120.0;
+    let speed = omega.length();
+    if speed > MAX_ANGULAR_SPEED {
+        *omega *= MAX_ANGULAR_SPEED / speed;
+    }
+    let mut controls = AirControls {
+        pitch: controls.pitch.clamp(-1.0, 1.0),
+        yaw: controls.yaw.clamp(-1.0, 1.0),
+        roll: controls.roll.clamp(-1.0, 1.0),
+    };
+    let any = controls.pitch != 0.0 || controls.yaw != 0.0 || controls.roll != 0.0;
+    if *locked > 0 {
+        *locked -= 1;
+        controls.pitch = 0.0;
+    }
+    let dir_pitch = -rot.y_axis;
+    let dir_yaw = rot.z_axis;
+    let dir_roll = -rot.x_axis;
+    let torque = if any {
+        dir_pitch * (controls.pitch * TORQUE_PITCH)
+            + dir_yaw * (controls.yaw * TORQUE_YAW)
+            + dir_roll * (controls.roll * TORQUE_ROLL)
+    } else {
+        Vec3A::ZERO
+    };
+    let damping = dir_pitch
+        * (dir_pitch.dot(*omega) * DAMPING_PITCH * (1.0 - controls.pitch.abs()))
+        + dir_yaw * (dir_yaw.dot(*omega) * DAMPING_YAW * (1.0 - controls.yaw.abs()))
+        + dir_roll * (dir_roll.dot(*omega) * DAMPING_ROLL);
+    *omega += (torque - damping) * TICK;
+    let step = *omega * TICK;
+    if step.length_squared() > 0.0 {
+        *rot = Mat3A::from_quat(Quat::from_scaled_axis(step.into())) * *rot;
+    }
+}
+
 /// `fly` with the pitch locked for the first `pitch_lock` ticks (`pitch_lock_ticks`): no pitch torque, and the
 /// pitch damped in full whatever the pitch input, as RocketSim does then.
+///
+/// Matches RocketSim's `step_tick` order: `omega` is capped to `MAX_ANGULAR_SPEED` at the start of each tick,
+/// torque and damping are added, and `rot` is integrated with the resulting (unclamped) `omega`; the returned
+/// `omega` is capped to `MAX_ANGULAR_SPEED` (matching server updates).
 #[must_use]
 pub fn fly_locked(
     rot_start: Mat3A,
@@ -97,43 +139,131 @@ pub fn fly_locked(
     segments: &[(AirControls, u32)],
     pitch_lock: u32,
 ) -> (Mat3A, Vec3A) {
-    const TICK: f32 = 1.0 / 120.0;
     let (mut rot, mut omega) = (rot_start, ang_vel_start);
     let mut locked = pitch_lock;
     for &(controls, ticks) in segments {
         for _ in 0..ticks {
-            let mut controls = controls;
-            let any = controls.pitch != 0.0 || controls.yaw != 0.0 || controls.roll != 0.0;
-            if locked > 0 {
-                locked -= 1;
-                controls.pitch = 0.0;
-            }
-            let dir_pitch = -rot.y_axis;
-            let dir_yaw = rot.z_axis;
-            let dir_roll = -rot.x_axis;
-            let torque = if any {
-                dir_pitch * (controls.pitch * TORQUE_PITCH)
-                    + dir_yaw * (controls.yaw * TORQUE_YAW)
-                    + dir_roll * (controls.roll * TORQUE_ROLL)
-            } else {
-                Vec3A::ZERO
-            };
-            let damping = dir_pitch
-                * (dir_pitch.dot(omega) * DAMPING_PITCH * (1.0 - controls.pitch.abs()))
-                + dir_yaw * (dir_yaw.dot(omega) * DAMPING_YAW * (1.0 - controls.yaw.abs()))
-                + dir_roll * (dir_roll.dot(omega) * DAMPING_ROLL);
-            omega += (torque - damping) * TICK;
+            fly_step_tick(&mut rot, &mut omega, controls, &mut locked);
+        }
+    }
+    let speed = omega.length();
+    if speed > MAX_ANGULAR_SPEED {
+        omega *= MAX_ANGULAR_SPEED / speed;
+    }
+    (rot, omega)
+}
+
+/// Tick-start `(forward, up)` axes (`(rot.x_axis, rot.z_axis)`) along `fly_locked`, matching the directions
+/// RocketSim applies boost, air throttle, and jump acceleration along on each tick.
+#[must_use]
+pub(crate) fn fly_locked_axes(
+    rot_start: Mat3A,
+    ang_vel_start: Vec3A,
+    segments: &[(AirControls, u32)],
+    pitch_lock: u32,
+) -> Vec<(Vec3A, Vec3A)> {
+    let total: usize = segments.iter().map(|&(_, n)| n as usize).sum();
+    let mut axes = Vec::with_capacity(total);
+    let (mut rot, mut omega) = (rot_start, ang_vel_start);
+    let mut locked = pitch_lock;
+    for &(controls, ticks) in segments {
+        for _ in 0..ticks {
+            axes.push((rot.x_axis, rot.z_axis));
+            fly_step_tick(&mut rot, &mut omega, controls, &mut locked);
+        }
+    }
+    axes
+}
+
+/// Flip state needed by `fly_flip_axes` to mirror RocketSim's airborne flip torque, pitch cancel, and
+/// post-flip pitch lock without stepping an `Arena`.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct FlipKinematics {
+    pub is_flipping: bool,
+    pub has_flipped: bool,
+    pub flip_time: f32,
+    pub flip_rel_torque: Vec3A,
+}
+
+/// Tick-start `(forward, up)` axes for an airborne flipping (or post-flip) car under RocketSim 0.3.7's flip
+/// torque, one-sided pitch cancel, and air-control torque/damping.
+#[must_use]
+pub(crate) fn fly_flip_axes(
+    rot_start: Mat3A,
+    ang_vel_start: Vec3A,
+    segments: &[(AirControls, u32)],
+    mut flip: FlipKinematics,
+) -> Vec<(Vec3A, Vec3A)> {
+    use rocketsim::consts::{TICK_TIME, car::flip as flip_consts};
+    let total: usize = segments.iter().map(|&(_, n)| n as usize).sum();
+    let mut axes = Vec::with_capacity(total);
+    let (mut rot, mut omega) = (rot_start, ang_vel_start);
+    for &(controls, ticks) in segments {
+        for _ in 0..ticks {
+            axes.push((rot.x_axis, rot.z_axis));
             let speed = omega.length();
             if speed > MAX_ANGULAR_SPEED {
                 omega *= MAX_ANGULAR_SPEED / speed;
             }
-            let step = omega * TICK;
+            let prev_is_flipping = flip.is_flipping;
+            let prev_flip_time = flip.flip_time;
+            if flip.is_flipping {
+                let still = flip.has_flipped && flip.flip_time < flip_consts::TORQUE_TIME;
+                flip.is_flipping = still;
+                flip.flip_time = if still {
+                    flip.flip_time + TICK_TIME
+                } else {
+                    TICK_TIME
+                };
+            } else {
+                flip.flip_time += TICK_TIME;
+            }
+            let pitch = controls.pitch.clamp(-1.0, 1.0);
+            let yaw = controls.yaw.clamp(-1.0, 1.0);
+            let roll = controls.roll.clamp(-1.0, 1.0);
+            let omega_start = omega;
+            let (forward_dir, right_dir, up_dir) = (rot.x_axis, rot.y_axis, rot.z_axis);
+            if flip.is_flipping && flip.flip_rel_torque != Vec3A::ZERO {
+                let mut pitch_scale = 1.0;
+                if flip.flip_rel_torque.y != 0.0
+                    && pitch != 0.0
+                    && flip.flip_rel_torque.y.signum() == pitch.signum()
+                    && prev_flip_time >= flip_consts::PITCH_CANCEL_GATE_MIN_TIME
+                {
+                    pitch_scale = 1.0 - pitch.abs();
+                }
+                let tx = (flip.flip_rel_torque.x * flip_consts::TORQUE.x).round_ties_even();
+                let ty = (flip.flip_rel_torque.y * flip_consts::TORQUE.y).round_ties_even()
+                    * pitch_scale;
+                omega += (right_dir * ty + forward_dir * tx) * TICK_TIME;
+            }
+            let any = pitch != 0.0 || yaw != 0.0 || roll != 0.0;
+            let pitch_locked = prev_is_flipping
+                || flip.is_flipping
+                || prev_flip_time < flip_consts::PITCHLOCK_EXTRA_TIME;
+            let eff_pitch = if pitch_locked { 0.0 } else { pitch };
+            let dir_pitch = -right_dir;
+            let dir_yaw = up_dir;
+            let dir_roll = -forward_dir;
+            let torque = if any {
+                dir_pitch * (eff_pitch * TORQUE_PITCH)
+                    + dir_yaw * (yaw * TORQUE_YAW)
+                    + dir_roll * (roll * TORQUE_ROLL)
+            } else {
+                Vec3A::ZERO
+            };
+            let damping = dir_pitch
+                * (dir_pitch.dot(omega_start) * DAMPING_PITCH * (1.0 - eff_pitch.abs()))
+                + dir_yaw * (dir_yaw.dot(omega_start) * DAMPING_YAW * (1.0 - yaw.abs()))
+                + dir_roll * (dir_roll.dot(omega_start) * DAMPING_ROLL);
+            omega += (torque - damping) * TICK_TIME;
+            let step = omega * TICK_TIME;
             if step.length_squared() > 0.0 {
                 rot = Mat3A::from_quat(Quat::from_scaled_axis(step.into())) * rot;
             }
         }
     }
-    (rot, omega)
+    axes
 }
 
 /// Constant controls over `ticks` that carry `ang_vel_start` to `ang_vel_end`: the analytic inverse, refined
@@ -251,18 +381,19 @@ pub fn past_controls(
     if dt.is_nan() || dt <= 0.0 {
         return None;
     }
+    let mut prev_dodge: Option<u8> = None;
     for (offset, frame) in frames[start..=end].iter().enumerate() {
         let candidate = frame.cars.iter().find(same_car)?;
         let in_play = frame
             .game_state
             .as_ref()
             .is_some_and(|s| s.value == GameState::Active);
+        let dodge_raw = candidate.inputs.dodge_active_raw.as_ref();
         let dodged = offset > 0
-            && candidate
-                .inputs
-                .dodge_active_raw
-                .as_ref()
-                .is_some_and(|d| d.frame == frame.index && d.value % 2 == 1);
+            && dodge_raw.is_some_and(|d| {
+                d.frame == frame.index && d.value % 2 == 1 && prev_dodge.is_none_or(|p| p % 2 == 0)
+            });
+        prev_dodge = dodge_raw.map(|d| d.value);
         if !in_play || dodged {
             return None;
         }
@@ -322,22 +453,23 @@ pub fn lookahead_controls(
             .as_ref()
             .is_some_and(|s| s.value == GameState::Active)
     };
-    let dodged_at = |candidate: &NetworkCar, f: usize| {
-        candidate
-            .inputs
-            .dodge_active_raw
-            .as_ref()
-            .is_some_and(|d| d.frame.get() == f && d.value % 2 == 1)
+    let dodged_at = |candidate: &NetworkCar, f: usize, prev_dodge: Option<u8>| {
+        candidate.inputs.dodge_active_raw.as_ref().is_some_and(|d| {
+            d.frame.get() == f && d.value % 2 == 1 && prev_dodge.is_none_or(|p| p % 2 == 0)
+        })
     };
     let start_frame = frames.get(start)?;
-    if !in_play(start_frame) || !start_frame.cars.iter().any(|c| same_car(&c)) {
+    let start_car = start_frame.cars.iter().find(same_car)?;
+    if !in_play(start_frame) {
         return None;
     }
+    let mut prev_dodge = start_car.inputs.dodge_active_raw.as_ref().map(|d| d.value);
     for earlier in start + 1..=index {
         let candidate = frames.get(earlier)?.cars.iter().find(same_car)?;
-        if dodged_at(candidate, earlier) {
+        if dodged_at(candidate, earlier, prev_dodge) {
             return None;
         }
+        prev_dodge = candidate.inputs.dodge_active_raw.as_ref().map(|d| d.value);
     }
     let last = (start + LOOKAHEAD_MAX_FRAMES).min(frames.len() - 1);
     let mut end = None;
@@ -347,9 +479,10 @@ pub fn lookahead_controls(
             return None;
         }
         let candidate = frame.cars.iter().find(same_car)?;
-        if dodged_at(candidate, f) {
+        if dodged_at(candidate, f, prev_dodge) {
             return None;
         }
+        prev_dodge = candidate.inputs.dodge_active_raw.as_ref().map(|d| d.value);
         if candidate
             .body
             .angular_velocity_raw
@@ -412,6 +545,22 @@ const OMEGA_SCALE: f32 = 0.05;
 const PRIOR_WEIGHT: f32 = 0.05;
 // The step of the finite differences.
 const DIFFERENCE: f32 = 0.02;
+// Maximum Levenberg-Marquardt iterations.
+const LM_MAX_ITERATIONS: usize = 16;
+
+/// A finite-difference step that stays inside `[lo, hi]` so control clamping never zeroes the derivative,
+/// preferring `prefer_sign`'s half-space when interior (needed for one-sided flip cancel near 0).
+fn fd_step(value: f32, diff: f32, prefer_sign: f32, lo: f32, hi: f32) -> f32 {
+    if value + diff > hi {
+        -diff
+    } else if value - diff < lo {
+        diff
+    } else if prefer_sign < 0.0 {
+        -diff
+    } else {
+        diff
+    }
+}
 
 fn to_vec(c: &[AirControls]) -> Vec<f32> {
     c.iter().flat_map(|c| [c.pitch, c.yaw, c.roll]).collect()
@@ -456,8 +605,25 @@ pub fn solve_bvp(
     prior: &[AirControls],
     pitch_lock: u32,
 ) -> (Vec<AirControls>, f32, f32) {
+    let n_seg = ticks.len();
+    let mut seg_buf: Vec<Segment> = Vec::with_capacity(n_seg);
+    let fill_segs = |u: &[f32], buf: &mut Vec<Segment>| {
+        buf.clear();
+        for (i, &n) in ticks.iter().enumerate() {
+            let k = i * 3;
+            buf.push((
+                AirControls {
+                    pitch: u[k],
+                    yaw: u[k + 1],
+                    roll: u[k + 2],
+                },
+                n,
+            ));
+        }
+    };
     let mut residual = |u: &[f32]| -> [f32; 6] {
-        let (rot, omega) = fly_locked(rot_start, omega_start, &segments_of(u, ticks), pitch_lock);
+        fill_segs(u, &mut seg_buf);
+        let (rot, omega) = fly_locked(rot_start, omega_start, &seg_buf, pitch_lock);
         residual_of(rot, omega, rot_end, omega_end)
     };
     // The pitch lock left at the start of each segment.
@@ -469,28 +635,36 @@ pub fn solve_bvp(
             Some(lock)
         })
         .collect();
+    let u0 = to_vec(prior);
+    let mut jac_segs: Vec<Segment> = Vec::with_capacity(n_seg);
+    let mut starts: Vec<(Mat3A, Vec3A)> = Vec::with_capacity(n_seg);
     let mut jacobian = |u: &[f32], r: &[f32; 6]| -> Vec<[f32; 6]> {
-        let segments = segments_of(u, ticks);
-        // The state at the start of each segment.
-        let mut starts = Vec::with_capacity(segments.len());
+        fill_segs(u, &mut jac_segs);
+        starts.clear();
         let mut state = (rot_start, omega_start);
-        for (segment, &lock) in segments.iter().zip(&locks) {
+        for (segment, &lock) in jac_segs.iter().zip(&locks) {
             starts.push(state);
             state = fly_locked(state.0, state.1, std::slice::from_ref(segment), lock);
         }
         (0..u.len())
             .map(|k| {
                 let j = k / 3;
-                let mut up = u.to_vec();
-                up[k] += DIFFERENCE;
-                let perturbed = segments_of(&up, ticks);
-                let (rot, omega) = fly_locked(starts[j].0, starts[j].1, &perturbed[j..], locks[j]);
+                let axis = k % 3;
+                let step = fd_step(u[k], DIFFERENCE, u0[k], -1.0, 1.0);
+                let orig = jac_segs[j].0;
+                match axis {
+                    0 => jac_segs[j].0.pitch = u[k] + step,
+                    1 => jac_segs[j].0.yaw = u[k] + step,
+                    _ => jac_segs[j].0.roll = u[k] + step,
+                }
+                let (rot, omega) = fly_locked(starts[j].0, starts[j].1, &jac_segs[j..], locks[j]);
+                jac_segs[j].0 = orig;
                 let rp = residual_of(rot, omega, rot_end, omega_end);
-                std::array::from_fn(|i| (rp[i] - r[i]) / DIFFERENCE)
+                std::array::from_fn(|i| (rp[i] - r[i]) / step)
             })
             .collect()
     };
-    levenberg_marquardt(&mut residual, &mut jacobian, prior)
+    levenberg_marquardt(&mut residual, &mut jacobian, prior, None)
 }
 
 /// `solve_bvp` with the forward model as a function of the segments (RocketSim itself for a flipping car): a
@@ -509,18 +683,178 @@ pub fn solve_bvp_with(
         let (rot, omega) = (forward.borrow_mut())(&segments_of(u, ticks));
         residual_of(rot, omega, rot_end, omega_end)
     };
+    let u0 = to_vec(prior);
     let mut residual = |u: &[f32]| residual_at(u);
     let mut jacobian = |u: &[f32], r: &[f32; 6]| -> Vec<[f32; 6]> {
         (0..u.len())
             .map(|k| {
+                let step = fd_step(u[k], DIFFERENCE, u0[k], -1.0, 1.0);
                 let mut up = u.to_vec();
-                up[k] += DIFFERENCE;
+                up[k] += step;
                 let rp = residual_at(&up);
-                std::array::from_fn(|i| (rp[i] - r[i]) / DIFFERENCE)
+                std::array::from_fn(|i| (rp[i] - r[i]) / step)
             })
             .collect()
     };
-    levenberg_marquardt(&mut residual, &mut jacobian, prior)
+    levenberg_marquardt(&mut residual, &mut jacobian, prior, None)
+}
+
+/// `solve_bvp_with` for a segment-stepped forward model with copyable state `S`: caches the state at each
+/// segment's start so finite-difference columns for segment `j` only simulate `j..`. Optional per-parameter
+/// `bounds` `(lo, hi)` (length `3 * prior.len()`) keep one-sided flip cancel inside its active half-space.
+pub fn solve_bvp_stepped<S: Clone>(
+    initial: S,
+    step_segment: &mut dyn FnMut(&mut S, AirControls, u32) -> (Mat3A, Vec3A),
+    rot_end: Mat3A,
+    omega_end: Vec3A,
+    ticks: &[u32],
+    prior: &[AirControls],
+    diff: f32,
+) -> (Vec<AirControls>, f32, f32) {
+    solve_bvp_stepped_bounded(
+        initial,
+        step_segment,
+        rot_end,
+        omega_end,
+        ticks,
+        prior,
+        diff,
+        None,
+    )
+}
+
+/// Segment stepper for `solve_bvp_stepped_bounded`: advances `state` by `n` ticks under `controls`.
+pub(crate) type SegmentStepper<'f, S> = dyn FnMut(&mut S, AirControls, u32) -> (Mat3A, Vec3A) + 'f;
+
+/// `solve_bvp_stepped` with optional per-parameter `(lo, hi)` bounds.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn solve_bvp_stepped_bounded<S: Clone>(
+    initial: S,
+    step_segment: &mut SegmentStepper<'_, S>,
+    rot_end: Mat3A,
+    omega_end: Vec3A,
+    ticks: &[u32],
+    prior: &[AirControls],
+    diff: f32,
+    bounds: Option<&[(f32, f32)]>,
+) -> (Vec<AirControls>, f32, f32) {
+    let n_seg = ticks.len();
+    let u0 = to_vec(prior);
+    let dim = u0.len();
+    let cost_of = |u: &[f32], r: &[f32; 6]| -> f32 {
+        let prior_cost: f32 = u.iter().zip(&u0).map(|(a, b)| (a - b) * (a - b)).sum();
+        r.iter().map(|x| x * x).sum::<f32>() + PRIOR_WEIGHT * PRIOR_WEIGHT * prior_cost
+    };
+    let mut cur_starts: Vec<S> = Vec::with_capacity(n_seg);
+    let mut cand_starts: Vec<S> = Vec::with_capacity(n_seg);
+    let eval_with_starts = |step_segment: &mut SegmentStepper<'_, S>,
+                            u: &[f32],
+                            starts_out: &mut Vec<S>|
+     -> [f32; 6] {
+        starts_out.clear();
+        let mut state = initial.clone();
+        let mut out = (Mat3A::IDENTITY, Vec3A::ZERO);
+        for (i, &n) in ticks.iter().enumerate() {
+            starts_out.push(state.clone());
+            let k = i * 3;
+            let controls = AirControls {
+                pitch: u[k],
+                yaw: u[k + 1],
+                roll: u[k + 2],
+            };
+            out = step_segment(&mut state, controls, n);
+        }
+        residual_of(out.0, out.1, rot_end, omega_end)
+    };
+
+    let mut u = u0.clone();
+    let mut lambda = 1.0f32;
+    let mut r = eval_with_starts(step_segment, &u, &mut cur_starts);
+    let mut current = cost_of(&u, &r);
+    if !current.is_finite() {
+        return (from_vec(&u0), f32::NAN, f32::NAN);
+    }
+    let mut jac_valid = false;
+    let mut jac = vec![[0.0f32; 6]; dim];
+    let mut a = vec![0.0f32; dim * dim];
+    let mut g = vec![0.0f32; dim];
+    let mut candidate = vec![0.0f32; dim];
+    for _ in 0..LM_MAX_ITERATIONS {
+        if !jac_valid {
+            for k in 0..dim {
+                let j = k / 3;
+                let (lo, hi) = bounds.map_or((-1.0, 1.0), |b| b[k]);
+                let step = fd_step(u[k], diff, u0[k], lo, hi);
+                let target = u[k] + step;
+                let clamped = target.clamp(lo, hi);
+                let actual = if clamped == target {
+                    step
+                } else {
+                    clamped - u[k]
+                };
+                if actual.abs() < 1e-6 {
+                    jac[k] = [0.0; 6];
+                    continue;
+                }
+                let orig = u[k];
+                u[k] = clamped;
+                let mut st = cur_starts[j].clone();
+                let mut out = (Mat3A::IDENTITY, Vec3A::ZERO);
+                for (offset, &n) in ticks[j..].iter().enumerate() {
+                    let s = j + offset;
+                    let base = s * 3;
+                    let controls = AirControls {
+                        pitch: u[base],
+                        yaw: u[base + 1],
+                        roll: u[base + 2],
+                    };
+                    out = step_segment(&mut st, controls, n);
+                }
+                u[k] = orig;
+                let rp = residual_of(out.0, out.1, rot_end, omega_end);
+                jac[k] = std::array::from_fn(|i| (rp[i] - r[i]) / actual);
+            }
+            jac_valid = true;
+        }
+        for p in 0..dim {
+            let row = p * dim;
+            for q in 0..dim {
+                a[row + q] = (0..6).map(|i| jac[p][i] * jac[q][i]).sum();
+            }
+            a[row + p] += PRIOR_WEIGHT * PRIOR_WEIGHT + lambda;
+            g[p] = -((0..6).map(|i| jac[p][i] * r[i]).sum::<f32>()
+                + PRIOR_WEIGHT * PRIOR_WEIGHT * (u[p] - u0[p]));
+        }
+        if !solve_linear_flat(&mut a, &mut g, dim) || !g.iter().all(|d| d.is_finite()) {
+            break;
+        }
+        for k in 0..dim {
+            let (lo, hi) = bounds.map_or((-1.0, 1.0), |b| b[k]);
+            candidate[k] = (u[k] + g[k]).clamp(lo, hi);
+        }
+        let candidate_r = eval_with_starts(step_segment, &candidate, &mut cand_starts);
+        let candidate_cost = cost_of(&candidate, &candidate_r);
+        if candidate_cost.is_finite() && candidate_cost < current {
+            let improvement = current - candidate_cost;
+            std::mem::swap(&mut u, &mut candidate);
+            std::mem::swap(&mut cur_starts, &mut cand_starts);
+            r = candidate_r;
+            jac_valid = false;
+            current = candidate_cost;
+            lambda = (lambda * 0.3).max(1e-4);
+            if improvement < 1e-4 {
+                break;
+            }
+        } else {
+            lambda *= 4.0;
+            if lambda > 1e4 {
+                break;
+            }
+        }
+    }
+    let rot_error = (r[0] * r[0] + r[1] * r[1] + r[2] * r[2]).sqrt() * ROT_SCALE;
+    let omega_error = (r[3] * r[3] + r[4] * r[4] + r[5] * r[5]).sqrt() * OMEGA_SCALE;
+    (from_vec(&u), rot_error, omega_error)
 }
 
 /// The Levenberg-Marquardt fit of `solve_bvp_with`, given the residual and its finite-difference Jacobian
@@ -529,6 +863,7 @@ fn levenberg_marquardt(
     residual: &mut dyn FnMut(&[f32]) -> [f32; 6],
     jacobian_at: &mut Jacobian<'_>,
     prior: &[AirControls],
+    bounds: Option<&[(f32, f32)]>,
 ) -> (Vec<AirControls>, f32, f32) {
     let u0 = to_vec(prior);
     let dim = u0.len();
@@ -540,37 +875,41 @@ fn levenberg_marquardt(
     let mut lambda = 1.0f32;
     let mut r = residual(&u);
     let mut current = cost_of(&u, &r);
+    if !current.is_finite() {
+        return (from_vec(&u0), f32::NAN, f32::NAN);
+    }
     // The Jacobian is kept while steps are rejected: `u` does not change then, only `lambda`.
     let mut jacobian: Option<Vec<[f32; 6]>> = None;
-    for _ in 0..12 {
+    let mut a = vec![0.0f32; dim * dim];
+    let mut g = vec![0.0f32; dim];
+    let mut candidate = vec![0.0f32; dim];
+    for _ in 0..LM_MAX_ITERATIONS {
         if jacobian.is_none() {
             jacobian = Some(jacobian_at(&u, &r));
         }
         let jac = jacobian.as_ref().expect("computed above");
         // (J^T J + w^2 I + lambda I) delta = -(J^T r + w^2 (u - u0)).
-        let mut a = vec![vec![0.0f32; dim]; dim];
-        let mut g = vec![0.0f32; dim];
         for p in 0..dim {
+            let row = p * dim;
             for q in 0..dim {
-                a[p][q] = (0..6).map(|i| jac[p][i] * jac[q][i]).sum();
+                a[row + q] = (0..6).map(|i| jac[p][i] * jac[q][i]).sum();
             }
-            a[p][p] += PRIOR_WEIGHT * PRIOR_WEIGHT + lambda;
+            a[row + p] += PRIOR_WEIGHT * PRIOR_WEIGHT + lambda;
             g[p] = -((0..6).map(|i| jac[p][i] * r[i]).sum::<f32>()
                 + PRIOR_WEIGHT * PRIOR_WEIGHT * (u[p] - u0[p]));
         }
-        let Some(delta) = solve_linear(a, g) else {
+        if !solve_linear_flat(&mut a, &mut g, dim) || !g.iter().all(|d| d.is_finite()) {
             break;
-        };
-        let candidate: Vec<f32> = u
-            .iter()
-            .zip(&delta)
-            .map(|(a, d)| (a + d).clamp(-1.0, 1.0))
-            .collect();
+        }
+        for k in 0..dim {
+            let (lo, hi) = bounds.map_or((-1.0, 1.0), |b| b[k]);
+            candidate[k] = (u[k] + g[k]).clamp(lo, hi);
+        }
         let candidate_r = residual(&candidate);
         let candidate_cost = cost_of(&candidate, &candidate_r);
-        if candidate_cost < current {
+        if candidate_cost.is_finite() && candidate_cost < current {
             let improvement = current - candidate_cost;
-            u = candidate;
+            std::mem::swap(&mut u, &mut candidate);
             r = candidate_r;
             jacobian = None;
             current = candidate_cost;
@@ -590,31 +929,50 @@ fn levenberg_marquardt(
     (from_vec(&u), rot_error, omega_error)
 }
 
-/// Solves `m x = b` by Gaussian elimination with partial pivoting; `None` for a (near) singular matrix.
-fn solve_linear(mut m: Vec<Vec<f32>>, mut b: Vec<f32>) -> Option<Vec<f32>> {
-    let dim = b.len();
+/// Solves `m x = b` in place (flat row-major `dim x dim` matrix) by Gaussian elimination with partial pivoting;
+/// returns `false` for a (near) singular matrix.
+fn solve_linear_flat(m: &mut [f32], b: &mut [f32], dim: usize) -> bool {
     for col in 0..dim {
-        let pivot = (col..dim)
-            .max_by(|&x, &y| m[x][col].abs().total_cmp(&m[y][col].abs()))
-            .unwrap_or(col);
-        if m[pivot][col].abs() < 1e-9 {
-            return None;
-        }
-        m.swap(col, pivot);
-        b.swap(col, pivot);
+        let mut pivot = col;
+        let mut best = m[col * dim + col].abs();
         for row in col + 1..dim {
-            let factor = m[row][col] / m[col][col];
+            let v = m[row * dim + col].abs();
+            if v.total_cmp(&best) != std::cmp::Ordering::Less {
+                best = v;
+                pivot = row;
+            }
+        }
+        if best < 1e-9 {
+            return false;
+        }
+        if pivot != col {
+            let r1 = col * dim;
+            let r2 = pivot * dim;
             for k in col..dim {
-                m[row][k] -= factor * m[col][k];
+                m.swap(r1 + k, r2 + k);
+            }
+            b.swap(col, pivot);
+        }
+        let diag = m[col * dim + col];
+        let pivot_row = col * dim;
+        for row in col + 1..dim {
+            let r_off = row * dim;
+            let factor = m[r_off + col] / diag;
+            for k in col..dim {
+                m[r_off + k] -= factor * m[pivot_row + k];
             }
             b[row] -= factor * b[col];
         }
     }
     for col in (0..dim).rev() {
-        let tail: f32 = (col + 1..dim).map(|k| m[col][k] * b[k]).sum();
-        b[col] = (b[col] - tail) / m[col][col];
+        let r_off = col * dim;
+        let mut tail = 0.0f32;
+        for k in col + 1..dim {
+            tail += m[r_off + k] * b[k];
+        }
+        b[col] = (b[col] - tail) / m[r_off + col];
     }
-    Some(b)
+    true
 }
 
 #[cfg(test)]
@@ -709,5 +1067,190 @@ mod tests {
         assert_eq!(persistence(0, 0.25, 0.5), 0.0);
         assert_eq!(persistence(0, 0.05, 0.6), 0.758);
         assert_eq!(persistence(2, 0.15, 0.95), 0.642);
+    }
+
+    #[test]
+    fn fly_locked_integrates_unclamped_omega_within_a_tick_like_rocketsim() {
+        let rot = Mat3A::IDENTITY;
+        let omega = Vec3A::new(-MAX_ANGULAR_SPEED, 0.0, 0.0);
+        let full_roll = AirControls {
+            pitch: 0.0,
+            yaw: 0.0,
+            roll: 1.0,
+        };
+        let hold_roll = AirControls {
+            pitch: 0.0,
+            yaw: 0.0,
+            roll: 0.7,
+        };
+        let (r_full, w_full) = fly(rot, omega, &[(full_roll, 10)]);
+        let (r_hold, w_hold) = fly(rot, omega, &[(hold_roll, 10)]);
+        // Both end at the 5.5 rad/s cap, but full roll rotates farther each tick before the next tick's clamp.
+        assert!((w_full.length() - MAX_ANGULAR_SPEED).abs() < 1e-4);
+        assert!((w_hold.length() - MAX_ANGULAR_SPEED).abs() < 1e-4);
+        assert!(rotation_vector(r_hold, r_full).length().to_degrees() > 0.3);
+    }
+
+    #[test]
+    fn solve_bvp_leaves_upper_boundary_with_inward_fd() {
+        let rot = Mat3A::IDENTITY;
+        let omega = Vec3A::ZERO;
+        let truth = [
+            AirControls {
+                pitch: 0.4,
+                yaw: -0.3,
+                roll: 0.5,
+            },
+            AirControls {
+                pitch: -0.2,
+                yaw: 0.6,
+                roll: -0.4,
+            },
+        ];
+        let ticks = [4, 4];
+        let (rot_end, omega_end) = fly(rot, omega, &[(truth[0], 4), (truth[1], 4)]);
+        // Prior pinned at +1.0 on every axis: outward FD into clamping would have zero gradient.
+        let prior = [AirControls {
+            pitch: 1.0,
+            yaw: 1.0,
+            roll: 1.0,
+        }; 2];
+        let (_, rot_err, omega_err) = solve_bvp(rot, omega, rot_end, omega_end, &ticks, &prior, 0);
+        assert!(
+            rot_err.to_degrees() < 0.1,
+            "rot_err={}",
+            rot_err.to_degrees()
+        );
+        assert!(omega_err < 0.01, "omega_err={omega_err}");
+    }
+
+    #[test]
+    fn solve_bvp_stepped_matches_solve_bvp_with() {
+        let rot = Mat3A::from_rotation_z(0.5);
+        let omega = Vec3A::new(1.0, -2.0, 0.5);
+        let truth = [
+            AirControls {
+                pitch: 0.6,
+                yaw: -0.2,
+                roll: 0.8,
+            },
+            AirControls {
+                pitch: -0.3,
+                yaw: 0.5,
+                roll: -0.6,
+            },
+        ];
+        let ticks = [5, 5];
+        let (rot_end, omega_end) = fly(rot, omega, &[(truth[0], 5), (truth[1], 5)]);
+        let prior = [AirControls::default(); 2];
+        let mut fwd = |segs: &[Segment]| fly(rot, omega, segs);
+        let (s1, r1, w1) = solve_bvp_with(&mut fwd, rot_end, omega_end, &ticks, &prior);
+        let mut step = |st: &mut (Mat3A, Vec3A), c: AirControls, n: u32| {
+            *st = fly(st.0, st.1, &[(c, n)]);
+            *st
+        };
+        let (s2, r2, w2) = solve_bvp_stepped(
+            (rot, omega),
+            &mut step,
+            rot_end,
+            omega_end,
+            &ticks,
+            &prior,
+            DIFFERENCE,
+        );
+        assert_eq!(s1, s2);
+        assert_eq!(r1, r2);
+        assert_eq!(w1, w2);
+    }
+
+    #[test]
+    fn fly_locked_axes_matches_tick_start_axes() {
+        let rot = Mat3A::from_rotation_z(0.5);
+        let omega = Vec3A::new(0.4, -1.2, 0.8);
+        let segs = [
+            (
+                AirControls {
+                    pitch: 0.5,
+                    yaw: -0.2,
+                    roll: 0.7,
+                },
+                3,
+            ),
+            (
+                AirControls {
+                    pitch: -0.3,
+                    yaw: 0.4,
+                    roll: -0.5,
+                },
+                4,
+            ),
+        ];
+        let axes = fly_locked_axes(rot, omega, &segs, 2);
+        assert_eq!(axes.len(), 7);
+        assert_eq!(axes[0], (rot.x_axis, rot.z_axis));
+        let (r3, _) = fly_locked(rot, omega, &segs[..1], 2);
+        assert!((axes[3].0 - r3.x_axis).length() < 1e-6);
+        assert!((axes[3].1 - r3.z_axis).length() < 1e-6);
+    }
+
+    #[test]
+    fn solve_bvp_stepped_bounded_stays_in_active_half_space() {
+        let rot = Mat3A::IDENTITY;
+        let omega = Vec3A::ZERO;
+        // One-sided pitch response (0 for pitch <= 0, active for pitch > 0), mimicking flip cancel.
+        let mut step = |st: &mut (Mat3A, Vec3A), c: AirControls, n: u32| {
+            let eff = AirControls {
+                pitch: c.pitch.max(0.0),
+                yaw: c.yaw,
+                roll: c.roll,
+            };
+            *st = fly(st.0, st.1, &[(eff, n)]);
+            *st
+        };
+        let truth = [
+            AirControls {
+                pitch: 0.15,
+                yaw: 0.2,
+                roll: -0.3,
+            },
+            AirControls {
+                pitch: 0.75,
+                yaw: -0.4,
+                roll: 0.5,
+            },
+        ];
+        let mut target = (rot, omega);
+        step(&mut target, truth[0], 4);
+        step(&mut target, truth[1], 4);
+        let prior = [AirControls {
+            pitch: 0.0,
+            yaw: 0.0,
+            roll: 0.0,
+        }; 2];
+        let bounds = [
+            (0.0, 1.0),
+            (-1.0, 1.0),
+            (-1.0, 1.0),
+            (0.0, 1.0),
+            (-1.0, 1.0),
+            (-1.0, 1.0),
+        ];
+        let (solved, rot_err, omega_err) = solve_bvp_stepped_bounded(
+            (rot, omega),
+            &mut step,
+            target.0,
+            target.1,
+            &[4, 4],
+            &prior,
+            0.04,
+            Some(&bounds),
+        );
+        assert!(solved.iter().all(|c| c.pitch >= 0.0));
+        assert!(
+            rot_err.to_degrees() < 0.2,
+            "rot_err={}",
+            rot_err.to_degrees()
+        );
+        assert!(omega_err < 0.02, "omega_err={omega_err}");
     }
 }

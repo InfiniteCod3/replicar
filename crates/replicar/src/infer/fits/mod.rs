@@ -4,6 +4,7 @@
 
 mod dodge_start;
 mod flip_cancel;
+mod ground_controls;
 mod ground_flip;
 mod ground_timing;
 mod jump_timing;
@@ -11,7 +12,10 @@ mod jump_timing;
 use std::collections::HashMap;
 
 use glam::Vec3A;
-use rocketsim::{Arena, ArenaConfig, BoostPadConfig, CarControls, CarState, GameMode, Team};
+use rocketsim::{
+    Arena, ArenaConfig, ArenaMemWeightMode, BallState, BoostPadConfig, CarControls, CarState,
+    GameMode, Team,
+};
 
 pub(super) use dodge_start::fit_dodge_start;
 pub(super) use flip_cancel::fit_flip_cancel;
@@ -36,6 +40,9 @@ pub struct DodgePlan {
     pub cancel: f32,
     /// The first update after the activation and its ticks before its frame, as fitted.
     pub first_update: Option<(usize, u64)>,
+    /// Optional ticks after planning through which an already-held ground jump stays held before releasing
+    /// for the dodge (`None` releases immediately before the press).
+    pub hold_offset: Option<u64>,
 }
 
 /// Ground controls tick by tick for one car until `end_tick`: (first sim tick, throttle, steer, handbrake,
@@ -119,12 +126,43 @@ pub(super) fn vec3(value: [f32; 3]) -> Vec3A {
     Vec3A::from(value)
 }
 
+/// Three-stage search over flip pitch cancel in `[0.0, 1.0]` (0.25 -> 0.05 -> 0.01 resolution).
+pub(super) fn refine_cancel(mut eval: impl FnMut(f32) -> f32) -> Option<f32> {
+    let mut best: Option<(f32, f32)> = None;
+    let mut consider = |best: &mut Option<(f32, f32)>, cancel: f32| {
+        let err = eval(cancel);
+        if err.is_finite() && best.is_none_or(|(_, e)| err < e - 1e-4) {
+            *best = Some((cancel, err));
+        }
+    };
+    for step in 0..=4 {
+        consider(&mut best, step as f32 * 0.25);
+    }
+    let coarse = best?.0;
+    for delta in [-0.20f32, -0.15, -0.10, -0.05, 0.05, 0.10, 0.15, 0.20] {
+        let c = (coarse + delta).clamp(0.0, 1.0);
+        if (c - coarse).abs() > 1e-4 {
+            consider(&mut best, c);
+        }
+    }
+    let fine = best?.0;
+    for delta in [-0.04f32, -0.03, -0.02, -0.01, 0.01, 0.02, 0.03, 0.04] {
+        let c = (fine + delta).clamp(0.0, 1.0);
+        if (c - fine).abs() > 1e-4 {
+            consider(&mut best, c);
+        }
+    }
+    best.map(|(c, _)| c)
+}
+
 /// A scratch arena for the fits: one car with the given hitbox and no reachable boost pad. The arenas are
 /// reused for the whole replay, so a pad one fit picked up would stay on cooldown into later fits; RocketSim
 /// needs at least one pad, so the only one lies far below the floor.
 fn scratch_arena(seed: u64, hitbox: Hitbox) -> Arena {
     let mut config = ArenaConfig::new(GameMode::Soccar);
+    config.mem_weight_mode = ArenaMemWeightMode::Light;
     config.rng_seed = Some(seed);
+    config.mutators.boost_pads_enabled = false;
     config.custom_boost_pads = Some(vec![BoostPadConfig {
         pos: Vec3A::new(0.0, 0.0, -10_000.0),
         is_big: false,
@@ -132,6 +170,33 @@ fn scratch_arena(seed: u64, hitbox: Hitbox) -> Arena {
     let mut scratch = Arena::new_with_config(config);
     scratch.add_car(Team::Blue, hitbox.config());
     scratch
+}
+
+/// Parks the ball outside the Soccar hull and puts it to sleep so Bullet skips ball collision and integration.
+pub(in crate::infer) fn park_sleeping_ball(scratch: &mut Arena) {
+    let mut b = BallState::default();
+    b.phys.pos = Vec3A::new(5200.0, 5600.0, 1800.0);
+    scratch.set_ball_state(b);
+    scratch.sleep_ball();
+}
+
+/// Switches a tracked `(arena, ball_parked)` slot between sleeping-ball and active-ball mode. On unpark,
+/// refreshes broadphase AABBs so tick-0 wheel raycasts immediately see the ball at `ball`.
+pub(in crate::infer) fn prepare_ball_mode(
+    scratch: &mut Arena,
+    ball_parked: &mut bool,
+    ball: Option<BallState>,
+) {
+    if let Some(b) = ball {
+        if *ball_parked {
+            *ball_parked = false;
+            scratch.set_ball_state(b);
+            scratch.refresh_car_contact_state(0);
+        }
+    } else if !*ball_parked {
+        park_sleeping_ball(scratch);
+        *ball_parked = true;
+    }
 }
 
 /// An absolute sim tick of a state from an arena whose tick count was `source_tick`, as the same age before
@@ -151,10 +216,11 @@ pub(super) fn seed_car(scratch: &mut Arena, mut state: CarState, source_tick: u6
 
 /// The scratch arenas, one per hitbox for the ground fits and one per hitbox for the flip and dodge fits:
 /// each arena's tick count and ball carry over from one fit to the next, so the two kinds stay apart.
+/// Tracks `ball_parked` per arena so switching back to active ball refreshes broadphase AABBs immediately.
 pub(super) struct ScratchArenas {
     seed: u64,
-    ground: HashMap<Hitbox, Arena>,
-    flip: HashMap<Hitbox, Arena>,
+    ground: HashMap<Hitbox, (Arena, bool)>,
+    flip: HashMap<Hitbox, (Arena, bool)>,
 }
 
 impl ScratchArenas {
@@ -166,18 +232,28 @@ impl ScratchArenas {
         }
     }
 
-    pub(super) fn ground(&mut self, hitbox: Hitbox) -> &mut Arena {
+    pub(super) fn ground_slot(&mut self, hitbox: Hitbox) -> (&mut Arena, &mut bool) {
         let seed = self.seed;
-        self.ground
+        let (a, parked) = self
+            .ground
             .entry(hitbox)
-            .or_insert_with(|| scratch_arena(seed, hitbox))
+            .or_insert_with(|| (scratch_arena(seed, hitbox), false));
+        (a, parked)
     }
 
-    pub(super) fn flip(&mut self, hitbox: Hitbox) -> &mut Arena {
+    pub(super) fn flip_slot(&mut self, hitbox: Hitbox) -> (&mut Arena, &mut bool) {
         let seed = self.seed;
-        self.flip
+        let (a, parked) = self
+            .flip
             .entry(hitbox)
-            .or_insert_with(|| scratch_arena(seed, hitbox))
+            .or_insert_with(|| (scratch_arena(seed, hitbox), false));
+        (a, parked)
+    }
+
+    pub(super) fn flip_active(&mut self, hitbox: Hitbox, ball: BallState) -> &mut Arena {
+        let (a, parked) = self.flip_slot(hitbox);
+        prepare_ball_mode(a, parked, Some(ball));
+        a
     }
 }
 

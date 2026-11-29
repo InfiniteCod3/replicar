@@ -5,6 +5,9 @@ use replicar_format::FrameIndex;
 use rocketsim::{Arena, CarControls};
 
 use super::{FitContext, seed_car, vec3};
+use crate::fast_air::{
+    FreeAirCar, ball_can_touch_tight, ball_sweep_radius_sq, in_free_air_oriented,
+};
 use crate::infer::FitQuery;
 use crate::update_ticks::quaternion;
 
@@ -43,8 +46,12 @@ pub(in crate::infer) fn fit_flip_cancel(
     }
     // The flip's next updates (within 80 ticks, while the dodge counter is unchanged): the angular velocity to
     // score and the state to reset to.
+    let t_index = ctx.timeline(index);
     let mut targets: Vec<(i64, Vec3A, Vec3A, Mat3A, Vec3A)> = Vec::new();
-    for candidate in index + 1..=(index + 24).min(frames.len() - 1) {
+    for candidate in index + 1..frames.len() {
+        if ctx.timeline(candidate) - t_index > 96 {
+            break;
+        }
         let searching_more = !targets.is_empty();
         if !ctx.in_play(candidate) || ctx.withheld(candidate) {
             if searching_more {
@@ -118,9 +125,49 @@ pub(in crate::infer) fn fit_flip_cancel(
     }
     let sign = state.flip_rel_torque.y.signum();
     let first_scored = usize::from(ctx.flip_cancel_holdout && targets.len() > 1);
-    let mut best: Option<(f32, f32)> = None;
-    for step in 0..=4 {
-        let cancel = step as f32 * 0.25;
+    let hitbox_config = query.hitbox.config();
+    let total_horizon = targets.last().map_or(0, |t| t.0 as usize);
+    let fast_single = targets.len() == 1
+        && FreeAirCar::can_start(state)
+        && in_free_air_oriented(state.phys.pos, state.phys.rot_mat, &hitbox_config);
+    let ball_far = !ball_can_touch_tight(state, ball, total_horizon, base_controls.boost, false);
+    let ball_r_sq = if ball_far {
+        -1.0
+    } else {
+        ball_sweep_radius_sq(ball, total_horizon)
+    };
+    let ball_pos = ball.phys.pos;
+    super::refine_cancel(|cancel| {
+        if fast_single
+            && (ball_r_sq < 0.0 || (state.phys.pos - ball_pos).length_squared() > ball_r_sq)
+        {
+            let mut fast = FreeAirCar::new(*state, hitbox_config);
+            let mut controls = *base_controls;
+            controls.jump = false;
+            controls.pitch = cancel * sign;
+            let mut ok = true;
+            for _ in 0..targets[0].0 {
+                fast.step_tick(controls);
+                if !in_free_air_oriented(
+                    fast.state.phys.pos,
+                    fast.state.phys.rot_mat,
+                    &hitbox_config,
+                ) || (ball_r_sq >= 0.0
+                    && (fast.state.phys.pos - ball_pos).length_squared() <= ball_r_sq)
+                {
+                    ok = false;
+                    break;
+                }
+            }
+            if ok {
+                let mut clamped = fast.state.phys.ang_vel;
+                let speed = clamped.length();
+                if speed > 5.5 {
+                    clamped *= 5.5 / speed;
+                }
+                return (clamped - targets[0].4).length();
+            }
+        }
         let mut start = *state;
         // The tick count `start` belongs to: the simulation's at the first target, the scratch arena's after.
         let mut start_tick = now_tick;
@@ -153,9 +200,6 @@ pub(in crate::infer) fn fit_flip_cancel(
             start_tick = scratch.tick_count();
             previous_ticks = target.0;
         }
-        if best.is_none_or(|(_, e)| total < e - 1e-4) {
-            best = Some((cancel, total));
-        }
-    }
-    best.map(|(cancel, _)| cancel)
+        total
+    })
 }

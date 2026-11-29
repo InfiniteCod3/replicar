@@ -14,6 +14,7 @@ pub mod corpus;
 pub mod decode;
 mod diagnostics_columns;
 mod error;
+mod fast_air;
 pub mod hitbox;
 mod holds;
 pub mod infer;

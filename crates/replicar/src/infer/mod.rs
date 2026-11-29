@@ -13,12 +13,12 @@ use rocketsim::{BallState, CarControls, CarState};
 pub use air_schedule::{AirSchedule, AirScheduleQuery};
 pub use fits::{DodgePlan, GroundSchedule};
 
-use replicar_format::AirControlSource;
+use replicar_format::{AirControlSource, FrameIndex};
 
 use crate::air::{self, AirControls};
-use crate::decode::{CarLife, NetworkCar, NetworkReplay};
+use crate::decode::{CarLife, GameState, NetworkCar, NetworkReplay, PlayerKey};
 use crate::hitbox::Hitbox;
-use crate::update_ticks::{UpdateTicks, Withheld};
+use crate::update_ticks::{UpdateTicks, Withheld, quaternion};
 use fits::{FitContext, ScratchArenas};
 
 /// Below this height (UU) a car's updates do not count as airborne for its air controls.
@@ -158,8 +158,10 @@ pub struct FittedInference<'a> {
     /// The fitted cancel per car life and update frame (`None`: refused), and the last cancel per car life.
     flip_cancels: HashMap<(CarLife, usize), Option<f32>>,
     last_cancel: HashMap<CarLife, f32>,
-    /// The informative ground timing shifts per car life.
+    /// The informative ground timing shifts per car life and persisted per player across goals/demos.
     shifts: HashMap<CarLife, Vec<i64>>,
+    player_shifts: HashMap<PlayerKey, Vec<i64>>,
+    life_player: HashMap<CarLife, PlayerKey>,
     /// Dodges planned by a fit, by car life and activation frame.
     handled: HashSet<(CarLife, usize)>,
     /// Update ticks a fit set, by car life and frame.
@@ -177,6 +179,19 @@ impl<'a> FittedInference<'a> {
         options: InferenceOptions,
         withheld: Withheld<'a>,
     ) -> Self {
+        let mut life_player: HashMap<CarLife, PlayerKey> = HashMap::new();
+        for frame in &network.frames {
+            for car in &frame.cars {
+                if let Some(pk) = &car.player {
+                    life_player.entry(car.life).or_insert_with(|| pk.clone());
+                }
+            }
+        }
+        let player_shifts = if options.input_fits {
+            seed_leading_player_shifts(network, ticks, withheld, &life_player)
+        } else {
+            HashMap::new()
+        };
         Self {
             network,
             ticks,
@@ -186,6 +201,8 @@ impl<'a> FittedInference<'a> {
             flip_cancels: HashMap::new(),
             last_cancel: HashMap::new(),
             shifts: HashMap::new(),
+            player_shifts,
+            life_player,
             handled: HashSet::new(),
             overrides: HashMap::new(),
             diagnostics: InferenceDiagnostics::default(),
@@ -295,7 +312,12 @@ impl Inference for FittedInference<'_> {
                 }
                 let fitted = if query.in_play && !query.new_life {
                     let ctx = self.fit_context();
-                    fits::fit_flip_cancel(ctx, query, &base, self.scratch.flip(query.hitbox))
+                    fits::fit_flip_cancel(
+                        ctx,
+                        query,
+                        &base,
+                        self.scratch.flip_active(query.hitbox, query.ball),
+                    )
                 } else {
                     None
                 };
@@ -314,7 +336,13 @@ impl Inference for FittedInference<'_> {
             return None;
         }
         let ctx = self.fit_context();
-        let plan = fits::fit_dodge_start(ctx, query, self.scratch.flip(query.hitbox))?;
+        let car_shift = self.control_shift(query.car.life);
+        let plan = fits::fit_dodge_start(
+            ctx,
+            query,
+            self.scratch.flip_active(query.hitbox, query.ball),
+            car_shift,
+        )?;
         self.record_dodge(query.car.life, &plan, plan.first_update);
         Some(plan)
     }
@@ -330,7 +358,7 @@ impl Inference for FittedInference<'_> {
         let flip_path = self.options.input_fits && (query.state.is_flipping || press.is_some());
         let ctx = self.fit_context();
         let scratch = if flip_path {
-            Some(self.scratch.flip(query.hitbox))
+            Some(self.scratch.flip_slot(query.hitbox))
         } else {
             None
         };
@@ -360,13 +388,76 @@ impl Inference for FittedInference<'_> {
         let ctx = self.fit_context();
         let life = query.car.life;
         let car_shift = self.control_shift(life);
-        let timing =
-            fits::fit_ground_timing(ctx, query, self.scratch.ground(query.hitbox), car_shift);
+        // A jump and a dodge inside two updates are fitted together when they can be; try before
+        // ground timing so relaxing ground timing's second-update check never steals a ground flip.
+        let flip = if dodge_pending {
+            None
+        } else {
+            let (scratch, ball_parked) = self.scratch.ground_slot(query.hitbox);
+            fits::fit_ground_flip(ctx, query, scratch, ball_parked, car_shift)
+        };
+        if let Some(flip) = flip {
+            if let Some(plan) = &flip.dodge {
+                self.record_dodge(life, plan, None);
+            }
+            if let Some((frame, ticks)) = flip.first_update {
+                self.overrides.insert((life, frame), ticks);
+            }
+            return Some(GroundChoice {
+                schedule: flip.schedule,
+                dodge: flip.dodge,
+            });
+        }
+        // For a leading car whose jump counter already turned odd->even before takeoff,
+        // `fit_ground_timing` sees unchanged counters and would steal the takeoff interval
+        // (polluting `shifts` and blocking `fit_jump_timing`/`plan_early_presses`).
+        let lead_takeoff = car_shift.is_some_and(|s| s >= 6)
+            && query.state.is_on_ground()
+            && !query.state.has_jumped
+            && !query.state.is_jumping
+            && {
+                let up = query.state.phys.rot_mat.z_axis;
+                let frames = ctx.frames;
+                let t0 = ctx.timeline(query.index);
+                let mut taking_off = false;
+                for g in query.index + 1..frames.len() {
+                    if ctx.timeline(g) - t0 > 48 || !ctx.in_play(g) || ctx.withheld(g) {
+                        break;
+                    }
+                    let Some(other) = frames[g]
+                        .cars
+                        .iter()
+                        .find(|c| c.life == life && c.player == query.car.player)
+                    else {
+                        break;
+                    };
+                    if let Some(v) = other
+                        .body
+                        .linear_velocity
+                        .as_ref()
+                        .filter(|v| v.frame.get() == g)
+                    {
+                        taking_off = glam::Vec3A::from(v.value).dot(up) > 150.0;
+                        break;
+                    }
+                }
+                taking_off
+            };
+        let timing = if lead_takeoff {
+            None
+        } else {
+            let (scratch, ball_parked) = self.scratch.ground_slot(query.hitbox);
+            fits::fit_ground_timing(ctx, query, scratch, ball_parked, car_shift)
+        };
         if let Some(shift) = timing.as_ref().and_then(|s| s.shift) {
-            self.shifts
-                .entry(life)
-                .or_default()
-                .push(shift.max(MEDIAN_MIN_SHIFT));
+            let clamped = shift.max(MEDIAN_MIN_SHIFT);
+            self.shifts.entry(life).or_default().push(clamped);
+            if let Some(pk) = self.life_player.get(&life) {
+                self.player_shifts
+                    .entry(pk.clone())
+                    .or_default()
+                    .push(clamped);
+            }
         }
         if let Some(schedule) = timing {
             return Some(GroundChoice {
@@ -374,8 +465,9 @@ impl Inference for FittedInference<'_> {
                 dodge: None,
             });
         }
+        let (scratch, ball_parked) = self.scratch.ground_slot(query.hitbox);
         if let Some(mut schedule) =
-            fits::fit_jump_timing(ctx, query, self.scratch.ground(query.hitbox))
+            fits::fit_jump_timing(ctx, query, scratch, ball_parked, !dodge_pending, car_shift)
         {
             // The other controls of a car with a fitted control shift follow the shift and the ramps, as in an
             // interval without a fit: a jump fitted with the other controls on the midpoint rule leaves them to it.
@@ -385,20 +477,7 @@ impl Inference for FittedInference<'_> {
                 dodge: None,
             });
         }
-        if dodge_pending {
-            return None;
-        }
-        let flip = fits::fit_ground_flip(ctx, query, self.scratch.ground(query.hitbox))?;
-        if let Some(plan) = &flip.dodge {
-            self.record_dodge(life, plan, None);
-        }
-        if let Some((frame, ticks)) = flip.first_update {
-            self.overrides.insert((life, frame), ticks);
-        }
-        Some(GroundChoice {
-            schedule: flip.schedule,
-            dodge: flip.dodge,
-        })
+        None
     }
 
     fn ticks_override(&self, life: CarLife, index: usize) -> Option<u64> {
@@ -409,16 +488,304 @@ impl Inference for FittedInference<'_> {
         self.handled.contains(&(life, index))
     }
 
-    /// The median of the car's last 15 informative shifts, once it has 5; 0 is no shift.
+    /// The median of the car's last 15 informative shifts, once it has 5 (falling back to the player's
+    /// persisted shift across goals/demolitions); 0 is no shift.
     fn control_shift(&self, life: CarLife) -> Option<i64> {
-        self.shifts
+        let history = self
+            .shifts
             .get(&life)
             .filter(|v| v.len() >= 5)
-            .map(|v| {
-                let mut recent: Vec<i64> = v[v.len().saturating_sub(15)..].to_vec();
-                recent.sort_unstable();
-                recent[recent.len() / 2]
-            })
-            .filter(|&m| m != 0)
+            .or_else(|| {
+                self.life_player
+                    .get(&life)
+                    .and_then(|pk| self.player_shifts.get(pk))
+                    .filter(|v| v.len() >= 5)
+            })?;
+        let mut recent: Vec<i64> = history[history.len().saturating_sub(15)..].to_vec();
+        recent.sort_unstable();
+        let median = recent[recent.len() / 2];
+        (median != 0).then_some(median)
+    }
+}
+
+/// Pre-seeds `player_shifts` for clearly leading (remote) players from flat-floor jump takeoff delays across the
+/// replay, so their first life starts shifted instead of running unshifted during warmup (`>= 5` ground-timing
+/// samples). Every clean floor takeoff matches against jump presses in both directions (`[-36, +8]` ticks) so
+/// local players (`shift <= 0`) are never survivorship-biased into false positives; lag-free replays and local
+/// players (`median < 6` or `q25 < 4`) are left unseeded.
+fn seed_leading_player_shifts(
+    network: &NetworkReplay,
+    ticks: Option<&UpdateTicks>,
+    withheld: Withheld<'_>,
+    life_player: &HashMap<CarLife, PlayerKey>,
+) -> HashMap<PlayerKey, Vec<i64>> {
+    const MIN_SAMPLES: usize = 4;
+    const LEAD_MIN_SHIFT: i64 = 6;
+    const MIN_Q25_SHIFT: i64 = 4;
+    let Some(ticks) = ticks else {
+        return HashMap::new();
+    };
+    let frames = &network.frames;
+    if ticks.lag_free || frames.len() < 2 {
+        return HashMap::new();
+    }
+    let first_time = f64::from(frames[0].time);
+    let tick_of = |f: usize| ((f64::from(frames[f].time) - first_time) * 120.0).round() as i64;
+
+    let mut prev_jump_raw: HashMap<CarLife, u8> = HashMap::new();
+    let mut last_ground: HashMap<CarLife, (i64, f32)> = HashMap::new();
+    // Per `(life, active_run)`: jump press change-ticks and clean flat-floor takeoff ticks.
+    let mut presses: HashMap<(CarLife, u32), Vec<i64>> = HashMap::new();
+    let mut takeoffs: HashMap<(CarLife, u32), Vec<i64>> = HashMap::new();
+    let mut run_id: u32 = 0;
+    let mut in_run = false;
+
+    for f in 0..frames.len() {
+        let frame = &frames[f];
+        let active = !withheld.contains(f)
+            && frame
+                .game_state
+                .as_ref()
+                .is_some_and(|g| g.value == GameState::Active);
+        if !active {
+            if in_run {
+                run_id = run_id.wrapping_add(1);
+                in_run = false;
+            }
+            last_ground.clear();
+            prev_jump_raw.clear();
+            continue;
+        }
+        in_run = true;
+        let tf = tick_of(f);
+        let spacing = if f == 0 {
+            4
+        } else {
+            (tf - tick_of(f - 1)).max(0)
+        };
+        let change_tick = tf - 2 - spacing / 2;
+        let fi = FrameIndex(f as u32);
+
+        for car in &frame.cars {
+            if !life_player.contains_key(&car.life) {
+                continue;
+            }
+            if let Some(raw) = car
+                .inputs
+                .jump_active_raw
+                .as_ref()
+                .filter(|r| r.frame == fi)
+            {
+                let prev = prev_jump_raw.insert(car.life, raw.value);
+                if raw.value % 2 == 1 && prev.is_some_and(|p| p % 2 == 0) {
+                    presses
+                        .entry((car.life, run_id))
+                        .or_default()
+                        .push(change_tick);
+                }
+            }
+            if let (Some(pos), Some(vel), Some(rot)) = (
+                car.body.position.as_ref().filter(|p| p.frame == fi),
+                car.body.linear_velocity.as_ref().filter(|v| v.frame == fi),
+                car.body.rotation.as_ref().filter(|r| r.frame == fi),
+            ) {
+                let Some(q) = quaternion(rot.value) else {
+                    continue;
+                };
+                let up_z = (q * glam::Vec3A::Z).z;
+                let before = ticks
+                    .cars
+                    .get(&(car.life, fi))
+                    .copied()
+                    .or(ticks.car_median[f])
+                    .map_or(spacing / 2, i64::from)
+                    .min(spacing);
+                let server_tick = tf - before;
+                let vz = vel.value[2];
+                if pos.value[2] < 40.0 && vz.abs() < 60.0 && up_z > 0.9 {
+                    last_ground.insert(car.life, (server_tick, vz));
+                } else if let Some((t_prev, prev_vz)) = last_ground.remove(&car.life) {
+                    let dt = server_tick - t_prev;
+                    let dvz = vz - prev_vz;
+                    if dt > 0 && dt <= 14 && dvz >= 240.0 && vz <= 550.0 {
+                        let ticks_after =
+                            ((dvz - 291.7) / 6.74).clamp(0.0, (dt - 1) as f32).round() as i64;
+                        let t_takeoff = (server_tick - ticks_after).clamp(t_prev + 1, server_tick);
+                        takeoffs
+                            .entry((car.life, run_id))
+                            .or_default()
+                            .push(t_takeoff);
+                    }
+                }
+            }
+        }
+    }
+
+    for life_presses in presses.values_mut() {
+        life_presses.sort_unstable();
+    }
+    let mut samples: HashMap<PlayerKey, Vec<i64>> = HashMap::new();
+    for ((life, rid), life_takeoffs) in takeoffs {
+        let Some(pk) = life_player.get(&life) else {
+            continue;
+        };
+        let Some(life_presses) = presses.get(&(life, rid)) else {
+            continue;
+        };
+        for t_takeoff in life_takeoffs {
+            let lo = t_takeoff - 36;
+            let hi = t_takeoff + 8;
+            let start = life_presses.partition_point(|&pt| pt < lo);
+            let end = life_presses.partition_point(|&pt| pt <= hi);
+            // Match unambiguous single jump press in `[t_takeoff - 36, t_takeoff + 8]`.
+            if end == start + 1 {
+                let shift = t_takeoff - life_presses[start];
+                samples.entry(pk.clone()).or_default().push(shift);
+            }
+        }
+    }
+
+    let mut seeded = HashMap::new();
+    for (pk, mut vals) in samples {
+        if vals.len() < MIN_SAMPLES {
+            continue;
+        }
+        vals.sort_unstable();
+        let med = vals[vals.len() / 2];
+        let q25 = vals[vals.len() / 4];
+        if med >= LEAD_MIN_SHIFT && q25 >= MIN_Q25_SHIFT {
+            seeded.insert(pk, vec![med; 5]);
+        }
+    }
+    seeded
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::decode::{ActorId, NetworkBody, NetworkInputs};
+    use crate::testkit::{frame, replay, sent};
+
+    fn make_car(
+        life: CarLife,
+        pk: &PlayerKey,
+        f: u32,
+        pos_z: f32,
+        vz: f32,
+        jump_raw: Option<u8>,
+    ) -> NetworkCar {
+        NetworkCar {
+            life,
+            player: Some(pk.clone()),
+            player_link_active: true,
+            team: None,
+            body_product_id: None,
+            body: NetworkBody {
+                position: Some(sent([0.0, 0.0, pos_z], f)),
+                rotation: Some(sent([0.0, 0.0, 0.0, 1.0], f)),
+                linear_velocity: Some(sent([0.0, 0.0, vz], f)),
+                ..NetworkBody::default()
+            },
+            boost: None,
+            boost_raw: None,
+            inputs: NetworkInputs {
+                jump_active_raw: jump_raw.map(|v| sent(v, f)),
+                ..NetworkInputs::default()
+            },
+            spawn_pose: None,
+        }
+    }
+
+    #[test]
+    fn seed_leading_player_shifts_detects_remote_and_skips_local_and_lag_free() {
+        let remote_life = CarLife {
+            actor: ActorId(1),
+            created: FrameIndex(0),
+        };
+        let local_life = CarLife {
+            actor: ActorId(2),
+            created: FrameIndex(0),
+        };
+        let remote_pk = PlayerKey("remote".to_owned());
+        let local_pk = PlayerKey("local".to_owned());
+        let mut life_player = HashMap::new();
+        life_player.insert(remote_life, remote_pk.clone());
+        life_player.insert(local_life, local_pk.clone());
+
+        // 30 Hz frames (spacing = 4 ticks -> change_tick(f) = 4*f - 4).
+        // 5 floor takeoffs spaced 40 frames (160 ticks) apart.
+        // Remote press arrives 4 frames (16 ticks) before takeoff; local press arrives at takeoff.
+        let mut frames = Vec::new();
+        let mut remote_raw = 0u8;
+        let mut local_raw = 0u8;
+        for f in 0u32..220 {
+            let mut nf = frame(f, (4 * f) as f32 / 120.0, 4.0 / 120.0);
+            let phase = f % 40;
+            let (r_jump, r_z, r_vz) = if phase == 10 {
+                remote_raw = remote_raw.wrapping_add(1);
+                (Some(remote_raw), 17.0, 0.0)
+            } else if phase == 14 {
+                // Takeoff right at frame 14 (server_tick = 4*14 - 2 = 54, change_tick(10) = 36 -> shift = +16..+18).
+                (None, 30.0, 305.0)
+            } else if phase == 16 {
+                remote_raw = remote_raw.wrapping_add(1);
+                (Some(remote_raw), 60.0, 200.0)
+            } else {
+                (None, 17.0, 0.0)
+            };
+            let (l_jump, l_z, l_vz) = if phase == 14 {
+                local_raw = local_raw.wrapping_add(1);
+                (Some(local_raw), 30.0, 305.0)
+            } else if phase == 16 {
+                local_raw = local_raw.wrapping_add(1);
+                (Some(local_raw), 60.0, 200.0)
+            } else {
+                (None, 17.0, 0.0)
+            };
+            // Frame 0 establishes initial even counter so rising edge is unambiguous.
+            let r_j = if f == 0 { Some(0) } else { r_jump };
+            let l_j = if f == 0 { Some(0) } else { l_jump };
+            nf.cars
+                .push(make_car(remote_life, &remote_pk, f, r_z, r_vz, r_j));
+            nf.cars
+                .push(make_car(local_life, &local_pk, f, l_z, l_vz, l_j));
+            frames.push(nf);
+        }
+        let net = replay(frames);
+        let mut ticks = UpdateTicks {
+            ball: vec![None; net.frames.len()],
+            ball_run_of: vec![None; net.frames.len()],
+            car_median: vec![Some(2); net.frames.len()],
+            ..UpdateTicks::default()
+        };
+        let seeded =
+            seed_leading_player_shifts(&net, Some(&ticks), Withheld::default(), &life_player);
+        assert!(
+            seeded
+                .get(&remote_pk)
+                .is_some_and(|v| v.len() == 5 && (14..=18).contains(&v[0])),
+            "expected remote player seeded around +16, got {seeded:?}"
+        );
+        assert!(
+            !seeded.contains_key(&local_pk),
+            "local player must never be seeded: {seeded:?}"
+        );
+
+        // Lag-free replays must never be seeded.
+        ticks.lag_free = true;
+        let seeded_lf =
+            seed_leading_player_shifts(&net, Some(&ticks), Withheld::default(), &life_player);
+        assert!(seeded_lf.is_empty());
+
+        // Withheld frames must be ignored cleanly.
+        ticks.lag_free = false;
+        let all_withheld = vec![true; net.frames.len()];
+        let seeded_wh = seed_leading_player_shifts(
+            &net,
+            Some(&ticks),
+            Withheld(Some(&all_withheld)),
+            &life_player,
+        );
+        assert!(seeded_wh.is_empty());
     }
 }

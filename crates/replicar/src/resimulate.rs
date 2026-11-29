@@ -58,6 +58,7 @@ fn plan(dodge: &Dodge) -> DodgePlan {
         yaw: dodge.yaw,
         cancel: dodge.cancel,
         first_update: dodge.first_update.map(|(f, t)| (f as usize, t)),
+        hold_offset: None,
     }
 }
 
@@ -117,7 +118,10 @@ pub fn to_group(ticks: Option<&UpdateTicks>, recording: &Recording) -> Resimulat
                     stored.integer = Some(i64::from(*source == AirControlSource::Lookahead));
                 }
                 Choice::FlipPitch(p) => stored.values[0] = Some(*p),
-                Choice::DodgeStart(p) => stored.dodge = Some(dodge(p)),
+                Choice::DodgeStart(p) => {
+                    stored.dodge = Some(dodge(p));
+                    stored.integer = p.hold_offset.map(|h| h as i64);
+                }
                 Choice::AirSchedule(schedule, shift) => {
                     stored.player = Some(schedule.player.0);
                     stored.end_tick = Some(schedule.end_tick);
@@ -227,7 +231,12 @@ pub fn from_group(
             ),
             Question::FlipPitch => Choice::FlipPitch(value(0)?),
             Question::DodgeStart => {
-                Choice::DodgeStart(plan(stored.dodge.as_ref().ok_or_else(|| invalid("dodge"))?))
+                let mut p = plan(stored.dodge.as_ref().ok_or_else(|| invalid("dodge"))?);
+                p.hold_offset = stored
+                    .integer
+                    .map(|h| u64::try_from(h).map_err(|_| invalid("hold offset")))
+                    .transpose()?;
+                Choice::DodgeStart(p)
             }
             Question::AirSchedule => Choice::AirSchedule(
                 AirSchedule {
@@ -303,4 +312,55 @@ pub fn from_group(
             asked: BTreeMap::new(),
         },
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dodge_start_hold_offset_roundtrips_through_resimulation_group() {
+        let life = CarLife {
+            actor: ActorId(7),
+            created: FrameIndex(12),
+        };
+        let mut choices = BTreeMap::new();
+        let with_hold = DodgePlan {
+            activation_frame: 100,
+            start_offset: 11,
+            duration: 14,
+            pitch: -0.75,
+            yaw: 0.5,
+            cancel: 0.25,
+            first_update: Some((101, 2)),
+            hold_offset: Some(6),
+        };
+        let without_hold = DodgePlan {
+            hold_offset: None,
+            ..with_hold
+        };
+        choices.insert(
+            (life, Question::DodgeStart, 0),
+            (99, Choice::DodgeStart(with_hold)),
+        );
+        choices.insert(
+            (life, Question::DodgeStart, 1),
+            (150, Choice::DodgeStart(without_hold)),
+        );
+        let recording = Recording {
+            choices,
+            asked: BTreeMap::new(),
+        };
+        let group = to_group(None, &recording);
+        let (_, restored) = from_group(&group, 200, false).expect("valid group");
+        assert_eq!(restored.choices.len(), 2);
+        match &restored.choices[&(life, Question::DodgeStart, 0)].1 {
+            Choice::DodgeStart(p) => assert_eq!(p.hold_offset, Some(6)),
+            other => panic!("unexpected choice: {other:?}"),
+        }
+        match &restored.choices[&(life, Question::DodgeStart, 1)].1 {
+            Choice::DodgeStart(p) => assert_eq!(p.hold_offset, None),
+            other => panic!("unexpected choice: {other:?}"),
+        }
+    }
 }

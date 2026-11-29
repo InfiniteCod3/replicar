@@ -1,22 +1,22 @@
 //! When the observed throttle, steer, handbrake and boost changes took effect.
 
-use glam::Vec3A;
+use glam::{Quat, Vec3A};
 use replicar_format::FrameIndex;
 use rocketsim::{Arena, CarControls};
 
-use super::{FitContext, GroundSchedule, network_controls, same_car, seed_car, vec3};
+use super::ground_controls::{GroundTarget, refine_ground_controls, rot_err_vec};
+use super::jump_timing::WIDE_MIN_SHIFT;
+use super::{
+    FitContext, GroundSchedule, network_controls, prepare_ball_mode, same_car, seed_car, vec3,
+};
 use crate::decode::NetworkCar;
+use crate::fast_air::{ball_can_touch_tight, single_surface_car_tight};
 use crate::infer::FitQuery;
 
 /// Shifts, in ticks later than the midpoint rule, tried for the observed control changes. A client's replay
 /// shows another car's control changes up to 40 ticks before their effect and some 24 after it (RESULTS.md,
 /// "Client replays: the ground timing fit's shifts").
 const SHIFTS: std::ops::RangeInclusive<i64> = -24..=40;
-
-/// The control shift (`Inference::control_shift`) from which a car's fit also reads the earlier frames whose
-/// changes a shift moves into the span, before the three it always reads. For every car they took the lag-free
-/// players' labels away from the true inputs (RESULTS.md, "The code review's findings").
-const WIDE_MIN_SHIFT: i64 = 6;
 
 /// The longest boost, in midpoint-rule ticks from the frame that shows it on to the one that shows it off, whose
 /// release may lie before the network's: RocketSim, like the game, keeps boosting for 0.1 s (12 ticks) after a
@@ -25,6 +25,99 @@ const LATCH_SPAN: i64 = 16;
 
 /// RocketSim's boost latch, 0.1 s.
 const LATCH_TICKS: i64 = 12;
+
+#[derive(Clone, Copy)]
+struct TargetUpdate {
+    frame: usize,
+    tick: i64,
+    pos: Vec3A,
+    vel: Vec3A,
+    ang_vel: Vec3A,
+    rot: Option<Quat>,
+    boost: Option<f32>,
+    chained: bool,
+    known_tick: bool,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub(super) struct TickCtrl {
+    pub(super) throttle: f32,
+    pub(super) steer: f32,
+    pub(super) handbrake: bool,
+    pub(super) boost: bool,
+}
+
+#[derive(Clone, Copy)]
+struct BoolPattern {
+    start: bool,
+    s1: usize,
+    s2: usize,
+    is_pulse: bool,
+}
+
+impl BoolPattern {
+    fn at(self, k: usize) -> bool {
+        if k < self.s1 || k >= self.s2 {
+            self.start
+        } else {
+            !self.start
+        }
+    }
+}
+
+/// Generates constant, single-switch, and optional coarse 2-switch pulse patterns of length `n`.
+fn switch_patterns(n: usize, with_pulses: bool) -> Vec<BoolPattern> {
+    let mut patterns = Vec::with_capacity(2 * n + 20);
+    patterns.push(BoolPattern {
+        start: false,
+        s1: n,
+        s2: n,
+        is_pulse: false,
+    });
+    patterns.push(BoolPattern {
+        start: true,
+        s1: n,
+        s2: n,
+        is_pulse: false,
+    });
+    for k in 1..n {
+        patterns.push(BoolPattern {
+            start: false,
+            s1: k,
+            s2: n,
+            is_pulse: false,
+        });
+        patterns.push(BoolPattern {
+            start: true,
+            s1: k,
+            s2: n,
+            is_pulse: false,
+        });
+    }
+    if with_pulses && n >= 4 {
+        let mut s1 = 1;
+        while s1 + 2 < n {
+            let mut s2 = s1 + 2;
+            while s2 < n {
+                patterns.push(BoolPattern {
+                    start: false,
+                    s1,
+                    s2,
+                    is_pulse: true,
+                });
+                patterns.push(BoolPattern {
+                    start: true,
+                    s1,
+                    s2,
+                    is_pulse: true,
+                });
+                s2 += 2;
+            }
+            s1 += 2;
+        }
+    }
+    patterns
+}
 
 /// A control change is first seen in the frame after it happened, and each frame's state is 0-4 ticks older
 /// than its time, so the change tick is uncertain by several ticks per event. For a car on a surface (floor,
@@ -44,6 +137,7 @@ pub(in crate::infer) fn fit_ground_timing(
     ctx: FitContext,
     query: &FitQuery,
     scratch: &mut Arena,
+    ball_parked: &mut bool,
     car_shift: Option<i64>,
 ) -> Option<GroundSchedule> {
     let FitQuery {
@@ -74,9 +168,12 @@ pub(in crate::infer) fn fit_ground_timing(
         return None;
     }
     let t_a = ctx.timeline(index) - ticks_before as i64;
-    // The next two updates with chained ticks.
-    let mut found: Vec<(usize, i64, Vec3A, Vec3A)> = Vec::new();
-    for g in index + 1..=(index + 12).min(frames.len() - 1) {
+    let needed = if ctx.fit_on_next_update { 1 } else { 2 };
+    let mut found: Vec<TargetUpdate> = Vec::new();
+    for g in index + 1..=(index + 40).min(frames.len() - 1) {
+        if ctx.timeline(g) - t_a > 36 {
+            break;
+        }
         if !ctx.in_play(g) || ctx.withheld(g) {
             return None;
         }
@@ -86,43 +183,110 @@ pub(in crate::infer) fn fit_ground_timing(
         }
         let at = |f: FrameIndex| f.get() == g;
         let b = &other.body;
-        let (Some(_), Some(v), Some(w)) = (
+        let (Some(p), Some(v), Some(w)) = (
             b.position.as_ref().filter(|x| at(x.frame)),
             b.linear_velocity.as_ref().filter(|x| at(x.frame)),
             b.angular_velocity_raw.as_ref().filter(|x| at(x.frame)),
         ) else {
             continue;
         };
-        let Some(&before) = ticks.cars.get(&(car.life, FrameIndex(g as u32))) else {
-            continue;
+        let gap = (ctx.timeline(g) - ctx.timeline(g - 1)).max(0);
+        let (before, chained, known_tick) =
+            if let Some(&t) = ticks.cars.get(&(car.life, FrameIndex(g as u32))) {
+                (i64::from(t).min(gap), true, true)
+            } else if ctx.fit_on_next_update {
+                if let Some(t) = ticks.car_median[g] {
+                    (i64::from(t).min(gap), false, true)
+                } else {
+                    (gap / 2, false, false)
+                }
+            } else {
+                continue;
+            };
+        let rot = b
+            .rotation
+            .as_ref()
+            .filter(|x| at(x.frame))
+            .map(|r| {
+                let [x, y, z, w] = r.value;
+                Quat::from_xyzw(x, y, z, w)
+            })
+            .filter(|q| q.is_finite() && q.length_squared() > 0.5)
+            .map(Quat::normalize);
+        let boost = if car_shift.is_some_and(|s| s >= WIDE_MIN_SHIFT) {
+            None
+        } else {
+            other
+                .boost
+                .as_ref()
+                .filter(|x| at(x.frame))
+                .map(|x| x.value)
+                .filter(|&tb| tb.is_finite() && tb <= state.boost + 0.5)
         };
-        found.push((
-            g,
-            ctx.timeline(g) - i64::from(before),
-            vec3(v.value),
-            vec3(w.value) * 0.01,
-        ));
-        if found.len() == 2 {
+        found.push(TargetUpdate {
+            frame: g,
+            tick: ctx.timeline(g) - before,
+            pos: vec3(p.value),
+            vel: vec3(v.value),
+            ang_vel: vec3(w.value) * 0.01,
+            rot,
+            boost,
+            chained,
+            known_tick,
+        });
+        if found.len() == needed {
             break;
         }
     }
-    let [first, second] = found[..] else {
+    if found.len() < needed {
         return None;
-    };
-    let (_, t_b, _, _) = first;
-    let (last_frame, t_c, target_vel, target_ang) = if ctx.fit_on_next_update {
-        first
+    }
+    let first_upd = found[0];
+    let target = if ctx.fit_on_next_update {
+        first_upd
     } else {
-        second
+        found[1]
     };
+    let t_b = first_upd.tick;
+    let last_frame = target.frame;
+    let t_c = target.tick;
+    let target_pos = target.pos;
+    let target_vel = target.vel;
+    let target_ang = target.ang_vel;
+    let target_rot = target.rot;
+    let target_boost = target.boost;
+    let target_chained = target.chained;
+    let target_known_tick = target.known_tick;
     let (ticks_ab, ticks_ac) = (t_b - t_a, t_c - t_a);
     if ticks_ab < 1 || (ticks_ac <= ticks_ab && !ctx.fit_on_next_update) || ticks_ac > 24 {
         return None;
     }
+    // If a takeoff impulse already happened by `last_frame` and its jump counter arrives one frame later,
+    // defer to `fit_jump_timing`.
+    if ctx.fit_on_next_update
+        && (target_vel - state.phys.vel).dot(state.phys.rot_mat.z_axis) > 150.0
+    {
+        let mut g = last_frame + 1;
+        while g < frames.len() && ctx.timeline(g) <= t_c + 4 {
+            if let Some(other) = frames[g].cars.iter().find(&same_car)
+                && other.inputs.jump_active_raw.as_ref().map(|v| v.value) != a_counters[0]
+            {
+                return None;
+            }
+            g += 1;
+        }
+    }
     // The observed controls of the frames around the span, at their midpoint-rule switch ticks.
+    // Tick-based lookback/lookahead keeps 120fps replays aligned with 30fps ones.
     let mut entries: Vec<(i64, f32, f32, bool, bool)> = Vec::new();
     let mut first = index.saturating_sub(3);
-    let last = (last_frame + 1).min(frames.len() - 1);
+    while first > 0 && t_a - ctx.timeline(first) < 12 {
+        first -= 1;
+    }
+    let mut last = (last_frame + 1).min(frames.len() - 1);
+    while last + 1 < frames.len() && ctx.timeline(last) - t_c < 4 {
+        last += 1;
+    }
     // A car that lags: every earlier frame a shift can move into the span, and the one before the earliest (the
     // controls in effect before it). The later frames stay at the one after the span: reading every frame a
     // negative shift can move into it took the host's labels away from the true inputs (RESULTS.md, "The code
@@ -140,13 +304,21 @@ pub(in crate::infer) fn fit_ground_timing(
             continue;
         };
         let controls = network_controls(other);
-        entries.push((
+        let entry = (
             ctx.control_change_tick(g),
             controls.throttle,
             controls.steer,
             controls.handbrake,
             controls.boost,
-        ));
+        );
+        if entries.last().is_none_or(|prev| {
+            prev.1.to_bits() != entry.1.to_bits()
+                || prev.2.to_bits() != entry.2.to_bits()
+                || prev.3 != entry.3
+                || prev.4 != entry.4
+        }) {
+            entries.push(entry);
+        }
     }
     let own = network_controls(car);
     let own_entry = (t_a, own.throttle, own.steer, own.handbrake, own.boost);
@@ -154,137 +326,690 @@ pub(in crate::infer) fn fit_ground_timing(
     let changes = entries.windows(2).any(|w| {
         w[1].0 + SHIFTS.end() >= t_a
             && w[1].0 + SHIFTS.start() <= t_c
-            && ((w[0].1 - w[1].1).abs() > 0.1 || (w[0].2 - w[1].2).abs() > 0.1 || w[0].3 != w[1].3)
+            && ((w[0].1 - w[1].1).abs() > 0.1
+                || (w[0].2 - w[1].2).abs() > 0.1
+                || w[0].3 != w[1].3
+                || w[0].4 != w[1].4)
     });
-    if !changes {
+    // Check nearby handbrake / boost activity for independent channel timing.
+    // Tighten to a local window around the shifted span so we never invent handbrake/boost on plain driving.
+    let shift_hint = car_shift.unwrap_or(0);
+    let hb_lo = t_a - shift_hint - 6;
+    let hb_hi = t_c - shift_hint + 6;
+    let bst_lo = t_a - shift_hint - 10;
+    let bst_hi = t_c - shift_hint + 10;
+    let mut edge_first = first;
+    while edge_first > 0 && ctx.timeline(edge_first) > bst_lo.min(hb_lo) {
+        edge_first -= 1;
+    }
+    let mut edge_last = last;
+    while edge_last + 1 < frames.len() && ctx.timeline(edge_last) < bst_hi.max(hb_hi) {
+        edge_last += 1;
+    }
+    let mut any_hb_on = false;
+    let mut any_boost_on = false;
+    let mut any_boost_off = false;
+    let mut first_boost_raw: Option<u8> = None;
+    let mut boost_counter_changed = false;
+    if ctx.fit_on_next_update {
+        for g in edge_first..=edge_last {
+            if !ctx.in_play(g) || ctx.withheld(g) {
+                continue;
+            }
+            let Some(other) = frames[g].cars.iter().find(&same_car) else {
+                continue;
+            };
+            let tg = ctx.timeline(g);
+            let c = network_controls(other);
+            if tg >= hb_lo && tg <= hb_hi {
+                any_hb_on |= c.handbrake;
+            }
+            if tg >= bst_lo && tg <= bst_hi {
+                any_boost_on |= c.boost;
+                any_boost_off |= !c.boost;
+                if let Some(raw) = other.inputs.boost_active_raw.as_ref().map(|v| v.value) {
+                    if let Some(prev) = first_boost_raw {
+                        if prev != raw {
+                            boost_counter_changed = true;
+                        }
+                    } else {
+                        first_boost_raw = Some(raw);
+                    }
+                }
+            }
+        }
+    }
+    // Only refine handbrake when the network actually shows handbrake in or right next to this interval.
+    let can_refine_hb = ctx.fit_on_next_update && any_hb_on;
+    let can_refine_boost = ctx.fit_on_next_update
+        && state.boost > 0.5
+        && ((any_boost_on && any_boost_off) || boost_counter_changed);
+    if !ctx.fit_on_next_update && !changes {
         return None;
     }
     let controls_at = |shift: i64, tau: i64| {
         let i = entries.partition_point(|e| e.0 + shift <= tau);
         if i == 0 { own_entry } else { entries[i - 1] }
     };
+    let pos_weight = if target_known_tick { 1.0 / 3.0 } else { 0.0 };
     // The scratch arena holds this car and the ball as the simulation has it; other cars are not modelled.
     let scratch_ball = ball;
-    // The span simulated with the switches moved by `shift`, the boost up from `release.0` to `release.1`.
-    let mut simulate = |shift: i64, release: Option<(i64, i64)>| {
-        scratch.set_ball_state(scratch_ball);
+    let max_horizon = ticks_ac as usize
+        + if can_refine_hb || can_refine_boost {
+            18
+        } else {
+            0
+        };
+    let can_boost = can_refine_boost
+        || can_refine_hb
+        || state.is_boosting
+        || own.boost
+        || entries.iter().any(|e| e.4);
+    let near_ball = ball_can_touch_tight(state, &scratch_ball, max_horizon, can_boost, false)
+        || !single_surface_car_tight(state, max_horizon, can_boost, false);
+    prepare_ball_mode(scratch, ball_parked, near_ball.then_some(scratch_ball));
+    let eval_tape = |scratch: &mut Arena, tape: &[TickCtrl]| -> (f32, f32) {
+        if near_ball {
+            scratch.set_ball_state(scratch_ball);
+        }
         seed_car(scratch, *state, now_tick);
-        for tau in t_a + 1..=t_c {
-            let e = controls_at(shift, tau);
-            let released = release.is_some_and(|(from, to)| tau >= from && tau < to);
+        for c in tape {
             scratch.set_car_controls(
                 0,
                 CarControls {
-                    throttle: e.1,
-                    steer: e.2,
-                    handbrake: e.3,
-                    boost: e.4 && !released,
+                    throttle: c.throttle,
+                    steer: c.steer,
+                    handbrake: c.handbrake,
+                    boost: c.boost,
                     ..CarControls::default()
                 },
             );
             scratch.step_tick();
         }
         let end = scratch.get_car_state(0);
-        (end.phys.ang_vel - target_ang).length() / 0.3 + (end.phys.vel - target_vel).length() / 50.0
+        let phys = (end.phys.pos - target_pos).length() * pos_weight
+            + (end.phys.vel - target_vel).length() / 50.0
+            + rot_err_vec(&end.phys.rot_mat, target_rot).length() / 0.02
+            + (end.phys.ang_vel - target_ang).length() / 0.3;
+        (phys, end.boost)
     };
-    // Shifts whose switches fall on the same ticks of the span give the same simulation: one cost each.
-    let mut costs: Vec<(i64, f32)> = Vec::new();
-    let mut simulated: Vec<(Vec<u32>, f32)> = Vec::new();
-    for shift in SHIFTS {
-        let key: Vec<u32> = (t_a + 1..=t_c)
-            .map(|tau| entries.partition_point(|e| e.0 + shift <= tau) as u32)
-            .collect();
-        if let Some((_, cost)) = simulated.iter().find(|(k, _)| *k == key) {
-            costs.push((shift, *cost));
-            continue;
+    const MAX_TICKS: usize = 24;
+    const ZERO_CTRL: TickCtrl = TickCtrl {
+        throttle: 0.0,
+        steer: 0.0,
+        handbrake: false,
+        boost: false,
+    };
+    let n_ticks = ticks_ac as usize;
+    let fill_tape_for_shift = |shift: i64, release: Option<(i64, i64)>, out: &mut [TickCtrl]| {
+        for (k, slot) in out.iter_mut().enumerate() {
+            let tau = t_a + 1 + k as i64;
+            let e = controls_at(shift, tau);
+            let released = release.is_some_and(|(from, to)| tau >= from && tau < to);
+            *slot = TickCtrl {
+                throttle: e.1,
+                steer: e.2,
+                handbrake: e.3,
+                boost: e.4 && !released,
+            };
         }
-        let cost = simulate(shift, None);
-        simulated.push((key, cost));
-        costs.push((shift, cost));
+    };
+    let tape_hash = |t: &[TickCtrl]| -> u64 {
+        let mut h = 0xcbf29ce484222325u64;
+        for c in t {
+            let v = u64::from(c.throttle.to_bits())
+                ^ (u64::from(c.steer.to_bits()) << 32)
+                ^ u64::from(c.handbrake)
+                ^ (u64::from(c.boost) << 1);
+            h = (h ^ v).wrapping_mul(0x100000001b3);
+        }
+        h
+    };
+    let tape_eq = |a: &[TickCtrl], b: &[TickCtrl]| -> bool {
+        a.iter().zip(b.iter()).all(|(x, y)| {
+            x.throttle.to_bits() == y.throttle.to_bits()
+                && x.steer.to_bits() == y.steer.to_bits()
+                && x.handbrake == y.handbrake
+                && x.boost == y.boost
+        })
+    };
+    let mut cand_arr = [ZERO_CTRL; MAX_TICKS];
+    let (shift, mut best_phys, recorded_shift) = if changes {
+        // Shifts whose resulting TickCtrl tapes are identical give the same simulation: one cost each.
+        // Order outward from the car's known shift (or 0) so ties prefer realistic shifts over -24.
+        let preferred = car_shift.unwrap_or(0);
+        let mut ordered_shifts = [0i64; 65];
+        for (idx, s) in SHIFTS.enumerate() {
+            ordered_shifts[idx] = s;
+        }
+        ordered_shifts.sort_by_key(|&s| ((s - preferred).abs(), s.abs(), s));
+        let mut costs = [(0i64, 0.0f32); 65];
+        let mut simulated: Vec<([TickCtrl; MAX_TICKS], u64, f32)> = Vec::with_capacity(16);
+        for (idx, &shift) in ordered_shifts.iter().enumerate() {
+            fill_tape_for_shift(shift, None, &mut cand_arr[..n_ticks]);
+            let h = tape_hash(&cand_arr[..n_ticks]);
+            if let Some(&(_, _, cost)) = simulated
+                .iter()
+                .find(|(k, kh, _)| *kh == h && tape_eq(&k[..n_ticks], &cand_arr[..n_ticks]))
+            {
+                costs[idx] = (shift, cost);
+                continue;
+            }
+            let (cost, _) = eval_tape(scratch, &cand_arr[..n_ticks]);
+            simulated.push((cand_arr, h, cost));
+            costs[idx] = (shift, cost);
+        }
+        // The midpoint rule (shift 0) unless another shift is strictly better.
+        let mut best = costs.iter().position(|(shift, _)| *shift == 0)?;
+        let zero_cost = Some(costs[best].1);
+        for (i, &(_, cost)) in costs.iter().enumerate() {
+            if cost < costs[best].1 - 1e-6 {
+                best = i;
+            }
+        }
+        let chosen = costs[best];
+        let rec = target_chained
+            .then(|| zero_cost.filter(|&z| chosen.1 < z - 1e-6).map(|_| chosen.0))
+            .flatten();
+        (chosen.0, chosen.1, rec)
+    } else {
+        fill_tape_for_shift(shift_hint, None, &mut cand_arr[..n_ticks]);
+        let (cost, _) = eval_tape(scratch, &cand_arr[..n_ticks]);
+        (shift_hint, cost, None)
+    };
+    let mut tape_arr = [ZERO_CTRL; MAX_TICKS];
+    let mut best_arr = [ZERO_CTRL; MAX_TICKS];
+    fill_tape_for_shift(shift, None, &mut tape_arr[..n_ticks]);
+    let tape = &mut tape_arr[..n_ticks];
+    // When not using fit_on_next_update, preserve the original latch-release pass over the two-update span.
+    if !ctx.fit_on_next_update {
+        let mut release: Option<(i64, i64)> = None;
+        let mut release_cost = best_phys;
+        for i in 1..entries.len() {
+            if !entries[i].4 || entries[i - 1].4 {
+                continue;
+            }
+            let to = match (i + 1..entries.len()).find(|&j| !entries[j].4) {
+                Some(off) if entries[off].0 - entries[i].0 > LATCH_SPAN => continue,
+                Some(off) => entries[off].0 + shift,
+                None => entries[i].0 + shift + LATCH_TICKS,
+            };
+            let from = entries[i].0 + shift + 1;
+            for tau in from.max(t_a + 1)..to.min(t_c + 1) {
+                fill_tape_for_shift(shift, Some((tau, to)), &mut cand_arr[..n_ticks]);
+                let (cost, _) = eval_tape(scratch, &cand_arr[..n_ticks]);
+                if cost < release_cost - 1e-6 {
+                    release = Some((tau, to));
+                    release_cost = cost;
+                }
+            }
+        }
+        if release.is_some() {
+            fill_tape_for_shift(shift, release, tape);
+        }
     }
-    // The midpoint rule (shift 0) unless another shift is strictly better.
-    let mut best = costs.iter().position(|(shift, _)| *shift == 0)?;
-    for (i, (_, cost)) in costs.iter().enumerate() {
-        if *cost < costs[best].1 - 1e-6 {
-            best = i;
+    // Optional second grounded update for 2-interval `handbrake_val` and 12-tick boost-latch carryover lookahead.
+    let lookahead_2: Option<(TargetUpdate, Vec<TickCtrl>)> = if can_refine_hb || can_refine_boost {
+        let mut upd2: Option<TargetUpdate> = None;
+        for g in last_frame + 1..=(last_frame + 36).min(frames.len() - 1) {
+            if ctx.timeline(g) - t_c > 18 {
+                break;
+            }
+            if !ctx.in_play(g) || ctx.withheld(g) {
+                break;
+            }
+            let Some(other) = frames[g].cars.iter().find(&same_car) else {
+                break;
+            };
+            if counters(other) != a_counters {
+                break;
+            }
+            let at = |f: FrameIndex| f.get() == g;
+            let b = &other.body;
+            let (Some(p), Some(v), Some(w)) = (
+                b.position.as_ref().filter(|x| at(x.frame)),
+                b.linear_velocity.as_ref().filter(|x| at(x.frame)),
+                b.angular_velocity_raw.as_ref().filter(|x| at(x.frame)),
+            ) else {
+                continue;
+            };
+            let p_vec = vec3(p.value);
+            const OTHER_CAR_DIST_SQ: f32 = 220.0 * 220.0;
+            let close_other = frames[g].cars.iter().any(|c| {
+                c.life != car.life
+                    && c.body.position.as_ref().is_some_and(|op| {
+                        (vec3(op.value) - p_vec).length_squared() < OTHER_CAR_DIST_SQ
+                    })
+            });
+            if close_other {
+                break;
+            }
+            let gap = (ctx.timeline(g) - ctx.timeline(g - 1)).max(0);
+            let (before, chained, known_tick) =
+                if let Some(&t) = ticks.cars.get(&(car.life, FrameIndex(g as u32))) {
+                    (i64::from(t).min(gap), true, true)
+                } else if let Some(t) = ticks.car_median[g] {
+                    (i64::from(t).min(gap), false, true)
+                } else {
+                    (gap / 2, false, false)
+                };
+            let t_c2 = ctx.timeline(g) - before;
+            if t_c2 <= t_c || t_c2 - t_c > 18 {
+                break;
+            }
+            let rot = b
+                .rotation
+                .as_ref()
+                .filter(|x| at(x.frame))
+                .map(|r| {
+                    let [x, y, z, w] = r.value;
+                    Quat::from_xyzw(x, y, z, w)
+                })
+                .filter(|q| q.is_finite() && q.length_squared() > 0.5)
+                .map(Quat::normalize);
+            let boost2 = if car_shift.is_some_and(|s| s >= WIDE_MIN_SHIFT) {
+                None
+            } else {
+                other
+                    .boost
+                    .as_ref()
+                    .filter(|x| at(x.frame))
+                    .map(|x| x.value)
+                    .filter(|&tb| tb.is_finite() && tb <= target_boost.unwrap_or(state.boost) + 0.5)
+            };
+            upd2 = Some(TargetUpdate {
+                frame: g,
+                tick: t_c2,
+                pos: p_vec,
+                vel: vec3(v.value),
+                ang_vel: vec3(w.value) * 0.01,
+                rot,
+                boost: boost2,
+                chained,
+                known_tick,
+            });
+            break;
         }
+        upd2.map(|u2| {
+            let mut ext_entries = entries.clone();
+            let mut ext_last = (u2.frame + 1).min(frames.len() - 1);
+            while ext_last + 1 < frames.len() && ctx.timeline(ext_last) - u2.tick < 4 {
+                ext_last += 1;
+            }
+            for g in (last + 1)..=ext_last {
+                if !ctx.in_play(g) || ctx.withheld(g) {
+                    continue;
+                }
+                let Some(other) = frames[g].cars.iter().find(&same_car) else {
+                    continue;
+                };
+                let c = network_controls(other);
+                ext_entries.push((
+                    ctx.control_change_tick(g),
+                    c.throttle,
+                    c.steer,
+                    c.handbrake,
+                    c.boost,
+                ));
+            }
+            let tail: Vec<TickCtrl> = (t_c + 1..=u2.tick)
+                .map(|tau| {
+                    let i = ext_entries.partition_point(|e| e.0 + shift <= tau);
+                    let e = if i == 0 {
+                        own_entry
+                    } else {
+                        ext_entries[i - 1]
+                    };
+                    TickCtrl {
+                        throttle: e.1,
+                        steer: e.2,
+                        handbrake: e.3,
+                        boost: e.4,
+                    }
+                })
+                .collect();
+            (u2, tail)
+        })
+    } else {
+        None
+    };
+    #[derive(Clone, Copy)]
+    struct Eval1 {
+        phys1: f32,
+        eb1: f32,
+        latched1: bool,
     }
-    let shift = costs[best].0;
-    // An earlier release of a boost no longer than the latch: (release tick, the network's), both replay ticks.
-    let mut release: Option<(i64, i64)> = None;
-    let mut release_cost = costs[best].1;
-    for i in 1..entries.len() {
-        if !entries[i].4 || entries[i - 1].4 {
-            continue;
+    #[derive(Clone, Copy)]
+    struct Eval2 {
+        phys1: f32,
+        phys2: Option<f32>,
+        eb1: f32,
+        eb2: Option<f32>,
+        latched1: bool,
+    }
+    let eval_2_p1 = |scratch: &mut Arena, cand: &[TickCtrl]| -> Eval1 {
+        if near_ball {
+            scratch.set_ball_state(scratch_ball);
         }
-        // Until the frame that shows it off, or, before any does, the latch's end: the earliest it can.
-        let to = match (i + 1..entries.len()).find(|&j| !entries[j].4) {
-            Some(off) if entries[off].0 - entries[i].0 > LATCH_SPAN => continue,
-            Some(off) => entries[off].0 + shift,
-            None => entries[i].0 + shift + LATCH_TICKS,
+        seed_car(scratch, *state, now_tick);
+        for c in cand {
+            scratch.set_car_controls(
+                0,
+                CarControls {
+                    throttle: c.throttle,
+                    steer: c.steer,
+                    handbrake: c.handbrake,
+                    boost: c.boost,
+                    ..CarControls::default()
+                },
+            );
+            scratch.step_tick();
+        }
+        let end1 = scratch.get_car_state(0);
+        let phys1 = (end1.phys.pos - target_pos).length() * pos_weight
+            + (end1.phys.vel - target_vel).length() / 50.0
+            + rot_err_vec(&end1.phys.rot_mat, target_rot).length() / 0.02
+            + (end1.phys.ang_vel - target_ang).length() / 0.3;
+        let eb1 = end1.boost;
+        let latched1 = end1.is_boosting && end1.boosting_time < 0.095;
+        Eval1 {
+            phys1,
+            eb1,
+            latched1,
+        }
+    };
+    let eval_2_tail = |scratch: &mut Arena, p1: Eval1| -> Eval2 {
+        let Some((u2, tail)) = &lookahead_2 else {
+            return Eval2 {
+                phys1: p1.phys1,
+                phys2: None,
+                eb1: p1.eb1,
+                eb2: None,
+                latched1: p1.latched1,
+            };
         };
-        let from = entries[i].0 + shift + 1;
-        for tau in from.max(t_a + 1)..to.min(t_c + 1) {
-            let cost = simulate(shift, Some((tau, to)));
-            if cost < release_cost - 1e-6 {
-                release = Some((tau, to));
-                release_cost = cost;
+        for c in tail {
+            scratch.set_car_controls(
+                0,
+                CarControls {
+                    throttle: c.throttle,
+                    steer: c.steer,
+                    handbrake: c.handbrake,
+                    boost: c.boost,
+                    ..CarControls::default()
+                },
+            );
+            scratch.step_tick();
+        }
+        let end2 = scratch.get_car_state(0);
+        let pw2 = if u2.known_tick { 1.0 / 3.0 } else { 0.0 };
+        let phys2 = (end2.phys.pos - u2.pos).length() * pw2
+            + (end2.phys.vel - u2.vel).length() / 50.0
+            + rot_err_vec(&end2.phys.rot_mat, u2.rot).length() / 0.02
+            + (end2.phys.ang_vel - u2.ang_vel).length() / 0.3;
+        Eval2 {
+            phys1: p1.phys1,
+            phys2: Some(phys2),
+            eb1: p1.eb1,
+            eb2: Some(end2.boost),
+            latched1: p1.latched1,
+        }
+    };
+    let hb_total = |r: Eval2| r.phys1 + 0.30 * r.phys2.unwrap_or(0.0);
+    // Independent handbrake edge/pulse timing inside [t_a + 1..=t_c] with 2-interval carryover scoring.
+    let mut hb_improved = false;
+    if can_refine_hb {
+        let base_p1_ev = eval_2_p1(scratch, tape);
+        let base_eval = eval_2_tail(scratch, base_p1_ev);
+        let base_p1 = base_eval.phys1;
+        let base_total = hb_total(base_eval);
+        if base_p1.is_finite() && base_total.is_finite() && base_total > 0.04 {
+            let mut best_cand: Option<(f32, f32)> = None;
+            for pat in switch_patterns(n_ticks, true) {
+                if tape
+                    .iter()
+                    .enumerate()
+                    .all(|(k, c)| c.handbrake == pat.at(k))
+                {
+                    continue;
+                }
+                let min_drop = if pat.is_pulse { 0.08 } else { 0.04 };
+                let max_ratio = if pat.is_pulse { 0.88 } else { 0.94 };
+                let limit = (base_total - min_drop)
+                    .min(base_total * max_ratio)
+                    .min(best_cand.map_or(base_total, |b| b.1) - 1e-6);
+                if limit <= 0.0 {
+                    continue;
+                }
+                cand_arr[..n_ticks].copy_from_slice(tape);
+                for (k, c) in cand_arr[..n_ticks].iter_mut().enumerate() {
+                    c.handbrake = pat.at(k);
+                }
+                let p1 = eval_2_p1(scratch, &cand_arr[..n_ticks]);
+                if !p1.phys1.is_finite() || p1.phys1 > base_p1 + 0.05 || p1.phys1 >= limit {
+                    continue;
+                }
+                let res = eval_2_tail(scratch, p1);
+                let total = hb_total(res);
+                if total.is_finite() && total < limit {
+                    best_arr[..n_ticks].copy_from_slice(&cand_arr[..n_ticks]);
+                    best_cand = Some((res.phys1, total));
+                }
+            }
+            if let Some((p1, _)) = best_cand {
+                tape.copy_from_slice(&best_arr[..n_ticks]);
+                best_phys = p1;
+                hb_improved = true;
             }
         }
     }
-    // The schedule for the interval to the next update, in sim ticks.
-    let mut schedule = vec![(
-        now_tick,
-        own_entry.1,
-        own_entry.2,
-        own_entry.3,
-        own_entry.4,
-        None,
-    )];
-    for e in &entries {
-        let tick = now_tick as i64 + (e.0 + shift - t_a);
-        if tick > now_tick as i64 {
-            schedule.push((tick as u64, e.1, e.2, e.3, e.4, None));
-        } else {
-            // A switch at or before the update replaces the starting controls.
-            schedule[0] = (now_tick, e.1, e.2, e.3, e.4, None);
+    // Independent boost edge/pulse timing inside [t_a + 1..=t_c] with 12-tick boost-latch
+    // carryover guard (only when a boost edge occurs nearby).
+    let mut bst_improved = false;
+    if can_refine_boost {
+        let base_p1_ev = eval_2_p1(scratch, tape);
+        let base_eval = eval_2_tail(scratch, base_p1_ev);
+        let base_phys = base_eval.phys1;
+        let boost_pen1 =
+            |eb1: f32| target_boost.map_or(0.0, |tb| ((eb1 - tb).abs() - 1.0).max(0.0) / 3.0);
+        let boost_2 = |r: Eval2| -> f32 {
+            let Some((p2, eb2, (u2, _))) = r
+                .phys2
+                .zip(r.eb2)
+                .zip(lookahead_2.as_ref())
+                .map(|((a, b), c)| (a, b, c))
+            else {
+                return 0.0;
+            };
+            let pen2 = u2
+                .boost
+                .map_or(0.0, |tb2| ((eb2 - tb2).abs() - 1.0).max(0.0) / 3.0);
+            p2 + pen2
+        };
+        let base_p2 = boost_2(base_eval);
+        let couple_2 = lookahead_2.is_some() && base_eval.latched1;
+        let base_total =
+            base_phys + boost_pen1(base_eval.eb1) + if couple_2 { 0.35 * base_p2 } else { 0.0 };
+        if base_phys.is_finite() && base_total.is_finite() && base_total > 0.04 {
+            let next_boost_off = !controls_at(shift, t_c + 1).4;
+            let mut best_cand: Option<(f32, f32)> = None;
+            for pat in switch_patterns(n_ticks, boost_counter_changed) {
+                if tape.iter().enumerate().all(|(k, c)| c.boost == pat.at(k)) {
+                    continue;
+                }
+                let min_drop = if pat.is_pulse { 0.08 } else { 0.04 };
+                let max_ratio = if pat.is_pulse { 0.88 } else { 0.94 };
+                let best_gain = best_cand.map_or(0.0, |b| b.1);
+                let total_limit = (base_total - min_drop)
+                    .min(base_total * max_ratio)
+                    .min(base_total - best_gain - 1e-6);
+                if total_limit <= 0.0 {
+                    continue;
+                }
+                cand_arr[..n_ticks].copy_from_slice(tape);
+                for (k, c) in cand_arr[..n_ticks].iter_mut().enumerate() {
+                    c.boost = pat.at(k);
+                }
+                let p1 = eval_2_p1(scratch, &cand_arr[..n_ticks]);
+                // Without 2-interval lookahead, never arm a brand-new 12-tick boost latch near `t_c`
+                // that will forcibly spill into the next interval when observed boost is off after `t_c`.
+                if lookahead_2.is_none()
+                    && !state.is_boosting
+                    && next_boost_off
+                    && p1.latched1
+                    && !base_eval.latched1
+                {
+                    continue;
+                }
+                let max_slack = if couple_2 && !p1.latched1 { 0.12 } else { 0.02 };
+                if !p1.phys1.is_finite() || p1.phys1 > base_phys + max_slack {
+                    continue;
+                }
+                let t1 = p1.phys1 + boost_pen1(p1.eb1);
+                if !t1.is_finite() || t1 >= total_limit {
+                    continue;
+                }
+                let need_tail = lookahead_2.is_some() && (couple_2 || p1.latched1);
+                let (total, phys1_slack) = if need_tail {
+                    let res = eval_2_tail(scratch, p1);
+                    let cand_p2 = boost_2(res);
+                    if !couple_2 && res.latched1 && cand_p2 > base_p2 + 0.15 {
+                        continue;
+                    }
+                    let unlatch_win = couple_2 && !res.latched1 && cand_p2 < base_p2 - 0.50;
+                    let slack = if unlatch_win { 0.12 } else { 0.02 };
+                    let tot = t1 + if couple_2 { 0.35 * cand_p2 } else { 0.0 };
+                    (tot, slack)
+                } else {
+                    (t1, 0.02)
+                };
+                if !total.is_finite() || p1.phys1 > base_phys + phys1_slack {
+                    continue;
+                }
+                let gain = base_total - total;
+                if total < base_total - min_drop
+                    && total < base_total * max_ratio
+                    && gain > best_gain + 1e-6
+                {
+                    best_arr[..n_ticks].copy_from_slice(&cand_arr[..n_ticks]);
+                    best_cand = Some((p1.phys1, gain));
+                }
+            }
+            if let Some((phys, _)) = best_cand {
+                tape.copy_from_slice(&best_arr[..n_ticks]);
+                best_phys = phys;
+                bst_improved = true;
+            }
         }
     }
-    if let Some((from, to)) = release {
-        let (from, to) = (
-            (now_tick as i64 + from - t_a) as u64,
-            (now_tick as i64 + to - t_a) as u64,
+    // Continuous analog steer/throttle refinement across the grounded interval.
+    let mut ctrl_improved = false;
+    if ctx.fit_on_next_update {
+        let ground_target = GroundTarget {
+            pos: target_pos,
+            vel: target_vel,
+            ang_vel: target_ang,
+            rot: target_rot,
+            pos_weight,
+            known_tick: target_known_tick,
+        };
+        ctrl_improved = refine_ground_controls(
+            scratch,
+            scratch_ball,
+            near_ball,
+            *state,
+            now_tick,
+            &ground_target,
+            tape,
+            best_phys,
         );
-        // The controls in effect at the release, with the boost released, and those at its end (the network's
-        // switch off, or the latch's end before the frames show one: the boost the network holds comes back).
-        let at = |tick: u64| schedule.iter().rev().find(|e| e.0 <= tick).copied();
-        let (released, end) = (at(from), at(to));
-        if let Some(e) = released {
-            schedule.push((from, e.1, e.2, e.3, false, None));
-        }
-        if let Some(e) = end {
-            schedule.push((to, e.1, e.2, e.3, e.4, None));
-        }
-        schedule.sort_by_key(|e| e.0);
-        schedule.dedup_by(|later, earlier| {
-            later.0 == earlier.0 && {
-                *earlier = *later;
-                true
-            }
-        });
-        for e in &mut schedule {
-            if e.0 >= from && e.0 < to {
-                e.4 = false;
+        // Joint handbrake <-> steer re-coupling: if LM significantly shifted steer/throttle on a
+        // powerslide interval, re-check single-switch handbrake edges under the fitted controls.
+        if can_refine_hb && ctrl_improved {
+            let base_p1_ev = eval_2_p1(scratch, tape);
+            let base_eval = eval_2_tail(scratch, base_p1_ev);
+            let base_p1 = base_eval.phys1;
+            let base_total = hb_total(base_eval);
+            if base_p1.is_finite() && base_total.is_finite() && base_total > 0.05 {
+                let mut best_re: Option<(f32, f32)> = None;
+                for pat in switch_patterns(n_ticks, false) {
+                    if tape
+                        .iter()
+                        .enumerate()
+                        .all(|(k, c)| c.handbrake == pat.at(k))
+                    {
+                        continue;
+                    }
+                    let limit = (base_total - 0.05)
+                        .min(base_total * 0.92)
+                        .min(best_re.map_or(base_total, |b| b.1) - 1e-6);
+                    if limit <= 0.0 {
+                        continue;
+                    }
+                    cand_arr[..n_ticks].copy_from_slice(tape);
+                    for (k, c) in cand_arr[..n_ticks].iter_mut().enumerate() {
+                        c.handbrake = pat.at(k);
+                    }
+                    let p1 = eval_2_p1(scratch, &cand_arr[..n_ticks]);
+                    if !p1.phys1.is_finite() || p1.phys1 > base_p1 + 0.05 || p1.phys1 >= limit {
+                        continue;
+                    }
+                    let res = eval_2_tail(scratch, p1);
+                    let total = hb_total(res);
+                    if total.is_finite() && total < limit {
+                        best_arr[..n_ticks].copy_from_slice(&cand_arr[..n_ticks]);
+                        best_re = Some((res.phys1, total));
+                    }
+                }
+                if let Some((p1, _)) = best_re {
+                    tape.copy_from_slice(&best_arr[..n_ticks]);
+                    hb_improved = true;
+                    refine_ground_controls(
+                        scratch,
+                        scratch_ball,
+                        near_ball,
+                        *state,
+                        now_tick,
+                        &ground_target,
+                        tape,
+                        p1,
+                    );
+                }
             }
         }
     }
-    let zero_cost = costs.iter().find(|(s, _)| *s == 0).map(|c| c.1);
+    if !changes && !hb_improved && !bst_improved && !ctrl_improved {
+        return None;
+    }
+    // Build the compact schedule covering [now_tick + 1..=now_tick + ticks_ab].
+    let ab = ticks_ab as usize;
+    let mut schedule = Vec::with_capacity(ab);
+    let first_c = tape[0];
+    schedule.push((
+        now_tick,
+        first_c.throttle,
+        first_c.steer,
+        first_c.handbrake,
+        first_c.boost,
+        None,
+    ));
+    for k in 1..ab {
+        if tape[k] != tape[k - 1] {
+            let c = tape[k];
+            schedule.push((
+                now_tick + 1 + k as u64,
+                c.throttle,
+                c.steer,
+                c.handbrake,
+                c.boost,
+                None,
+            ));
+        }
+    }
     Some(GroundSchedule {
         end_tick: now_tick + ticks_ab as u64,
         entries: schedule,
-        shift: zero_cost
-            .filter(|&z| costs[best].1 < z - 1e-6)
-            .map(|_| shift),
+        shift: recorded_shift,
         jump_only: false,
     })
 }

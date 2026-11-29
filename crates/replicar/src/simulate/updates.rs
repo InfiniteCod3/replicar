@@ -108,17 +108,22 @@ pub(crate) fn network_controls(car: &NetworkCar) -> CarControls {
     }
 }
 
-/// A jump's impulse is not yet in the updates: the car is low and no update at `frame` shows it rising.
-pub(super) fn jump_impulse_unseen(car: &NetworkCar, frame: FrameIndex) -> bool {
-    car.body
-        .position
-        .as_ref()
-        .is_some_and(|p| p.value[2] < 50.0)
+/// A jump's impulse is not yet in the updates: the car is on a surface (or near the floor) and no update at
+/// `frame` shows it rising along its up axis.
+pub(super) fn jump_impulse_unseen(car: &NetworkCar, frame: FrameIndex, state: &CarState) -> bool {
+    let on_surface = state.is_on_ground()
+        || car
+            .body
+            .position
+            .as_ref()
+            .is_some_and(|p| p.value[2] < 50.0);
+    let up = state.phys.rot_mat.z_axis;
+    on_surface
         && !car
             .body
             .linear_velocity
             .as_ref()
-            .is_some_and(|v| v.frame == frame && v.value[2] > 150.0)
+            .is_some_and(|v| v.frame == frame && Vec3A::from(v.value).dot(up) > 150.0)
 }
 
 /// A dodge's impulse is not yet in the updates: the car is airborne and has no velocity update at `frame`.
@@ -134,13 +139,28 @@ pub(super) fn dodge_impulse_unseen(car: &NetworkCar, frame: FrameIndex, state: &
 
 /// The dodge torque of a car whose dodge counter turned odd at frame `g`. The replay sends the torque only
 /// when it changes (a dodge in the same direction as the last has an old stamp: 22% of activations on a host
-/// replay), and it can arrive a frame after the counter: the value visible a frame later is the one in
-/// effect, unless the car has no later frame.
+/// replay), and it can arrive several frames after the counter (especially on leading/remote cars): prefer a
+/// torque updated at or after frame `g` while this dodge counter stays active, else the carried-over torque.
 pub(crate) fn dodge_torque(
     frames: &[NetworkFrame],
     g: usize,
     car: &NetworkCar,
 ) -> Option<[f32; 3]> {
+    let active = car.inputs.dodge_active_raw.as_ref().map(|d| d.value);
+    for k in g..=(g + 6).min(frames.len().saturating_sub(1)) {
+        let Some(other) = frames[k].cars.iter().find(|c| c.life == car.life) else {
+            break;
+        };
+        if k > g && other.inputs.dodge_active_raw.as_ref().map(|d| d.value) != active {
+            break;
+        }
+        if let Some(t) = other.inputs.dodge_torque_raw.as_ref()
+            && t.frame.get() >= g
+            && t.value.iter().all(|v| v.is_finite())
+        {
+            return Some(t.value);
+        }
+    }
     let later = frames
         .get(g + 1)
         .and_then(|frame| frame.cars.iter().find(|c| c.life == car.life));
@@ -151,6 +171,7 @@ pub(crate) fn dodge_torque(
         .as_ref()
         .or(car.inputs.dodge_torque_raw.as_ref())
         .map(|t| t.value)
+        .filter(|v| v.iter().all(|x| x.is_finite()))
 }
 
 /// RocketSim limits speeds at the start of each tick, so a state read after a step can exceed the limits

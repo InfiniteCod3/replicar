@@ -2,6 +2,7 @@
 //! between, and the cars drive on the controls the network values and the counters say (docs/v2-plan.md,
 //! section 4.2). The simulator contains no fitting.
 
+mod air_boost;
 mod car;
 mod pads;
 mod players;
@@ -11,7 +12,9 @@ mod updates;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use replicar_format::{AirControlSource, FrameIndex, GroundControlSource, PlayerIndex};
-use rocketsim::{Arena, ArenaConfig, ArenaEvent, ArenaState, CarControls, DemoMode, GameMode};
+use rocketsim::{
+    Arena, ArenaConfig, ArenaEvent, ArenaMemWeightMode, ArenaState, CarControls, DemoMode, GameMode,
+};
 
 pub use players::SimPlayer;
 pub(crate) use updates::{dodge_torque, network_controls};
@@ -20,6 +23,7 @@ use crate::decode::{ActorId, CarLife, GameState, NetworkCar, NetworkFrame, Netwo
 use crate::infer::{AirSchedule, GroundSchedule, Inference};
 use crate::update_ticks::UpdateTicks;
 use crate::{Error, Meshes};
+use air_boost::{AirBoostSchedule, AirThrottleSchedule};
 use car::CarTrack;
 use pads::Pads;
 use players::Players;
@@ -29,7 +33,24 @@ const MAX_GAP_TICKS: u64 = 1200;
 /// A car whose fitted control shift (`Inference::control_shift`) is at least this many ticks in most of its life's
 /// frames so far shows its controls ahead of their effect (a remote player whose inputs the server buffers): in
 /// the air its boost, throttle and handbrake follow the shifted switches too.
-const LEAD_MIN_SHIFT: i64 = 6;
+pub(super) const LEAD_MIN_SHIFT: i64 = 6;
+
+/// Offset within `[0, span]` at which a leading car's replicated boost drain snapshot from `frame_tick`
+/// takes effect: `ReplicatedBoostAmount` lives on `CarComponent_Boost_TA` alongside `boost_active_raw`,
+/// leading `RBState` by `shift`, and unlike discrete control edges (midpoint `- spacing / 2`) is an
+/// instantaneous snapshot at `frame_tick - 2 + shift`.
+fn boost_snapshot_offset(
+    frame_tick: i64,
+    shift: i64,
+    interval_start: i64,
+    span: u64,
+) -> Option<u64> {
+    if shift < LEAD_MIN_SHIFT {
+        return None;
+    }
+    let offset = frame_tick - 2 + shift - interval_start;
+    (offset <= span as i64).then_some(offset.max(0) as u64)
+}
 
 /// How long after the counter's press a leading car's double jump waits for an update to show it: its control
 /// shift. The double-jump counter leads by about half as much as the jump counter (whose lead is the shift), so an
@@ -149,6 +170,8 @@ struct PendingDodge {
     life: CarLife,
     start_tick: u64,
     end_tick: u64,
+    /// Optional sim tick through which a ground takeoff jump stays held before releasing for the press.
+    hold_until: Option<u64>,
     pitch: f32,
     yaw: f32,
     cancel: f32,
@@ -357,6 +380,7 @@ fn recent_jump(
     f: usize,
     car: &NetworkCar,
     airborne: Option<usize>,
+    max_ticks: f32,
 ) -> bool {
     let counters = |g: usize| {
         frames[g].cars.iter().find(|c| c.life == car.life).map(|c| {
@@ -370,15 +394,102 @@ fn recent_jump(
     let Some(now) = counters(f) else {
         return false;
     };
-    (f.saturating_sub(10).max(1)..=f).rev().any(|g| {
-        counters(g).is_some_and(|c| {
+    let t_now = frames[f].time;
+    let max_secs = max_ticks / 120.0;
+    let mut g = f;
+    while g >= 1 {
+        if t_now - frames[g].time > max_secs && f - g > 10 {
+            break;
+        }
+        if counters(g).is_some_and(|c| {
             // An absent counter is 0, as in the counter rule.
             let jump = c.0.unwrap_or(0);
             let changed = counters(g - 1).is_some_and(|before| before.0.unwrap_or(0) != jump);
             (jump % 2 == 1 || changed)
                 && ((c.1, c.2) == (now.1, now.2) || airborne.is_none_or(|a| a < g))
-        })
-    })
+        }) {
+            return true;
+        }
+        g -= 1;
+    }
+    false
+}
+
+/// Whether `car`'s jump counter changes (or dodge counter rises) shortly after frame `f`, within
+/// `max_ticks` ticks in active play: catches takeoffs whose body update arrives before `jump_active_raw`.
+fn soon_jump(
+    frames: &[NetworkFrame],
+    withheld: Option<&[bool]>,
+    f: usize,
+    car: &NetworkCar,
+    max_ticks: f32,
+) -> bool {
+    let base_jump = car.inputs.jump_active_raw.as_ref().map_or(0, |v| v.value);
+    let base_dodge = car.inputs.dodge_active_raw.as_ref().map_or(0, |v| v.value);
+    let t_now = frames[f].time;
+    let max_secs = max_ticks / 120.0;
+    for (g, frame) in frames.iter().enumerate().skip(f + 1) {
+        if frame.time - t_now > max_secs {
+            break;
+        }
+        if !frame
+            .game_state
+            .as_ref()
+            .is_some_and(|s| s.value == crate::decode::GameState::Active)
+            || withheld.is_some_and(|w| w.get(g).copied().unwrap_or(false))
+        {
+            break;
+        }
+        let Some(other) = frame.cars.iter().find(|c| c.life == car.life) else {
+            break;
+        };
+        let jump = other.inputs.jump_active_raw.as_ref().map_or(0, |v| v.value);
+        let dodge = other
+            .inputs
+            .dodge_active_raw
+            .as_ref()
+            .map_or(0, |v| v.value);
+        if jump != base_jump || (dodge != base_dodge && dodge % 2 == 1) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether `life` has another fresh velocity update within `max_ticks` ticks after `f`.
+fn has_future_vel_update(
+    frames: &[NetworkFrame],
+    withheld: Option<&[bool]>,
+    f: usize,
+    life: CarLife,
+    max_ticks: i64,
+) -> bool {
+    let t0 = f64::from(frames[f].time);
+    for (g, frame) in frames.iter().enumerate().skip(f + 1) {
+        if ((f64::from(frame.time) - t0) * 120.0).round() as i64 > max_ticks {
+            break;
+        }
+        if !frame
+            .game_state
+            .as_ref()
+            .is_some_and(|s| s.value == crate::decode::GameState::Active)
+            || withheld.is_some_and(|w| w.get(g).copied().unwrap_or(false))
+        {
+            break;
+        }
+        let Some(other) = frame.cars.iter().find(|c| c.life == life) else {
+            break;
+        };
+        if other
+            .body
+            .linear_velocity
+            .as_ref()
+            .is_some_and(|v| v.frame.get() == g)
+        {
+            return true;
+        }
+    }
+    false
 }
 
 /// A car's update at the end of a simulated interval, for `switch_by_simulation`.
@@ -417,13 +528,55 @@ impl UpdateTarget {
     }
 }
 
-/// The ticks of one frame's interval and the control switches due in it.
+/// A shift-aligned replicated boost update for a leading car.
+struct BoostUpdate {
+    offset: u64,
+    life: CarLife,
+    frame: FrameIndex,
+    amount: f32,
+}
+
+type IntervalPlan<'a> = (Vec<(u64, &'a NetworkCar)>, Vec<BoostUpdate>);
+/// Unchained early kickoff velocity update `(frame, dt_from_f, window, speed)`.
+type EarlyUnchained = (usize, i64, u64, f32);
+/// Kickoff release estimate: `(release_ticks, per_car_speeds, per_car_early_unchained)`.
+type KickoffRelease = (u64, Vec<Vec<f32>>, Vec<Vec<EarlyUnchained>>);
+
+/// Finds the unique `before` in `0..=w` whose simulated kickoff speed at `release + dt - before` matches `speed`
+/// within 10 UU/s and beats the runner-up by at least 5 UU/s.
+fn best_kickoff_before(speeds: &[f32], release: u64, dt: i64, w: u64, speed: f32) -> Option<u32> {
+    let mut best: Option<(u64, f32)> = None;
+    let mut second = f32::INFINITY;
+    for before in 0..=w {
+        let since = release as i64 + dt - before as i64;
+        if since < 1 || since as usize > speeds.len() {
+            continue;
+        }
+        let err = (speeds[since as usize - 1] - speed).abs();
+        match best {
+            None => best = Some((before, err)),
+            Some((_, best_err)) if err < best_err => {
+                second = best_err;
+                best = Some((before, err));
+            }
+            Some(_) if err < second => second = err,
+            _ => {}
+        }
+    }
+    let (best_before, best_err) = best?;
+    (best_err <= 10.0 && (w == 0 || second >= best_err + 5.0)).then_some(best_before as u32)
+}
+
+/// The ticks of one frame's interval and the control switches and shifted boost updates due in it.
 struct Interval<'a> {
     span: u64,
     remaining: u64,
     /// (ticks after the interval's start, the car whose network controls take effect), in time order.
     switches: Vec<(u64, &'a NetworkCar)>,
     next_switch: usize,
+    /// Shift-aligned boost updates due in this interval, in time order.
+    boost_updates: Vec<BoostUpdate>,
+    next_boost: usize,
 }
 
 struct Simulator<'a, 'i> {
@@ -444,12 +597,23 @@ struct Simulator<'a, 'i> {
     pub(super) early_presses: Vec<EarlyPress>,
     /// The players whose flip reset was inferred since their last frame (`infer_flip_resets`).
     inferred_resets: BTreeSet<usize>,
+    /// Slots whose car stood on the ball since its last frame: a flip reset RocketSim made (`note_ball_resets`).
+    pub(super) ball_resets: BTreeSet<usize>,
+    /// This frame is a kickoff released before the last countdown frame (`release_kickoff`): its car updates'
+    /// bodies are not applied.
+    pub(super) released_early: bool,
+    /// Per-(car, frame) update tick overrides (`ticks_before`) for unchained kickoff updates: places early
+    /// unchained moving updates at the exact tick after release matching their speed from rest.
+    kickoff_car_ticks: HashMap<(CarLife, FrameIndex), u32>,
     /// The players pressing a double jump or a dodge in the coming step (`infer_flip_resets`).
     action_presses: BTreeSet<usize>,
     /// The current interval's boost switches in the air (`plan_air_boost`): sim tick, player slot, boost.
     air_boost: Vec<(u64, usize, bool)>,
     /// The current interval's throttle switches in the air (`plan_air_throttle`): sim tick, player slot, throttle.
     air_throttle: Vec<(u64, usize, f32)>,
+    /// Span-based airborne boost and throttle schedules (`air_boost::plan_air_boost_and_throttle`).
+    air_boost_schedules: Vec<AirBoostSchedule>,
+    air_throttle_schedules: Vec<AirThrottleSchedule>,
     /// The current interval's jump releases (`plan_jump_release`): sim tick, player slot.
     jump_releases: Vec<(u64, usize)>,
     /// The held jumps of cars showing their controls ahead of their effect (`leads`), released at their tick:
@@ -464,6 +628,8 @@ struct Simulator<'a, 'i> {
     ramp_cars: Vec<(usize, &'a NetworkCar)>,
     /// Per car life: the frames whose control shift was at least `LEAD_MIN_SHIFT`, and all frames with a shift.
     lead_votes: HashMap<CarLife, (u32, u32)>,
+    /// Per car life: latest `Inference::control_shift` cached in `frame()` (avoids extra inference queries).
+    last_control_shift: HashMap<CarLife, i64>,
     ramp_offset: i64,
     ramp_frame: usize,
     /// Per player slot: what last set the car's pitch, yaw and roll, and its throttle, steer, handbrake and boost.
@@ -491,6 +657,7 @@ pub fn simulate(
         return Err(Error::UnsupportedMode(network.header.game_type.clone()));
     }
     let mut config = ArenaConfig::new(GameMode::Soccar);
+    config.mem_weight_mode = ArenaMemWeightMode::Light;
     config.rng_seed = Some(options.seed);
     if !options.simulated_demolitions {
         // The replay reports every demolition; RocketSim's own rule reproduced 83% of them and invented as many
@@ -513,15 +680,21 @@ pub fn simulate(
         pending_dodges: Vec::new(),
         early_presses: Vec::new(),
         inferred_resets: BTreeSet::new(),
+        ball_resets: BTreeSet::new(),
+        released_early: false,
+        kickoff_car_ticks: HashMap::new(),
         action_presses: BTreeSet::new(),
         air_boost: Vec::new(),
         air_throttle: Vec::new(),
+        air_boost_schedules: Vec::new(),
+        air_throttle_schedules: Vec::new(),
         jump_releases: Vec::new(),
         lead_releases: Vec::new(),
         deferred_dodges: Vec::new(),
         stepped: Vec::new(),
         ramp_cars: Vec::new(),
         lead_votes: HashMap::new(),
+        last_control_shift: HashMap::new(),
         ramp_offset: 0,
         ramp_frame: 0,
         control_sources: Vec::new(),
@@ -628,22 +801,28 @@ impl<'a> Simulator<'a, '_> {
         phases.sort_unstable_by(|a, b| b.cmp(a));
         phases.dedup();
         let span = if simulated { gap } else { 0 };
+        let (switches, boost_updates) = if from_release {
+            // The inputs this frame reports are those held at the release.
+            (frame_cars.iter().map(|&car| (0, car)).collect(), Vec::new())
+        } else {
+            self.switches(&frame_cars, f, replay_tick, span, gap, withheld)
+        };
         let mut interval = Interval {
             span,
             remaining: span,
-            switches: if from_release {
-                // The inputs this frame reports are those held at the release.
-                frame_cars.iter().map(|&car| (0, car)).collect()
-            } else {
-                self.switches(&frame_cars, f, replay_tick, span, gap, withheld)
-            },
+            switches,
             next_switch: 0,
+            boost_updates,
+            next_boost: 0,
         };
         for &car in &frame_cars {
             if let Some(shift) = self.inference.control_shift(car.life) {
                 let votes = self.lead_votes.entry(car.life).or_default();
                 votes.0 += u32::from(shift >= LEAD_MIN_SHIFT);
                 votes.1 += 1;
+                self.last_control_shift.insert(car.life, shift);
+            } else {
+                self.last_control_shift.remove(&car.life);
             }
         }
         self.ramp_cars.clear();
@@ -693,6 +872,7 @@ impl<'a> Simulator<'a, '_> {
             }
         }
         self.advance_to(&mut interval, span, &mut events);
+        self.released_early = false;
         if !self.options.simulated_pad_pickups {
             self.pads.recharge(gap as f32 / 120.0);
         }
@@ -738,6 +918,74 @@ impl<'a> Simulator<'a, '_> {
             self.arena.set_car_state_full(slot, state);
             self.arena.refresh_car_contacts(slot);
             released.push((slot, car));
+        }
+        if std::env::var_os("REPLICAR_NO_EARLY_RELEASE").is_none()
+            && let Some((release, speeds, early_unchained)) =
+                self.release_by_first_updates(&released, f, gap)
+        {
+            if let Some(ticks) = self.ticks {
+                // Place unchained early kickoff updates (`g > f`, below chain speed) at the exact tick
+                // matching their speed from rest instead of `window / 2`.
+                for (i, &(_, car)) in released.iter().enumerate() {
+                    let car_speeds = &speeds[i];
+                    for &(g, dt, w, speed) in &early_unchained[i] {
+                        let at = FrameIndex(g as u32);
+                        if ticks.cars.contains_key(&(car.life, at)) {
+                            continue;
+                        }
+                        if let Some(best_before) =
+                            best_kickoff_before(car_speeds, release, dt, w, speed)
+                        {
+                            self.kickoff_car_ticks.insert((car.life, at), best_before);
+                        }
+                    }
+                }
+            }
+            if release <= gap {
+                // Place any unchained moving update in frame `f` at the exact tick after release matching its
+                // speed from rest, instead of blindly at `release / 2` (which teleports cars backwards).
+                if let Some(ticks) = self.ticks {
+                    let at = FrameIndex(f as u32);
+                    for (i, &(_, car)) in released.iter().enumerate() {
+                        if ticks.cars.contains_key(&(car.life, at)) {
+                            continue;
+                        }
+                        let Some(velocity) =
+                            car.body.linear_velocity.as_ref().filter(|v| v.frame == at)
+                        else {
+                            continue;
+                        };
+                        let speed = glam::Vec3A::from(velocity.value).length();
+                        if speed < 5.0 {
+                            continue;
+                        }
+                        let max_k = (release as usize).min(speeds[i].len());
+                        if let Some((k_obs, err)) = (1..=max_k)
+                            .map(|k| (k, (speeds[i][k - 1] - speed).abs()))
+                            .min_by(|a, b| a.1.total_cmp(&b.1))
+                            && err <= 20.0
+                        {
+                            self.kickoff_car_ticks
+                                .insert((car.life, at), (release - k_obs as u64) as u32);
+                        }
+                    }
+                }
+                return release;
+            }
+            // Released before the last countdown frame (the game state reaches the replay after the cars move):
+            // the cars start this interval as far into their run as the release lies before it.
+            let mut ahead = self.arena.clone();
+            for _ in 0..release - gap {
+                ahead.step_tick();
+            }
+            for &(slot, _) in &released {
+                let state = *ahead.get_car_state(slot);
+                self.arena.set_car_state_full(slot, state);
+                self.arena.refresh_car_contacts(slot);
+            }
+            // This frame's car updates lie before the interval: the run from rest already holds them.
+            self.released_early = true;
+            return gap;
         }
         let mut probe = self.arena.clone();
         let mut speeds = vec![Vec::with_capacity(gap as usize); released.len()];
@@ -787,6 +1035,322 @@ impl<'a> Simulator<'a, '_> {
             .unwrap_or(1)
     }
 
+    /// The kickoff release's ticks before frame `f` from each released car's early updates, preferring chained
+    /// updates (`ticks.cars`) over unchained first updates whose `window / 2` fallback can drift by 1-3 ticks:
+    /// the release at which RocketSim, from rest with the inputs held at the release and subsequent network
+    /// control changes (steering drag, boost latch), best reproduces the speeds of those updates at their ticks.
+    /// Up to `EARLY_RELEASE` ticks before the last countdown frame. `None` without update ticks, when no car
+    /// moves, or when no release reproduces the speeds to about a tick of acceleration.
+    fn release_by_first_updates(
+        &self,
+        released: &[(usize, &'a NetworkCar)],
+        f: usize,
+        gap: u64,
+    ) -> Option<KickoffRelease> {
+        const EARLY_RELEASE: u64 = 12;
+        const LOOKAHEAD: usize = 8;
+        const MAX_LOOKAHEAD_TICKS: i64 = 40;
+        const TOLERANCE: f32 = 25.0;
+        const CHAINED_MIN_SPEED: f32 = 150.0;
+        const CHAINED_MAX_SPEED: f32 = 1100.0;
+        let ticks = self.ticks?;
+        let frames = &self.network.frames;
+        let withheld = |g: usize| {
+            self.options
+                .withheld
+                .as_ref()
+                .is_some_and(|w| w.get(g).copied().unwrap_or(false))
+        };
+        let tick = |g: usize| {
+            ((f64::from(frames[g].time) - f64::from(self.first_time)) * 120.0).round() as i64
+        };
+        let counters = |c: &NetworkCar| {
+            [
+                c.inputs.jump_active_raw.as_ref().map(|v| v.value),
+                c.inputs.double_jump_active_raw.as_ref().map(|v| v.value),
+                c.inputs.dodge_active_raw.as_ref().map(|v| v.value),
+                c.inputs.flip_car_active_raw.as_ref().map(|v| v.value),
+            ]
+        };
+        let ctl_differs = |a: CarControls, b: CarControls| {
+            (a.throttle - b.throttle).abs() > 0.02
+                || (a.steer - b.steer).abs() > 0.02
+                || a.boost != b.boost
+                || a.handbrake != b.handbrake
+        };
+        // Prefer chained updates (whose server tick is exact rather than `window / 2`) before any jump/dodge or
+        // post-release boost/throttle start, simulating subsequent steer/boost-latch changes faithfully.
+        let mut chained_straight: Vec<Option<(i64, f32)>> = vec![None; released.len()];
+        let mut chained_any: Vec<Option<(i64, f32)>> = vec![None; released.len()];
+        let mut fast_any: Vec<Option<(i64, f32)>> = vec![None; released.len()];
+        let mut ctl_events: Vec<Vec<(i64, CarControls)>> = vec![Vec::new(); released.len()];
+        let mut early_unchained: Vec<Vec<(usize, i64, u64, f32)>> =
+            vec![Vec::new(); released.len()];
+        for (i, &(_, car)) in released.iter().enumerate() {
+            let mut base_ctl = updates::network_controls(car);
+            base_ctl.jump = false;
+            let mut prev_ctl = base_ctl;
+            let base_cnt = counters(car);
+            let shift = self.inference.control_shift(car.life).unwrap_or(0);
+            let mut steered = base_ctl.steer.abs() > 0.35;
+            let mut boost_changed = false;
+            for g in (f + 1)..frames.len() {
+                let dt = tick(g) - tick(f);
+                if dt > MAX_LOOKAHEAD_TICKS
+                    || withheld(g)
+                    || frames[g]
+                        .game_state
+                        .as_ref()
+                        .is_none_or(|s| s.value != GameState::Active)
+                {
+                    break;
+                }
+                let Some(other) = frames[g].cars.iter().find(|c| c.life == car.life) else {
+                    break;
+                };
+                if counters(other) != base_cnt {
+                    break;
+                }
+                let mut ctl = updates::network_controls(other);
+                ctl.jump = false;
+                // A boost or throttle turn-on after frame `f` has frame-width timing uncertainty (or may reflect
+                // a 1-frame-late kickoff boost counter); boost-off while latched (`base_ctl.boost == true`) is
+                // simulated cleanly by RocketSim's boost latch.
+                if (!base_ctl.boost && ctl.boost)
+                    || (base_ctl.throttle < 0.5 && ctl.throttle >= 0.5)
+                {
+                    break;
+                }
+                let window = tick(g) - tick(g - 1);
+                if ctl_differs(ctl, prev_ctl) {
+                    let dt_switch = (dt - 2 - window / 2 + shift).max(0);
+                    if let Some(last) = ctl_events[i].last_mut()
+                        && last.0 == dt_switch
+                    {
+                        last.1 = ctl;
+                    } else if ctl_events[i].last().is_none_or(|last| dt_switch > last.0) {
+                        ctl_events[i].push((dt_switch, ctl));
+                    }
+                    prev_ctl = ctl;
+                }
+                boost_changed |= ctl.boost != base_ctl.boost;
+                let was_steered = steered;
+                steered |= ctl.steer.abs() > 0.35;
+                let at = FrameIndex(g as u32);
+                let Some(velocity) = other
+                    .body
+                    .linear_velocity
+                    .as_ref()
+                    .filter(|v| v.frame == at)
+                else {
+                    continue;
+                };
+                let speed = glam::Vec3A::from(velocity.value).length();
+                if speed > CHAINED_MAX_SPEED {
+                    break;
+                }
+                let chained_before = ticks.cars.get(&(car.life, at)).copied();
+                if chained_before.is_none() && speed >= 30.0 {
+                    early_unchained[i].push((g, dt, window.max(0) as u64, speed));
+                }
+                if speed < CHAINED_MIN_SPEED {
+                    continue;
+                }
+                let before = chained_before
+                    .or(ticks.car_median[g])
+                    .map_or(window / 2, i64::from)
+                    .min(window.max(0));
+                let entry = (dt - before, speed);
+                if fast_any[i].is_none() {
+                    fast_any[i] = Some(entry);
+                }
+                if chained_before.is_some() {
+                    if chained_any[i].is_none() {
+                        chained_any[i] = Some(entry);
+                    }
+                    if !was_steered && !boost_changed && chained_straight[i].is_none() {
+                        chained_straight[i] = Some(entry);
+                    }
+                    break;
+                }
+            }
+        }
+        // Fallback: each car's first update from frame `from` on (original behavior).
+        let firsts_from = |from: usize| -> Vec<Option<(i64, f32)>> {
+            released
+                .iter()
+                .map(|&(_, car)| {
+                    for g in from..(f + LOOKAHEAD).min(frames.len()) {
+                        if withheld(g)
+                            || frames[g]
+                                .game_state
+                                .as_ref()
+                                .is_none_or(|s| s.value != GameState::Active)
+                        {
+                            return None;
+                        }
+                        let other = frames[g].cars.iter().find(|c| c.life == car.life)?;
+                        let at = FrameIndex(g as u32);
+                        let Some(velocity) = other
+                            .body
+                            .linear_velocity
+                            .as_ref()
+                            .filter(|v| v.frame == at)
+                        else {
+                            continue;
+                        };
+                        let window = if g == f {
+                            gap as i64
+                        } else {
+                            tick(g) - tick(g - 1)
+                        };
+                        let before = ticks
+                            .cars
+                            .get(&(car.life, at))
+                            .copied()
+                            .or(ticks.car_median[g])
+                            .map_or(window / 2, i64::from)
+                            .min(window.max(0));
+                        let speed = glam::Vec3A::from(velocity.value).length();
+                        return (speed >= 5.0).then_some((tick(g) - tick(f) - before, speed));
+                    }
+                    None
+                })
+                .collect()
+        };
+        let fallback_next = firsts_from(f + 1);
+        let fallback_here = if fallback_next.iter().flatten().count() == 0 {
+            firsts_from(f)
+        } else {
+            Vec::new()
+        };
+        let candidates: [&[Option<(i64, f32)>]; 5] = [
+            &chained_straight,
+            &chained_any,
+            &fast_any,
+            &fallback_next,
+            &fallback_here,
+        ];
+        if candidates.iter().all(|c| c.iter().flatten().count() == 0) {
+            return None;
+        }
+        let max_target_dt = candidates
+            .iter()
+            .flat_map(|c| c.iter().flatten().map(|u| u.0))
+            .chain(early_unchained.iter().flatten().map(|u| u.1))
+            .max()
+            .unwrap_or(0)
+            .max(0) as u64;
+        let max_release = gap + EARLY_RELEASE;
+        let any_ctl_change = ctl_events.iter().any(|ev| !ev.is_empty());
+        if !any_ctl_change {
+            let horizon = (max_release + max_target_dt).min(240) as usize;
+            let mut probe = self.arena.clone();
+            let mut speeds = vec![Vec::with_capacity(horizon); released.len()];
+            for _ in 0..horizon {
+                probe.step_tick();
+                for (i, &(slot, _)) in released.iter().enumerate() {
+                    speeds[i].push(probe.get_car_state(slot).phys.vel.length());
+                }
+            }
+            for targets in candidates {
+                let used = targets.iter().flatten().count();
+                if used == 0 {
+                    continue;
+                }
+                let cost = |release: u64| -> f32 {
+                    targets
+                        .iter()
+                        .zip(&speeds)
+                        .filter_map(|(first, speeds)| {
+                            let (after, speed) = (*first)?;
+                            let since = release as i64 + after;
+                            let simulated = if since <= 0 {
+                                0.0
+                            } else {
+                                speeds[(since as usize - 1).min(speeds.len() - 1)]
+                            };
+                            Some((simulated - speed).abs())
+                        })
+                        .sum()
+                };
+                if let Some(release) =
+                    (1..=max_release).min_by(|&a, &b| cost(a).total_cmp(&cost(b)))
+                    && cost(release) / used as f32 <= TOLERANCE
+                {
+                    return Some((release, speeds, early_unchained));
+                }
+            }
+            return None;
+        }
+        // Control-aware path: step a shared prefix for `release = 1..=max_release`, then fork to apply
+        // `frames[g]` controls over `dt = 0..max_target_dt`.
+        let after_steps = max_target_dt.min(MAX_LOOKAHEAD_TICKS as u64) as usize;
+        let mut base_probe = self.arena.clone();
+        let mut prefix_speeds = vec![Vec::with_capacity(max_release as usize); released.len()];
+        let mut all_speeds: Vec<Vec<Vec<f32>>> = Vec::with_capacity(max_release as usize);
+        for release in 1..=max_release {
+            base_probe.step_tick();
+            for (i, &(slot, _)) in released.iter().enumerate() {
+                prefix_speeds[i].push(base_probe.get_car_state(slot).phys.vel.length());
+            }
+            let mut p_probe = base_probe.clone();
+            let mut ev_idx = vec![0usize; released.len()];
+            let mut r_speeds: Vec<Vec<f32>> = prefix_speeds
+                .iter()
+                .map(|p| {
+                    let mut v = Vec::with_capacity(release as usize + after_steps);
+                    v.extend_from_slice(p);
+                    v
+                })
+                .collect();
+            for dt in 0..after_steps {
+                for (i, &(slot, _)) in released.iter().enumerate() {
+                    while ev_idx[i] < ctl_events[i].len() && ctl_events[i][ev_idx[i]].0 <= dt as i64
+                    {
+                        p_probe.set_car_controls(slot, ctl_events[i][ev_idx[i]].1);
+                        ev_idx[i] += 1;
+                    }
+                }
+                p_probe.step_tick();
+                for (i, &(slot, _)) in released.iter().enumerate() {
+                    r_speeds[i].push(p_probe.get_car_state(slot).phys.vel.length());
+                }
+            }
+            all_speeds.push(r_speeds);
+        }
+        for targets in candidates {
+            let used = targets.iter().flatten().count();
+            if used == 0 {
+                continue;
+            }
+            let cost = |release: u64| -> f32 {
+                let speeds = &all_speeds[release as usize - 1];
+                targets
+                    .iter()
+                    .zip(speeds)
+                    .filter_map(|(first, speeds)| {
+                        let (after, speed) = (*first)?;
+                        let since = release as i64 + after;
+                        let simulated = if since <= 0 {
+                            0.0
+                        } else {
+                            speeds[(since as usize - 1).min(speeds.len() - 1)]
+                        };
+                        Some((simulated - speed).abs())
+                    })
+                    .sum()
+            };
+            if let Some(release) = (1..=max_release).min_by(|&a, &b| cost(a).total_cmp(&cost(b)))
+                && cost(release) / used as f32 <= TOLERANCE
+            {
+                let speeds = all_speeds.swap_remove(release as usize - 1);
+                return Some((release, speeds, early_unchained));
+            }
+        }
+        None
+    }
+
     /// The ball's update ticks before its frame: its chain's, else half the window.
     fn ball_ticks(&self, f: usize, simulated: bool, gap: u64) -> u64 {
         match (self.ticks, simulated) {
@@ -795,18 +1359,18 @@ impl<'a> Simulator<'a, '_> {
         }
     }
 
-    /// A car update's ticks before its frame: a fit's, else its own chain's, else the frame's median car, else
-    /// half the window.
+    /// A car update's ticks before its frame: a fit's, else an unchained kickoff speed match, else its own chain's,
+    /// else the frame's median car, else half the window.
     fn car_ticks(&self, car: &NetworkCar, f: usize, simulated: bool, gap: u64) -> u64 {
         match (self.ticks, simulated) {
             (Some(ticks), true) => self
                 .inference
                 .ticks_override(car.life, f)
                 .or_else(|| {
-                    ticks
-                        .cars
+                    self.kickoff_car_ticks
                         .get(&(car.life, FrameIndex(f as u32)))
                         .copied()
+                        .or_else(|| ticks.cars.get(&(car.life, FrameIndex(f as u32))).copied())
                         .or(ticks.car_median[f])
                         .map(u64::from)
                 })
@@ -883,15 +1447,16 @@ impl<'a> Simulator<'a, '_> {
         span: u64,
         gap: u64,
         withheld: bool,
-    ) -> Vec<(u64, &'a NetworkCar)> {
+    ) -> IntervalPlan<'a> {
         if self.ticks.is_none() || span == 0 || withheld {
-            return Vec::new();
+            return (Vec::new(), Vec::new());
         }
         let frames = &self.network.frames;
         let first_time = f64::from(self.first_time);
         let tick_of = |x: usize| ((f64::from(frames[x].time) - first_time) * 120.0).round() as i64;
         let interval_start = replay_tick as i64 - gap as i64;
         let mut switches: Vec<(u64, &'a NetworkCar)> = Vec::new();
+        let mut boost_updates: Vec<BoostUpdate> = Vec::new();
         for &car in cars {
             let Some(shift) = self.inference.control_shift(car.life) else {
                 switches.push(((gap / 2).saturating_sub(2).min(span), car));
@@ -899,9 +1464,27 @@ impl<'a> Simulator<'a, '_> {
             };
             let mut in_effect: Option<&'a NetworkCar> = None;
             let mut later: Vec<(u64, &'a NetworkCar)> = Vec::new();
-            // The frames whose switch can fall in this interval: further back the larger the shift.
-            let back = 4 + shift.unsigned_abs() as usize / 3;
-            for g in f.saturating_sub(back)..=(f + 4).min(frames.len() - 1) {
+            // Tick-based lookback/lookahead handles both 120fps replays and large shifts cleanly.
+            let want_lo = interval_start - shift.max(0) - 16;
+            let want_hi = interval_start + span as i64 - shift.min(0) + 16;
+            let mut g_lo = f;
+            while g_lo > 0 && tick_of(g_lo) > want_lo {
+                g_lo -= 1;
+            }
+            let mut g_hi = f;
+            while g_hi + 1 < frames.len() && tick_of(g_hi) < want_hi {
+                g_hi += 1;
+            }
+            let last_bf = self.cars.get(&car.life).and_then(|t| t.last_boost_frame);
+            for g in g_lo..=g_hi {
+                if self
+                    .options
+                    .withheld
+                    .as_ref()
+                    .is_some_and(|w| w.get(g).copied().unwrap_or(false))
+                {
+                    continue;
+                }
                 let Some(other) = frames[g].cars.iter().find(|c| c.life == car.life) else {
                     continue;
                 };
@@ -916,6 +1499,18 @@ impl<'a> Simulator<'a, '_> {
                 } else if switch as u64 <= span {
                     later.push((switch as u64, other));
                 }
+                if let Some(offset) = boost_snapshot_offset(tick_of(g), shift, interval_start, span)
+                    && let Some(b) = &other.boost
+                    && b.frame.get() == g
+                    && last_bf.is_none_or(|prev| b.frame > prev)
+                {
+                    boost_updates.push(BoostUpdate {
+                        offset,
+                        life: car.life,
+                        frame: b.frame,
+                        amount: b.value,
+                    });
+                }
             }
             if let Some(other) = in_effect {
                 switches.push((0, other));
@@ -923,67 +1518,114 @@ impl<'a> Simulator<'a, '_> {
             switches.extend(later);
         }
         switches.sort_by_key(|(switch, _)| *switch);
-        switches
+        boost_updates.sort_by_key(|u| (u.offset, u.frame));
+        (switches, boost_updates)
     }
 
-    /// Steps the arena to `target` ticks after the interval's start, applying the control switches due.
+    /// Steps the arena to `target` ticks after the interval's start, applying the control switches and
+    /// shift-aligned boost updates due.
     fn advance_to(&mut self, interval: &mut Interval<'a>, target: u64, events: &mut Vec<SimEvent>) {
         let target = target.min(interval.span);
-        while interval.next_switch < interval.switches.len()
-            && interval.switches[interval.next_switch].0 <= target
-        {
-            let (switch, car) = interval.switches[interval.next_switch];
-            interval.next_switch += 1;
-            let elapsed = interval.span - interval.remaining;
-            if switch > elapsed {
-                self.step(switch - elapsed, events);
-                interval.remaining -= switch - elapsed;
-            }
-            let Some(&(player, created)) = self.players.by_actor.get(&car.life.actor) else {
-                continue;
+        loop {
+            let next_sw = interval
+                .switches
+                .get(interval.next_switch)
+                .map(|&(t, _)| t)
+                .filter(|&t| t <= target);
+            let next_bu = interval
+                .boost_updates
+                .get(interval.next_boost)
+                .map(|u| u.offset)
+                .filter(|&t| t <= target);
+            let Some(next_t) = (match (next_sw, next_bu) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (Some(a), None) => Some(a),
+                (None, Some(b)) => Some(b),
+                (None, None) => None,
+            }) else {
+                break;
             };
-            if created != car.life.created {
-                continue;
+            let elapsed = interval.span - interval.remaining;
+            if next_t > elapsed {
+                self.step(next_t - elapsed, events);
+                interval.remaining -= next_t - elapsed;
             }
-            let next = updates::network_controls(car);
-            let mut controls = *self.arena.get_car_controls(player.get());
-            // In the air only the steer switches: the air fits solve from the car's update with the other controls
-            // as they were (switching boost and throttle there too made the held-out errors worse; RESULTS.md,
-            // "Inputs between frames").
-            if !self.arena.get_car_state(player.get()).is_on_ground() {
-                controls.steer = next.steer;
-                if self.leads(car.life) {
-                    controls.throttle = next.throttle;
-                    controls.boost = next.boost;
-                    // Air controls from the steer (no solved ones): the shifted steer too.
-                    if self
-                        .control_sources
-                        .get(player.get())
-                        .is_some_and(|s| s.0 == AirControlSource::Steer)
-                    {
-                        if next.handbrake {
-                            controls.roll = next.steer;
-                        } else {
-                            controls.yaw = next.steer;
-                        }
-                        if next.handbrake {
-                            controls.yaw = 0.0;
-                        } else {
-                            controls.roll = 0.0;
+            while interval.next_boost < interval.boost_updates.len()
+                && interval.boost_updates[interval.next_boost].offset <= next_t
+            {
+                let update = &interval.boost_updates[interval.next_boost];
+                let (life, b_frame, b_val) = (update.life, update.frame, update.amount);
+                interval.next_boost += 1;
+                let Some(&(player, created)) = self.players.by_actor.get(&life.actor) else {
+                    continue;
+                };
+                if created != life.created {
+                    continue;
+                }
+                let track = self.cars.entry(life).or_default();
+                if track.last_boost_frame.is_some_and(|prev| b_frame <= prev) {
+                    continue;
+                }
+                track.last_boost_frame = Some(b_frame);
+                let slot = player.get();
+                let mut state = *self.arena.get_car_state(slot);
+                if !state.is_demoed {
+                    state.boost = b_val;
+                    self.arena.set_car_state_full(slot, state);
+                    self.arena.refresh_car_sticky_gate(slot);
+                }
+            }
+            while interval.next_switch < interval.switches.len()
+                && interval.switches[interval.next_switch].0 <= next_t
+            {
+                let (_, car) = interval.switches[interval.next_switch];
+                interval.next_switch += 1;
+                let Some(&(player, created)) = self.players.by_actor.get(&car.life.actor) else {
+                    continue;
+                };
+                if created != car.life.created {
+                    continue;
+                }
+                let next = updates::network_controls(car);
+                let mut controls = *self.arena.get_car_controls(player.get());
+                // In the air only the steer switches: the air fits solve from the car's update with the other controls
+                // as they were (switching boost and throttle there too made the held-out errors worse; RESULTS.md,
+                // "Inputs between frames").
+                if !self.arena.get_car_state(player.get()).is_on_ground() {
+                    controls.steer = next.steer;
+                    // RocketSim ramps handbrake_val in the air and carries it into the landing.
+                    controls.handbrake = next.handbrake;
+                    if self.leads(car.life) {
+                        controls.throttle = next.throttle;
+                        controls.boost = next.boost;
+                        // Air controls from the steer (no solved ones): the shifted steer too.
+                        if self
+                            .control_sources
+                            .get(player.get())
+                            .is_some_and(|s| s.0 == AirControlSource::Steer)
+                        {
+                            if next.handbrake {
+                                controls.roll = next.steer;
+                            } else {
+                                controls.yaw = next.steer;
+                            }
+                            if next.handbrake {
+                                controls.yaw = 0.0;
+                            } else {
+                                controls.roll = 0.0;
+                            }
                         }
                     }
-                    // The handbrake too: it picks roll or yaw, and RocketSim carries its value into the landing.
-                    controls.handbrake = next.handbrake;
+                    self.arena.set_car_controls(player.get(), controls);
+                    continue;
                 }
+                controls.throttle = next.throttle;
+                controls.steer = next.steer;
+                controls.handbrake = next.handbrake;
+                controls.boost = next.boost;
                 self.arena.set_car_controls(player.get(), controls);
-                continue;
+                sources(&mut self.control_sources, player.get()).1 = GroundControlSource::Network;
             }
-            controls.throttle = next.throttle;
-            controls.steer = next.steer;
-            controls.handbrake = next.handbrake;
-            controls.boost = next.boost;
-            self.arena.set_car_controls(player.get(), controls);
-            sources(&mut self.control_sources, player.get()).1 = GroundControlSource::Network;
         }
         let elapsed = interval.span - interval.remaining;
         if target > elapsed {
@@ -1024,6 +1666,8 @@ impl<'a> Simulator<'a, '_> {
             }
             self.drive_ramps(sim_tick);
             self.drive_ground_schedules(sim_tick);
+            self.drive_air_boost_schedules(sim_tick);
+            self.drive_air_throttle_schedules(sim_tick);
             self.switch_air_boost(sim_tick);
             self.switch_air_throttle(sim_tick);
             self.press_dodges(sim_tick);
@@ -1041,8 +1685,28 @@ impl<'a> Simulator<'a, '_> {
                     .copied()
                     .map(|event| SimEvent { sim_tick, event }),
             );
+            self.note_ball_resets();
         }
         updates::limit_velocities(&mut self.arena, self.players.len());
+    }
+
+    /// Cars RocketSim has standing on the ball after this tick: three wheels on it, which resets the flip. The
+    /// stand lasts a tick or two, between frames, so the frame's counter rule (`actions`) never saw the car on
+    /// anything and set the jump flag again from counters older than the reset; the next dodge then needed an
+    /// inferred reset at its press (a quarter of the flip resets used on GC 1v1 replays).
+    fn note_ball_resets(&mut self) {
+        /// The ball's centre from the car's (UU): its radius and the wheels' reach.
+        const ON_BALL: f32 = 140.0;
+        let ball = self.arena.get_ball_state().phys.pos;
+        for slot in 0..self.players.len() {
+            let state = self.arena.get_car_state(slot);
+            if state.is_on_ground()
+                && !state.is_demoed
+                && (ball - state.phys.pos).length() < ON_BALL
+            {
+                self.ball_resets.insert(slot);
+            }
+        }
     }
 
     /// A fitted or deferred dodge is planned for the player.
@@ -1122,9 +1786,19 @@ impl<'a> Simulator<'a, '_> {
             let airborne = !self.arena.get_car_state(slot).is_on_ground();
             let shift = self.inference.control_shift(car.life).unwrap_or(0);
             let f = self.ramp_frame;
-            // (switch tick, half gap, throttle, steer) of this car life's frames around this one.
+            // (switch tick, half gap, throttle, steer) of this car life's frames around this shifted tick.
+            let want_lo = t - shift - 16;
+            let want_hi = t - shift + 16;
+            let mut g_lo = f;
+            while g_lo > 0 && tick_of(g_lo) > want_lo {
+                g_lo -= 1;
+            }
+            let mut g_hi = f;
+            while g_hi + 1 < frames.len() && tick_of(g_hi) < want_hi {
+                g_hi += 1;
+            }
             let mut points: Vec<(i64, i64, f32, f32)> = Vec::new();
-            for g in f.saturating_sub(8)..=(f + 8).min(frames.len() - 1) {
+            for g in g_lo..=g_hi {
                 let Some(other) = frames[g].cars.iter().find(|c| c.life == car.life) else {
                     continue;
                 };
@@ -1198,7 +1872,11 @@ impl<'a> Simulator<'a, '_> {
                 continue;
             };
             if created != car.life.created
-                || self.ground_schedules.iter().any(|(p, _)| *p == player)
+                || self.ground_schedules.iter().any(|(p, s)| {
+                    *p == player
+                        && s.end_tick > start
+                        && (s.jump_only || s.entries.iter().any(|e| e.5.is_some()))
+                })
             {
                 continue;
             }
@@ -1215,52 +1893,124 @@ impl<'a> Simulator<'a, '_> {
                     .is_some_and(|v| v.frame == frame && v.value % 2 == 1)
                     && before.as_ref().is_none_or(|v| v.value % 2 == 0)
             };
+            let rose_even =
+                |now: &Option<crate::decode::NetworkValue<u8>>,
+                 before: &Option<crate::decode::NetworkValue<u8>>| {
+                    now.as_ref().is_some_and(|v| {
+                        v.frame == frame
+                            && v.value % 2 == 0
+                            && before
+                                .as_ref()
+                                .is_some_and(|b| b.value != v.value && b.value % 2 == 0)
+                    })
+                };
             let Some(velocity) = car
                 .body
                 .linear_velocity
                 .as_ref()
                 .filter(|v| v.frame == frame)
             else {
+                // Keep a waiting impulse deferral from firing blindly in an un-updated frame gap
+                // while another body update still arrives before `until`.
+                if let Some(d) = self
+                    .deferred_dodges
+                    .iter_mut()
+                    .find(|d| d.life == car.life && d.from > 0)
+                    && start + span < d.until
+                    && has_future_vel_update(
+                        frames,
+                        self.options.withheld.as_deref(),
+                        f,
+                        car.life,
+                        16,
+                    )
+                {
+                    d.from = d.from.max(start + span + 1);
+                }
                 continue;
             };
             let update = span - self.car_ticks(car, f, true, gap).min(span);
             if update == 0 {
-                // An update from before the interval that shows a deferred double jump's rise: it is behind.
+                // An update from before the interval that shows a deferred air press's impulse: it is behind.
                 if let Some(i) = self
                     .deferred_dodges
                     .iter()
                     .position(|d| d.life == car.life && d.from > 0)
                 {
-                    let state = self.arena.get_car_state(player.get());
-                    let rise = (glam::Vec3A::from(velocity.value) - state.phys.vel)
-                        .dot(state.phys.rot_mat.z_axis);
-                    if rise > 200.0 {
+                    let d = self.deferred_dodges[i];
+                    let mut state = *self.arena.get_car_state(player.get());
+                    let dv = glam::Vec3A::from(velocity.value) - state.phys.vel;
+                    let is_double = d.pitch == 0.0 && d.yaw == 0.0;
+                    let seen = if is_double {
+                        dv.dot(state.phys.rot_mat.z_axis) > 200.0
+                    } else {
+                        dv.with_z(0.0).length() > 250.0
+                    };
+                    if seen {
                         self.deferred_dodges.remove(i);
+                        let airborne_now = !state.is_on_ground()
+                            || car
+                                .body
+                                .position
+                                .as_ref()
+                                .is_some_and(|p| p.frame == frame && p.value[2] > 50.0);
+                        if airborne_now {
+                            state.has_jumped = true;
+                            state.is_jumping = false;
+                            if is_double {
+                                state.has_double_jumped = true;
+                            } else {
+                                state.has_flipped = true;
+                                state.is_flipping = true;
+                                state.flip_rel_torque = glam::Vec3A::new(-d.yaw, -d.pitch, 0.0);
+                                state.flip_time = 0.0;
+                            }
+                            self.arena.set_car_state_full(player.get(), state);
+                        }
                     }
                 }
                 continue;
             }
             let state = self.arena.get_car_state(player.get());
             let airborne = !state.is_on_ground() || state.phys.pos.z > 50.0;
-            let rule = (gap / 2).saturating_sub(2).min(update - 1);
-            // A leading car's double jump deferred from an earlier frame: pressed where this update places it, or
-            // at the midpoint rule when the update shows the rise but not where; else it waits past this update.
+            let mut rule = (gap / 2).saturating_sub(2).min(update - 1);
+            // If jump is still held at the interval start, pressing on step 1 would be released first by
+            // `press_early` and shifted to step 2; start `rule` at 1 when `update >= 2` so `release_before_presses`
+            // releases cleanly on step 1 and presses on step 2.
+            if rule == 0 && update >= 2 && state.prev_controls().jump {
+                rule = 1;
+            }
+            // A leading car's double jump or dodge deferred from an earlier frame: pressed where this update
+            // places it, or at the midpoint rule when the update shows the impulse but not where; else it waits
+            // past this update.
             if airborne
                 && let Some(i) = self
                     .deferred_dodges
                     .iter()
                     .position(|d| d.life == car.life && d.from > 0)
             {
-                let up = state.phys.rot_mat.z_axis;
-                let rise = (glam::Vec3A::from(velocity.value) - state.phys.vel).dot(up);
+                let d = self.deferred_dodges[i];
+                let kind = if d.pitch == 0.0 && d.yaw == 0.0 {
+                    EarlyKind::DoubleJump
+                } else {
+                    EarlyKind::Dodge {
+                        pitch: d.pitch,
+                        yaw: d.yaw,
+                    }
+                };
+                let v_now = glam::Vec3A::from(velocity.value);
+                let dv = v_now - state.phys.vel;
+                let impulse_seen = match kind {
+                    EarlyKind::DoubleJump => dv.dot(state.phys.rot_mat.z_axis) > 200.0,
+                    EarlyKind::Dodge { .. } => dv.with_z(0.0).length() > 250.0,
+                    EarlyKind::Jump => false,
+                };
                 let timed = self
                     .options
                     .air_boost_timing
-                    .then(|| {
-                        self.impulse_tick(car, f, EarlyKind::DoubleJump, update, rule, switches)
-                    })
+                    .then(|| self.impulse_tick(car, f, kind, (update, rule), switches, false))
                     .flatten();
-                let tick = timed.or((rise > 200.0).then_some(rule));
+                let tick = timed.or(impulse_seen.then_some(rule));
                 if let Some(tick) = tick {
                     self.deferred_dodges.remove(i);
                     if timed.is_some() {
@@ -1269,103 +2019,290 @@ impl<'a> Simulator<'a, '_> {
                     self.early_presses.push(EarlyPress {
                         player,
                         life: car.life,
-                        kind: EarlyKind::DoubleJump,
+                        kind,
                         tick: start + tick + 1,
                         update_tick: start + update,
                         applied: false,
                     });
                     continue;
                 }
-                let dodge = &mut self.deferred_dodges[i];
-                dodge.from = dodge.from.max(start + update + 1);
-                dodge.until = dodge.until.max(dodge.from + 60);
+                // If an airborne car with a waiting deferred dodge already exhibits RocketSim's
+                // unmistakable flip Z-damping (`0.15s..0.65s` after flip start) while horizontal
+                // velocity is flat, the real flip already occurred earlier (e.g. inside a 50-50):
+                // drop the stale deferral instead of firing a phantom +500 UU/s flip late.
+                let slot = player.get();
+                let stale_zdamp = matches!(kind, EarlyKind::Dodge { .. })
+                    && update >= 4
+                    && !state.is_on_ground()
+                    && !state.wheels_with_contact().iter().any(Option::is_some)
+                    && dv.with_z(0.0).length() < 150.0
+                    && !self.may_touch(slot, v_now, update)
+                    && {
+                        let c_now = *self.arena.get_car_controls(slot);
+                        let boost_up = c_now.boost && state.phys.rot_mat.x_axis.z > 0.3;
+                        let expected_vz = state.phys.vel.z - 650.0 * (update as f32 / 120.0);
+                        let upward_zdamp = state.phys.vel.z > 80.0
+                            && v_now.z < expected_vz - 45.0
+                            && v_now.z > -30.0;
+                        let downward_zdamp = !boost_up
+                            && expected_vz < -35.0
+                            && v_now.z > expected_vz + 25.0
+                            && (-30.0..=5.0).contains(&v_now.z);
+                        upward_zdamp || downward_zdamp
+                    };
+                if stale_zdamp {
+                    self.deferred_dodges.remove(i);
+                } else {
+                    let dodge = &mut self.deferred_dodges[i];
+                    dodge.from = dodge.from.max(start + span + 1);
+                }
             }
             // A dodge or double jump the counters show, pressed before the update; when that does not apply (a
             // fit plans the dodge, or the simulated car is still on the ground), the frame may still show the
-            // takeoff of the jump before it.
-            let air_press = if rose(
+            // takeoff of the jump before it. Even-step dodge counter rises (`2 -> 4`, e.g. wavedashes that
+            // start and land within one network frame gap) are caught ONLY when this update confirms the impulse
+            // (never deferred to fire later in midair).
+            let dodge_rose_odd = rose(
                 &car.inputs.dodge_active_raw,
                 &previous.inputs.dodge_active_raw,
-            ) {
+            );
+            let dodge_rose_even = !dodge_rose_odd
+                && rose_even(
+                    &car.inputs.dodge_active_raw,
+                    &previous.inputs.dodge_active_raw,
+                );
+            let air_press = if dodge_rose_odd {
                 updates::dodge_torque(frames, f, car).and_then(|[tx, ty, _]| {
                     let (pitch, yaw) = (-ty / 2.24, -tx / 2.60);
                     (!dodge_fitted
                         && !dodge_planned
                         && airborne
                         && (pitch * pitch + yaw * yaw).sqrt() > 0.01)
-                        .then_some(EarlyKind::Dodge { pitch, yaw })
+                        .then_some((EarlyKind::Dodge { pitch, yaw }, None))
+                })
+            } else if dodge_rose_even {
+                updates::dodge_torque(frames, f, car).and_then(|[tx, ty, _]| {
+                    let (pitch, yaw) = (-ty / 2.24, -tx / 2.60);
+                    if dodge_fitted
+                        || dodge_planned
+                        || !airborne
+                        || (pitch * pitch + yaw * yaw).sqrt() <= 0.01
+                    {
+                        return None;
+                    }
+                    let kind = EarlyKind::Dodge { pitch, yaw };
+                    let timed = self
+                        .options
+                        .air_boost_timing
+                        .then(|| self.impulse_tick(car, f, kind, (update, rule), switches, true))
+                        .flatten();
+                    let dv_xy = (glam::Vec3A::from(velocity.value) - state.phys.vel)
+                        .with_z(0.0)
+                        .length();
+                    let k = timed.or((dv_xy > 250.0).then_some(rule))?;
+                    Some((kind, Some((k, timed.is_some()))))
                 })
             } else if rose(
                 &car.inputs.double_jump_active_raw,
                 &previous.inputs.double_jump_active_raw,
             ) {
-                (!dodge_fitted && !dodge_planned && airborne).then_some(EarlyKind::DoubleJump)
+                (!dodge_fitted && !dodge_planned && airborne)
+                    .then_some((EarlyKind::DoubleJump, None))
             } else {
                 None
             };
-            let kind = if let Some(kind) = air_press {
-                let timed = self
-                    .options
-                    .air_boost_timing
-                    .then(|| self.impulse_tick(car, f, kind, update, rule, switches))
-                    .flatten();
-                if timed.is_some() {
-                    self.diagnostics.air_presses_timed += 1;
+            let kind = if let Some((kind, even_timed)) = air_press {
+                if let Some((k, was_timed)) = even_timed {
+                    if was_timed {
+                        self.diagnostics.air_presses_timed += 1;
+                    }
+                    (kind, k)
+                } else {
+                    let timed = self
+                        .options
+                        .air_boost_timing
+                        .then(|| self.impulse_tick(car, f, kind, (update, rule), switches, false))
+                        .flatten();
+                    let v_now = glam::Vec3A::from(velocity.value);
+                    let dv = v_now - state.phys.vel;
+                    if timed.is_some() {
+                        self.diagnostics.air_presses_timed += 1;
+                    }
+                    // Defer a counter-early double jump (any car) or a first-kickoff leading dodge (before
+                    // `control_shift` warms up) when this update does not show the impulse yet and a close
+                    // future update carries the unmistakable signature.
+                    let car_shift = self.inference.control_shift(car.life);
+                    let leads = self.leads(car.life);
+                    if timed.is_none()
+                        && let Some(dt) =
+                            self.future_air_press_dt(car, f, kind, state, v_now, start)
+                    {
+                        let (pitch, yaw) = match kind {
+                            EarlyKind::Dodge { pitch, yaw } => (pitch, yaw),
+                            _ => (0.0, 0.0),
+                        };
+                        let from = start + update + dt;
+                        self.deferred_dodges.push(DeferredDodge {
+                            player,
+                            life: car.life,
+                            pitch,
+                            yaw,
+                            from,
+                            until: from + 60,
+                        });
+                        continue;
+                    }
+                    let defer_lead = match kind {
+                        EarlyKind::DoubleJump => timed.is_none(),
+                        EarlyKind::Dodge { .. } => {
+                            timed.is_none() && dv.with_z(0.0).length() <= 250.0
+                        }
+                        EarlyKind::Jump => false,
+                    };
+                    if defer_lead
+                        && leads
+                        && let Some(shift) = car_shift
+                    {
+                        let (pitch, yaw) = match kind {
+                            EarlyKind::Dodge { pitch, yaw } => (pitch, yaw),
+                            _ => (0.0, 0.0),
+                        };
+                        let from = start + rule + 1 + lead_double_jump_delay(shift);
+                        self.deferred_dodges.push(DeferredDodge {
+                            player,
+                            life: car.life,
+                            pitch,
+                            yaw,
+                            from,
+                            until: from + 60,
+                        });
+                        continue;
+                    }
+                    (kind, timed.unwrap_or(rule))
                 }
-                // A leading car's double jump the update does not show: it comes after the counter's press.
-                if timed.is_none()
-                    && kind == EarlyKind::DoubleJump
-                    && self.leads(car.life)
-                    && let Some(shift) = self.inference.control_shift(car.life)
-                {
-                    let from = start + rule + 1 + lead_double_jump_delay(shift);
-                    self.deferred_dodges.push(DeferredDodge {
-                        player,
-                        life: car.life,
-                        pitch: 0.0,
-                        yaw: 0.0,
-                        from,
-                        until: from + 60,
-                    });
-                    continue;
-                }
-                (kind, timed.unwrap_or(rule))
-            } else if (rose(
-                &car.inputs.jump_active_raw,
-                &previous.inputs.jump_active_raw,
-            ) && !dodge_planned
-                && !dodge_fitted)
-                || (state.is_on_ground()
+            } else {
+                let rose_jump = rose(
+                    &car.inputs.jump_active_raw,
+                    &previous.inputs.jump_active_raw,
+                ) && !dodge_planned
+                    && !dodge_fitted;
+                let pos_fresh = car.body.position.as_ref().filter(|p| p.frame == frame);
+                let is_recent = !rose_jump
+                    && state.is_on_ground()
                     && !state.has_jumped
-                    && car.body.position.as_ref().is_some_and(|p| {
-                        p.frame == frame && (p.value[2] < 150.0 || state.is_on_ground())
-                    })
+                    && pos_fresh.is_some()
                     && recent_jump(
                         frames,
                         f,
                         car,
                         self.cars.get(&car.life).and_then(|t| t.airborne_frame),
-                    ))
-            {
+                        if self.leads(car.life) { 80.0 } else { 40.0 },
+                    );
+                let is_soon = !rose_jump
+                    && !is_recent
+                    && state.is_on_ground()
+                    && !state.has_jumped
+                    && pos_fresh.is_some()
+                    && soon_jump(frames, self.options.withheld.as_deref(), f, car, 24.0);
+                if !(rose_jump || is_recent || is_soon) {
+                    continue;
+                }
                 // A jump counter that rose in this frame, or a takeoff in this frame's update while the simulated
-                // car is still on the ground (the counters can lead the updates by frames, and an update showing
-                // the car at rest undoes the simulation's own jump): the jump that took off. Also when a fit plans
-                // the car's dodge or the dodge counter rose with it (a jump-and-dodge whose takeoff the updates
-                // show late): the dodge waits for the car to be airborne, and without this press the takeoff came
-                // from the update alone.
+                // car is still on the ground (the counters can lead or lag the updates by frames, and an update
+                // showing the car at rest undoes the simulation's own jump): the jump that took off. Also when a
+                // fit plans the car's dodge or the dodge counter rose with it (a jump-and-dodge whose takeoff the
+                // updates show late): the dodge waits for the car to be airborne, and without this press the
+                // takeoff came from the update alone.
                 // The rise along the car's up axis, so that a jump off a wall or the ceiling counts as one off
                 // the floor does: the impulse (291.7 UU/s) and the hold force (1,458.3 UU/s^2) push along it,
                 // gravity's share depends on the surface.
                 let up = state.phys.rot_mat.z_axis;
-                let rise = glam::Vec3A::from(velocity.value).dot(up);
+                let v_now = glam::Vec3A::from(velocity.value);
+                let rise = v_now.dot(up);
                 if !state.is_on_ground() || rise <= 150.0 {
                     continue;
                 }
-                let accel = 1458.333 - 650.0 * up.z;
+                // Late-arriving counters (`soon_jump`) must prove the jump against both the end surface
+                // normal and a no-press simulation so curved-wall normal acceleration never fires a
+                // phantom jump.
+                let needs_sim_proof = is_soon;
+                if needs_sim_proof {
+                    let Some(end_up) = car
+                        .body
+                        .rotation
+                        .as_ref()
+                        .filter(|r| r.frame == frame)
+                        .and_then(|r| {
+                            let [x, y, z, w] = r.value;
+                            let q = glam::Quat::from_xyzw(x, y, z, w);
+                            (q.is_finite() && q.length_squared() > 0.5)
+                                .then(|| glam::Mat3A::from_quat(q.normalize()).z_axis)
+                        })
+                    else {
+                        continue;
+                    };
+                    if v_now.dot(end_up) <= 180.0 || (v_now - state.phys.vel).dot(end_up) <= 180.0 {
+                        continue;
+                    }
+                }
+                let accel = (1458.333 - 650.0 * up.z).max(100.0);
                 let since = ((rise - 291.667) / accel * 120.0).round().clamp(1.0, 23.0) as u64;
-                (EarlyKind::Jump, update.saturating_sub(since))
-            } else {
-                continue;
+                let default_k = update.saturating_sub(since);
+                let slot = player.get();
+                let mut chosen_k = default_k;
+                let mut sim_proven = false;
+                let jump_ground_schedule = self.ground_schedules.iter().any(|(p, s)| {
+                    *p == player
+                        && s.end_tick > start
+                        && (s.jump_only || s.entries.iter().any(|e| e.5.is_some()))
+                });
+                if update >= 2
+                    && !jump_ground_schedule
+                    && !self.pending_dodges.iter().any(|d| d.player == player)
+                    && !self.air_boost.iter().any(|b| b.1 == slot)
+                    && let Some(pos) = pos_fresh
+                {
+                    let mut target = UpdateTarget::new(
+                        update,
+                        glam::Vec3A::from(pos.value),
+                        v_now,
+                        car,
+                        switches,
+                    );
+                    target.leads = self.leads(car.life);
+                    let no_press = |c: &mut CarControls, _step: u64, _k: u64| c.jump = false;
+                    let (_, no_press_cost) =
+                        self.best_by_simulation(slot, &target, 0..1, 0, no_press);
+                    let jump_set = |c: &mut CarControls, step: u64, k: u64| c.jump = step > k;
+                    let (_, default_cost) = self.best_by_simulation(
+                        slot,
+                        &target,
+                        default_k..default_k + 1,
+                        default_k,
+                        jump_set,
+                    );
+                    let (sim_k, sim_cost) =
+                        self.best_by_simulation(slot, &target, 0..update, default_k, jump_set);
+                    if needs_sim_proof {
+                        if sim_cost.is_finite()
+                            && sim_cost < no_press_cost * 0.45
+                            && sim_cost < no_press_cost - 10.0
+                            && sim_cost < 20.0
+                        {
+                            chosen_k = sim_k;
+                            sim_proven = true;
+                        }
+                    } else if sim_cost.is_finite()
+                        && sim_cost < default_cost - 1.0
+                        && sim_cost < no_press_cost - 5.0
+                    {
+                        chosen_k = sim_k;
+                    }
+                }
+                if needs_sim_proof && !sim_proven {
+                    continue;
+                }
+                (EarlyKind::Jump, chosen_k)
             };
             self.early_presses.push(EarlyPress {
                 player,
@@ -1375,6 +2312,351 @@ impl<'a> Simulator<'a, '_> {
                 update_tick: start + update,
                 applied: false,
             });
+        }
+        self.plan_presses_ahead(cars, f, span, gap, switches);
+    }
+
+    /// A double jump the next frame's counters show while that frame's car update lies in this interval: the
+    /// update is from before its own interval, so the press belongs here. Left to the next frame, the update set
+    /// the car's flags at its interval's start and the controls never showed the press (half of the double jumps
+    /// without a press on GC 1v1 replays). Timed as an update of this interval is (`impulse_tick`, else the
+    /// midpoint rule).
+    fn plan_presses_ahead(
+        &mut self,
+        cars: &[&'a NetworkCar],
+        f: usize,
+        span: u64,
+        gap: u64,
+        switches: &[(u64, &'a NetworkCar)],
+    ) {
+        let (Some(ticks), Some(next)) = (self.ticks, self.network.frames.get(f + 1)) else {
+            return;
+        };
+        let next_tick =
+            ((f64::from(next.time) - f64::from(self.first_time)) * 120.0).round() as u64;
+        let Some(next_gap) = next_tick
+            .checked_sub(self.previous_tick)
+            .filter(|g| *g > 0 && *g <= MAX_GAP_TICKS)
+        else {
+            return;
+        };
+        let start = self.arena.tick_count();
+        let frame = FrameIndex(f as u32 + 1);
+        for car in next.current_cars() {
+            let Some(&(player, created)) = self.players.by_actor.get(&car.life.actor) else {
+                continue;
+            };
+            let Some(now) = cars.iter().find(|c| c.life == car.life) else {
+                continue;
+            };
+            let Some(velocity) = car
+                .body
+                .linear_velocity
+                .as_ref()
+                .filter(|v| v.frame == frame)
+            else {
+                continue;
+            };
+            if created != car.life.created
+                || self.pending_dodges.iter().any(|d| d.player == player)
+                || self.early_presses.iter().any(|p| p.life == car.life)
+                || self.ground_schedules.iter().any(|(p, s)| {
+                    *p == player
+                        && s.end_tick > start
+                        && (s.jump_only || s.entries.iter().any(|e| e.5.is_some()))
+                })
+            {
+                continue;
+            }
+            // The update's ticks before its own frame, as inferred: at least the next gap puts it in this interval.
+            let Some(before) = ticks
+                .cars
+                .get(&(car.life, frame))
+                .copied()
+                .or(ticks.car_median[f + 1])
+                .map(u64::from)
+                .and_then(|t| t.checked_sub(next_gap))
+            else {
+                continue;
+            };
+            let update = span.saturating_sub(before);
+            let state = self.arena.get_car_state(player.get());
+            let airborne = !state.is_on_ground() || state.phys.pos.z > 50.0;
+            if update == 0 || !airborne {
+                continue;
+            }
+            let mut rule = (gap / 2).saturating_sub(2).min(update - 1);
+            if rule == 0 && update >= 2 && state.prev_controls().jump {
+                rule = 1;
+            }
+            let dv = glam::Vec3A::from(velocity.value) - state.phys.vel;
+            // If a deferred dodge or double jump is already waiting and the next frame's update lies inside
+            // this interval (`update == 0` in the next frame, which would otherwise drop it without pressing),
+            // consume and place it here when the update shows the impulse.
+            if let Some(i) = self
+                .deferred_dodges
+                .iter()
+                .position(|d| d.life == car.life && d.from > 0)
+            {
+                let d = self.deferred_dodges[i];
+                let kind = if d.pitch == 0.0 && d.yaw == 0.0 {
+                    EarlyKind::DoubleJump
+                } else {
+                    EarlyKind::Dodge {
+                        pitch: d.pitch,
+                        yaw: d.yaw,
+                    }
+                };
+                let impulse_seen = match kind {
+                    EarlyKind::DoubleJump => dv.dot(state.phys.rot_mat.z_axis) > 200.0,
+                    EarlyKind::Dodge { .. } => dv.with_z(0.0).length() > 250.0,
+                    EarlyKind::Jump => false,
+                };
+                let timed = self
+                    .options
+                    .air_boost_timing
+                    .then(|| self.impulse_tick(car, f + 1, kind, (update, rule), switches, false))
+                    .flatten();
+                if let Some(tick) = timed.or(impulse_seen.then_some(rule)) {
+                    self.deferred_dodges.remove(i);
+                    if timed.is_some() {
+                        self.diagnostics.air_presses_timed += 1;
+                    }
+                    self.early_presses.push(EarlyPress {
+                        player,
+                        life: car.life,
+                        kind,
+                        tick: start + tick + 1,
+                        update_tick: start + update,
+                        applied: false,
+                    });
+                }
+                continue;
+            }
+            if self.deferred_dodges.iter().any(|d| d.life == car.life) {
+                continue;
+            }
+            let odd = |v: &Option<crate::decode::NetworkValue<u8>>| {
+                v.as_ref()
+                    .is_some_and(|v| v.frame == frame && v.value % 2 == 1)
+            };
+            let even = |v: &Option<crate::decode::NetworkValue<u8>>| {
+                v.as_ref().is_none_or(|v| v.value % 2 == 0)
+            };
+            let even_step =
+                |next_v: &Option<crate::decode::NetworkValue<u8>>,
+                 prev_v: &Option<crate::decode::NetworkValue<u8>>| {
+                    next_v.as_ref().is_some_and(|v| {
+                        v.frame == frame
+                            && v.value % 2 == 0
+                            && prev_v
+                                .as_ref()
+                                .is_some_and(|b| b.value != v.value && b.value % 2 == 0)
+                    })
+                };
+            let dodge_odd = odd(&car.inputs.dodge_active_raw) && even(&now.inputs.dodge_active_raw);
+            let dodge_even =
+                !dodge_odd && even_step(&car.inputs.dodge_active_raw, &now.inputs.dodge_active_raw);
+            let even_timed = if dodge_even && !self.inference.dodge_handled(car.life, f + 1) {
+                updates::dodge_torque(&self.network.frames, f + 1, car).and_then(|[tx, ty, _]| {
+                    let (pitch, yaw) = (-ty / 2.24, -tx / 2.60);
+                    if (pitch * pitch + yaw * yaw).sqrt() <= 0.01 {
+                        return None;
+                    }
+                    let kind = EarlyKind::Dodge { pitch, yaw };
+                    let timed = self
+                        .options
+                        .air_boost_timing
+                        .then(|| {
+                            self.impulse_tick(car, f + 1, kind, (update, rule), switches, true)
+                        })
+                        .flatten();
+                    let k = timed.or((dv.with_z(0.0).length() > 250.0).then_some(rule))?;
+                    Some((kind, k, timed.is_some()))
+                })
+            } else {
+                None
+            };
+            let (kind, timed) = if let Some((kind, k, was_timed)) = even_timed {
+                (kind, was_timed.then_some(k))
+            } else if dodge_odd {
+                if self.inference.dodge_handled(car.life, f + 1) {
+                    continue;
+                }
+                let Some([tx, ty, _]) = updates::dodge_torque(&self.network.frames, f + 1, car)
+                else {
+                    continue;
+                };
+                let (pitch, yaw) = (-ty / 2.24, -tx / 2.60);
+                if (pitch * pitch + yaw * yaw).sqrt() <= 0.01 {
+                    continue;
+                }
+                let kind = EarlyKind::Dodge { pitch, yaw };
+                let timed = self
+                    .options
+                    .air_boost_timing
+                    .then(|| self.impulse_tick(car, f + 1, kind, (update, rule), switches, false))
+                    .flatten();
+                (kind, timed)
+            } else if odd(&car.inputs.double_jump_active_raw)
+                && even(&now.inputs.double_jump_active_raw)
+                && !odd(&car.inputs.dodge_active_raw)
+            {
+                let kind = EarlyKind::DoubleJump;
+                let timed = self
+                    .options
+                    .air_boost_timing
+                    .then(|| self.impulse_tick(car, f + 1, kind, (update, rule), switches, false))
+                    .flatten();
+                (kind, timed)
+            } else {
+                continue;
+            };
+            if even_timed.is_none() {
+                // Defer a counter-early double jump (any car) or a first-kickoff leading dodge (before
+                // `control_shift` warms up) when the next frame's update does not show the impulse yet
+                // and a close future update carries the unmistakable signature.
+                let v_now = glam::Vec3A::from(velocity.value);
+                let car_shift = self.inference.control_shift(car.life);
+                let leads = self.leads(car.life);
+                if timed.is_none()
+                    && let Some(dt) =
+                        self.future_air_press_dt(car, f + 1, kind, state, v_now, start)
+                {
+                    let (pitch, yaw) = match kind {
+                        EarlyKind::Dodge { pitch, yaw } => (pitch, yaw),
+                        _ => (0.0, 0.0),
+                    };
+                    let from = start + update + dt;
+                    self.deferred_dodges.push(DeferredDodge {
+                        player,
+                        life: car.life,
+                        pitch,
+                        yaw,
+                        from,
+                        until: from + 60,
+                    });
+                    continue;
+                }
+                let defer_lead = match kind {
+                    EarlyKind::Dodge { .. } => timed.is_none() && dv.with_z(0.0).length() <= 250.0,
+                    EarlyKind::DoubleJump => {
+                        timed.is_none() && dv.dot(state.phys.rot_mat.z_axis) <= 200.0
+                    }
+                    EarlyKind::Jump => false,
+                };
+                if defer_lead
+                    && leads
+                    && let Some(shift) = car_shift
+                {
+                    let (pitch, yaw) = match kind {
+                        EarlyKind::Dodge { pitch, yaw } => (pitch, yaw),
+                        _ => (0.0, 0.0),
+                    };
+                    let from = start + rule + 1 + lead_double_jump_delay(shift);
+                    self.deferred_dodges.push(DeferredDodge {
+                        player,
+                        life: car.life,
+                        pitch,
+                        yaw,
+                        from,
+                        until: from + 60,
+                    });
+                    continue;
+                }
+                if matches!(kind, EarlyKind::Dodge { .. })
+                    && timed.is_none()
+                    && dv.with_z(0.0).length() <= 250.0
+                    && !state.has_flip_or_jump()
+                {
+                    continue;
+                }
+            }
+            if timed.is_some() {
+                self.diagnostics.air_presses_timed += 1;
+            }
+            self.early_presses.push(EarlyPress {
+                player,
+                life: car.life,
+                kind,
+                tick: start + timed.unwrap_or(rule) + 1,
+                update_tick: start + update,
+                applied: false,
+            });
+        }
+    }
+
+    /// Ticks ahead to the future velocity update carrying a counter-early double jump (any car)
+    /// or a first-kickoff leading dodge (before `control_shift` warms up), when the current update
+    /// at `from_frame` does not yet show the impulse.
+    fn future_air_press_dt(
+        &self,
+        car: &NetworkCar,
+        from_frame: usize,
+        kind: EarlyKind,
+        state: &rocketsim::CarState,
+        v_now: glam::Vec3A,
+        start: u64,
+    ) -> Option<u64> {
+        let frame = FrameIndex(from_frame as u32);
+        let dv = v_now - state.phys.vel;
+        let w_now = car
+            .body
+            .angular_velocity_raw
+            .as_ref()
+            .filter(|w| w.frame == frame)
+            .map_or(state.phys.ang_vel, |w| glam::Vec3A::from(w.value) * 0.01);
+        let up_now = car
+            .body
+            .rotation
+            .as_ref()
+            .filter(|r| r.frame == frame)
+            .and_then(|r| {
+                let [x, y, z, w] = r.value;
+                let q = glam::Quat::from_xyzw(x, y, z, w);
+                (q.is_finite() && q.length_squared() > 0.5)
+                    .then(|| glam::Mat3A::from_quat(q.normalize()).z_axis)
+            })
+            .unwrap_or(state.phys.rot_mat.z_axis);
+        let car_shift = self.inference.control_shift(car.life);
+        let leads = self.leads(car.life);
+        let first_kickoff = start < 240 && car_shift.is_none();
+        match kind {
+            EarlyKind::DoubleJump if dv.dot(state.phys.rot_mat.z_axis) <= 100.0 => {
+                let max_look = if leads || first_kickoff { 24 } else { 20 };
+                car::next_vel_jump_ticks(
+                    &self.network.frames,
+                    self.options.withheld.as_deref(),
+                    from_frame,
+                    car.life,
+                    v_now,
+                    w_now,
+                    up_now,
+                    max_look,
+                    |step_dv, _, pos_z, up| {
+                        let dv_up = step_dv.dot(up);
+                        dv_up > 200.0
+                            && (step_dv - up * dv_up).length() < 150.0
+                            && (pos_z > 30.0 || up.z < 0.7)
+                    },
+                )
+                .map(|(dt, _)| dt)
+            }
+            EarlyKind::Dodge { .. } if first_kickoff && dv.with_z(0.0).length() <= 150.0 => {
+                car::next_vel_jump_ticks(
+                    &self.network.frames,
+                    self.options.withheld.as_deref(),
+                    from_frame,
+                    car.life,
+                    v_now,
+                    w_now,
+                    up_now,
+                    32,
+                    |step_dv, step_dw, _, _| step_dv.with_z(0.0).length() > 250.0 && step_dw > 2.0,
+                )
+                .map(|(dt, _)| dt)
+            }
+            _ => None,
         }
     }
 
@@ -1388,16 +2670,16 @@ impl<'a> Simulator<'a, '_> {
     /// (`may_touch`), whose update holds the contact too, or near the speed limit (2,100 UU/s), is timed by
     /// simulation instead (`best_by_simulation`, with the interval's switches; not with another dodge planned for it),
     /// and the midpoint rule confirmed there is a timing too. Not for a car with a wheel on
-    /// a surface, still holding its jump (whose force ends in the interval), whose boost switches in it, or whose
-    /// evidence does not fit one impulse.
+    /// a surface (unless `allow_wheels_contact` for an even-step wavedash), still holding its jump (whose force
+    /// ends in the interval), whose boost switches in it, or whose evidence does not fit one impulse.
     fn impulse_tick(
         &self,
         car: &NetworkCar,
         f: usize,
         kind: EarlyKind,
-        update: u64,
-        rule: u64,
+        (update, rule): (u64, u64),
         switches: &[(u64, &NetworkCar)],
+        allow_wheels_contact: bool,
     ) -> Option<u64> {
         const BOOST: f32 = 2975.0 / 3.0;
         const AIR_THROTTLE: f32 = 200.0 / 3.0;
@@ -1419,19 +2701,24 @@ impl<'a> Simulator<'a, '_> {
             .boost_active_raw
             .as_ref()
             .is_some_and(|v| v.frame == frame && (v.value % 2 == 1) != controls.boost);
+        let wheels_contact = state.wheels_with_contact().iter().any(Option::is_some);
         if update < 2
             || state.is_on_ground()
-            || state.wheels_with_contact().iter().any(Option::is_some)
+            || (wheels_contact && !allow_wheels_contact)
             || state.is_demoed
-            || state.is_jumping
             || boost_switches
         {
             return None;
         }
-        // Near the speed limit RocketSim scales the velocity back to 2,300 UU/s, which one impulse does not
-        // explain: simulated too.
+        // Near the speed limit RocketSim scales the velocity back to 2,300 UU/s, while holding jump its
+        // push ends at the release before the press, and partial wheel contact on an even-step wavedash
+        // adds suspension forces: simulate directly instead of the one-impulse formula.
         let near_limit = state.phys.vel.length() > 2100.0 || v1.length() > 2100.0;
-        if near_limit || self.may_touch(slot, v1, update) {
+        if state.is_jumping
+            || near_limit
+            || (wheels_contact && allow_wheels_contact)
+            || self.may_touch(slot, v1, update)
+        {
             // The update holds the contact too: the press by simulation, the jump released before it. A dodge
             // planned for the car would be missing from the simulation.
             // (A leading car's deferred double jump is this press, not another.)
@@ -1443,9 +2730,18 @@ impl<'a> Simulator<'a, '_> {
             if other_dodge {
                 return None;
             }
+            let held_start = state.prev_controls().jump;
+            let start_k = u64::from(held_start);
+            if start_k >= update {
+                return None;
+            }
             let pressed = |c: &mut CarControls, step: u64, k: u64| {
-                c.jump = step == k + 1;
-                if c.jump {
+                if state.is_jumping && step < k {
+                    c.jump = true;
+                } else {
+                    c.jump = step == k + 1;
+                }
+                if c.jump && step == k + 1 {
                     let (pitch, yaw) = match kind {
                         EarlyKind::Dodge { pitch, yaw } => (pitch, yaw),
                         _ => (0.0, 0.0),
@@ -1454,10 +2750,22 @@ impl<'a> Simulator<'a, '_> {
                 }
             };
             // The rule confirmed is a timing too: `None` would read as an update that does not show it.
+            // Compare against no-press so a leading car's pre-dodge update never falsely triggers a press.
             let mut target = UpdateTarget::new(update, p1, v1, car, switches);
             target.leads = self.leads(car.life);
-            let (k, cost) = self.best_by_simulation(slot, &target, 0..update, rule, pressed);
-            return (cost < 10.0).then_some(k);
+            let no_press = |c: &mut CarControls, _step: u64, _k: u64| {
+                c.jump = state.is_jumping && held_start;
+            };
+            let (_, no_press_cost) = self.best_by_simulation(slot, &target, 0..1, 0, no_press);
+            let default_k = rule.max(start_k).min(update - 1);
+            let (k, cost) =
+                self.best_by_simulation(slot, &target, start_k..update, default_k, pressed);
+            let accepted = if wheels_contact && allow_wheels_contact {
+                cost < 25.0 && cost < no_press_cost * 0.5 && cost < no_press_cost - 5.0
+            } else {
+                cost < 10.0 && cost < no_press_cost - 2.0
+            };
+            return accepted.then_some(k);
         }
         let [x, y, z, w] = rotation.value;
         let end = glam::Mat3A::from_quat(glam::Quat::from_xyzw(x, y, z, w).normalize());
@@ -1593,11 +2901,15 @@ impl<'a> Simulator<'a, '_> {
             if self.leads(car.life) {
                 continue;
             }
-            // A ground schedule writes the throttle and boost on every tick: a one-tick switch would not hold.
+            // A ground schedule or active span air-boost schedule already owns boost for this interval.
             if self
                 .ground_schedules
                 .iter()
                 .any(|(p, s)| *p == player && s.end_tick > start && !s.jump_only)
+                || self
+                    .air_boost_schedules
+                    .iter()
+                    .any(|s| s.player == player && s.end_tick > start)
             {
                 continue;
             }
@@ -1703,11 +3015,19 @@ impl<'a> Simulator<'a, '_> {
             if self.leads(car.life) {
                 continue;
             }
-            // A ground schedule writes the throttle and boost on every tick: a one-tick switch would not hold.
+            // A ground schedule or active span air-throttle/boost schedule already owns throttle for this interval.
             if self
                 .ground_schedules
                 .iter()
                 .any(|(p, s)| *p == player && s.end_tick > start && !s.jump_only)
+                || self
+                    .air_boost_schedules
+                    .iter()
+                    .any(|s| s.player == player && s.end_tick > start)
+                || self
+                    .air_throttle_schedules
+                    .iter()
+                    .any(|s| s.player == player && s.end_tick > start)
             {
                 continue;
             }
@@ -1796,11 +3116,19 @@ impl<'a> Simulator<'a, '_> {
             let slot = player.get();
             let state = *self.arena.get_car_state(slot);
             let controls = *self.arena.get_car_controls(slot);
-            let released = car
-                .inputs
-                .jump_active_raw
-                .as_ref()
-                .is_some_and(|v| v.frame == frame && v.value % 2 == 0);
+            if !controls.jump || !state.is_jumping || state.is_demoed {
+                continue;
+            }
+            let leads = self.leads(car.life);
+            let update = span - self.car_ticks(car, f, true, gap).min(span);
+            let released = car.inputs.jump_active_raw.as_ref().is_some_and(|v| {
+                v.value % 2 == 0
+                    && (v.frame == frame
+                        || (leads && frame.get().saturating_sub(v.frame.get()) <= 20)
+                        || (!leads
+                            && update >= 3
+                            && frame.get().saturating_sub(v.frame.get()) <= 16))
+            });
             let (Some(velocity), Some(rotation)) = (
                 car.body
                     .linear_velocity
@@ -1810,11 +3138,7 @@ impl<'a> Simulator<'a, '_> {
             ) else {
                 continue;
             };
-            if !released || !controls.jump || !state.is_jumping || state.is_demoed {
-                continue;
-            }
-            // A car showing its controls ahead of their effect: `plan_lead_releases`.
-            if self.leads(car.life) {
+            if !released {
                 continue;
             }
             // A ground schedule that sets the jump writes it on every tick: the release would be pressed again.
@@ -1822,10 +3146,30 @@ impl<'a> Simulator<'a, '_> {
                 *p == player
                     && s.end_tick > start
                     && (s.jump_only || s.entries.iter().any(|e| e.5.is_some()))
-            }) {
+            }) || self
+                .pending_dodges
+                .iter()
+                .any(|d| d.player == player && d.hold_until.is_some_and(|h| h > start))
+            {
                 continue;
             }
-            let update = span - self.car_ticks(car, f, true, gap).min(span);
+            // Only skip jump-release timing when a dodge or double jump is actually planned in this interval
+            // (a future deferred dodge must not keep jump held across earlier intervals).
+            let press_in_interval = self
+                .pending_dodges
+                .iter()
+                .any(|d| d.player == player && d.start_tick <= start + update)
+                || self
+                    .deferred_dodges
+                    .iter()
+                    .any(|d| d.player == player && d.from <= start + update)
+                || self
+                    .early_presses
+                    .iter()
+                    .any(|p| p.player == player && p.tick <= start + update);
+            if leads && press_in_interval {
+                continue;
+            }
             // The ticks the jump can still push before RocketSim's limit, and the ones it must.
             let left = u64::from(MAX_TICKS.saturating_sub(state.jump_ticks));
             let least = u64::from(MIN_TICKS.saturating_sub(state.jump_ticks));
@@ -1836,26 +3180,32 @@ impl<'a> Simulator<'a, '_> {
             let on_surface =
                 state.is_on_ground() || state.wheels_with_contact().iter().any(Option::is_some);
             if on_surface || self.may_touch(slot, v1, update) {
-                // A fit's schedule drives the jump itself; a press or boost switch planned for the car would be
-                // missing from the simulation.
-                if self.ground_schedules.iter().any(|(p, _)| *p == player)
-                    || self.plans_dodge(player)
-                    || self.early_presses.iter().any(|p| p.player == player)
-                    || self.air_boost.iter().any(|b| b.1 == slot)
-                {
+                // Any active jump-setting ground schedule was already skipped above; throttle/steer-only
+                // ground schedules are replayed inside `best_by_simulation`. A press or boost switch
+                // planned for the car would still be missing from the simulation.
+                if press_in_interval || self.air_boost.iter().any(|b| b.1 == slot) {
                     continue;
                 }
                 let Some(position) = car.body.position.as_ref().filter(|p| p.frame == frame) else {
                     continue;
                 };
                 let position = glam::Vec3A::from(position.value);
-                let target = UpdateTarget::new(update, position, v1, car, switches);
+                let mut target = UpdateTarget::new(update, position, v1, car, switches);
+                target.leads = leads;
                 let last = update.min(left);
                 let held = |c: &mut CarControls, step: u64, k: u64| c.jump = step <= k;
                 if let Some(k) = self.switch_by_simulation(slot, &target, least..last, update, held)
                 {
                     self.jump_releases.push((start + k + 1, slot));
+                    if leads {
+                        self.lead_releases.retain(|&(_, s)| s != slot);
+                    }
                     self.diagnostics.jump_releases_timed += 1;
+                } else if leads {
+                    // Simulation did not prefer an early release in this interval: keep `lead_releases` from
+                    // cutting the hold short inside it.
+                    self.lead_releases
+                        .retain(|&(t, s)| s != slot || t > start + update);
                 }
                 continue;
             }
@@ -1865,6 +3215,10 @@ impl<'a> Simulator<'a, '_> {
             let up = (state.phys.rot_mat.z_axis + end_up).normalize_or_zero();
             // The jump must push past this update: no release in the interval (`clamp` needs `least <= n`).
             if least >= update {
+                if leads {
+                    self.lead_releases
+                        .retain(|&(t, s)| s != slot || t > start + update);
+                }
                 continue;
             }
             let n = update as f32;
@@ -1874,9 +3228,17 @@ impl<'a> Simulator<'a, '_> {
                 .round()
                 .clamp(least as f32, n) as u64;
             if k >= update || k >= left {
+                if leads {
+                    // The update velocity confirms the jump pushed through this interval.
+                    self.lead_releases
+                        .retain(|&(t, s)| s != slot || t > start + update);
+                }
                 continue;
             }
             self.jump_releases.push((start + k + 1, slot));
+            if leads {
+                self.lead_releases.retain(|&(_, s)| s != slot);
+            }
             self.diagnostics.jump_releases_timed += 1;
         }
     }
@@ -1918,15 +3280,20 @@ impl<'a> Simulator<'a, '_> {
             .iter()
             .rev()
             .find(|s| s.player.get() == slot && s.end_tick > start);
+        let ground_schedule = self
+            .ground_schedules
+            .iter()
+            .rev()
+            .find(|(p, s)| p.get() == slot && s.end_tick > start && !s.jump_only);
         let cost = |k: u64| {
             let mut copy = self.arena.clone();
             for step in 1..=update {
                 let mut controls = *copy.get_car_controls(slot);
                 for &(_, next) in target.switches.iter().filter(|(at, _)| step == at + 1) {
                     controls.steer = next.steer;
+                    controls.handbrake = next.handbrake;
                     if copy.get_car_state(slot).is_on_ground() {
                         controls.throttle = next.throttle;
-                        controls.handbrake = next.handbrake;
                         controls.boost = next.boost;
                     } else if target.leads {
                         controls.throttle = next.throttle;
@@ -1942,8 +3309,16 @@ impl<'a> Simulator<'a, '_> {
                                 (next.steer, 0.0)
                             };
                         }
-                        controls.handbrake = next.handbrake;
                     }
+                }
+                if let Some((_, gs)) = ground_schedule
+                    && gs.end_tick >= start + step
+                    && let Some(entry) = gs.entries.iter().rev().find(|e| e.0 <= start + step)
+                {
+                    controls.throttle = entry.1;
+                    controls.steer = entry.2;
+                    controls.handbrake = entry.3;
+                    controls.boost = entry.4;
                 }
                 if let Some(schedule) = schedule
                     && schedule.end_tick >= start + step
@@ -2134,6 +3509,11 @@ impl<'a> Simulator<'a, '_> {
             if state.is_on_ground() || state.has_flipped || state.is_demoed {
                 continue;
             }
+            if dodge.pitch == 0.0 && dodge.yaw == 0.0 && state.has_double_jumped {
+                // A double jump the simulation already has: pressing again would read as a missed flip reset.
+                done.push(i);
+                continue;
+            }
             let mut controls = *self.arena.get_car_controls(slot);
             if state.prev_controls().jump {
                 controls.jump = false;
@@ -2201,9 +3581,20 @@ impl<'a> Simulator<'a, '_> {
                 continue;
             };
             let slot = player.get();
+            let state = self.arena.get_car_state(slot);
             let mut controls = *self.arena.get_car_controls(slot);
+            // Once airborne, a ground jump schedule may only continue an already-held jump, never start
+            // a rising edge that RocketSim would interpret as a phantom double jump or flip.
+            let safe_jump = |j: bool| {
+                if j && !state.is_on_ground() && (!state.is_jumping || !state.prev_controls().jump)
+                {
+                    false
+                } else {
+                    j
+                }
+            };
             if schedule.jump_only {
-                controls.jump = entry.5.unwrap_or(controls.jump);
+                controls.jump = entry.5.map(safe_jump).unwrap_or(controls.jump);
                 self.arena.set_car_controls(slot, controls);
                 continue;
             }
@@ -2212,7 +3603,7 @@ impl<'a> Simulator<'a, '_> {
             controls.handbrake = entry.3;
             controls.boost = entry.4;
             if let Some(jump) = entry.5 {
-                controls.jump = jump;
+                controls.jump = safe_jump(jump);
             }
             self.arena.set_car_controls(slot, controls);
             sources(&mut self.control_sources, slot).1 = GroundControlSource::Schedule;
@@ -2258,12 +3649,18 @@ impl<'a> Simulator<'a, '_> {
                 });
                 continue;
             }
+            let keep_hold = dodge.hold_until.is_some_and(|h| sim_tick <= h)
+                && sim_tick + 1 < dodge.start_tick
+                && {
+                    let st = self.arena.get_car_state(slot);
+                    st.is_jumping && st.jump_ticks < 24 && st.prev_controls().jump
+                };
             if sim_tick != dodge.start_tick
                 && self.air_schedules.iter().any(|s| s.player == dodge.player)
             {
                 if sim_tick < dodge.start_tick {
                     let mut current = *self.arena.get_car_controls(slot);
-                    current.jump = false;
+                    current.jump = keep_hold;
                     self.arena.set_car_controls(slot, current);
                 }
                 continue;
@@ -2278,7 +3675,7 @@ impl<'a> Simulator<'a, '_> {
                 handbrake: current.handbrake,
                 ..dodge.base
             };
-            controls.jump = false;
+            controls.jump = keep_hold;
             if sim_tick < dodge.start_tick {
                 // A ground schedule of the same car sets the jump input itself.
                 if !self
@@ -2291,6 +3688,9 @@ impl<'a> Simulator<'a, '_> {
                         (AirControlSource::Dodge, GroundControlSource::Dodge);
                 }
             } else if sim_tick == dodge.start_tick {
+                if self.arena.get_car_state(slot).is_flipping {
+                    continue;
+                }
                 controls.jump = true;
                 controls.pitch = dodge.pitch;
                 controls.yaw = dodge.yaw;
@@ -2436,5 +3836,39 @@ impl<'a> Simulator<'a, '_> {
             control_sources: self.control_sources.clone(),
             ticks: std::mem::take(&mut self.stepped),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{LEAD_MIN_SHIFT, best_kickoff_before, boost_snapshot_offset};
+
+    #[test]
+    fn best_kickoff_before_matches_unique_tick_and_rejects_ambiguous() {
+        // 20 UU/s per tick acceleration from rest.
+        let speeds: Vec<f32> = (1..=20).map(|k| k as f32 * 20.0).collect();
+        // release=5, dt=9, w=5 -> since = 14 - before in 9..=14 (speeds 180..=280).
+        // Speed 261 matches since=13 (260, err=1) vs runner-up 240/280 (err=19) -> before=1.
+        assert_eq!(best_kickoff_before(&speeds, 5, 9, 5, 261.0), Some(1));
+        // Exactly midway between 240 and 260 -> ambiguous (best=10, second=10 < 15) -> None.
+        assert_eq!(best_kickoff_before(&speeds, 5, 9, 5, 250.0), None);
+        // Way outside tolerance -> None.
+        assert_eq!(best_kickoff_before(&speeds, 5, 9, 5, 50.0), None);
+        // Zero-width window still accepts a close match.
+        assert_eq!(best_kickoff_before(&speeds, 5, 8, 0, 263.0), Some(0));
+    }
+
+    #[test]
+    fn boost_snapshot_offset_gates_and_aligns_leading_cars() {
+        // Non-leading cars stay unshifted.
+        assert_eq!(boost_snapshot_offset(92, LEAD_MIN_SHIFT - 1, 100, 4), None);
+        assert_eq!(boost_snapshot_offset(96, 0, 100, 4), None);
+        // Leading car (shift = 8): frame at tick 96 lands at 96 - 2 + 8 = 102 -> offset 2 in [100, 104].
+        assert_eq!(boost_snapshot_offset(96, 8, 100, 4), Some(2));
+        // Overdue earlier frame clamps to interval start (offset 0).
+        assert_eq!(boost_snapshot_offset(90, 8, 100, 4), Some(0));
+        // Current or future frames (tick >= 104) are strictly beyond span when shift >= LEAD_MIN_SHIFT.
+        assert_eq!(boost_snapshot_offset(104, LEAD_MIN_SHIFT, 100, 4), None);
+        assert_eq!(boost_snapshot_offset(108, 8, 100, 4), None);
     }
 }
