@@ -7,15 +7,88 @@ events, the players' match statistics as they happen, ball contacts and boost pi
 It writes one ordinary Parquet file per replay; `--tick-step N` keeps every N-th tick and `--rows frames` one row
 per replay frame.
 
-Replay packets are exact server states, placed on their inferred 120 Hz tick; RocketSim simulates every tick in
-between, and the inputs a replay does not record (jump, dodge and control timing, flip cancels, air pitch, yaw and
-roll) are fitted against later packets. On 60 held-out test replays every replay converted, and the car position predicted
-just before each replay packet is off by 0.03 / 3.0 / 35 UU (median / 90th / 99th percentile; second, labelled run;
-[RESULTS.md](RESULTS.md), "Test-split assessment, second run").
+This repository is a fork of [Rolv-Arild/replicar](https://github.com/Rolv-Arild/replicar) (branched from commit
+`ba868c0`, v2.3.0 with `rocketsim 0.3.7` and `boxcars 0.13.1`). It keeps the Parquet format, CLI, Python reader, and
+native module compatible with upstream; all code changes live under `crates/replicar/src/`. The focus of the fork is
+multi-tick open-loop accuracy when rolling a converted replay forward in RocketSim using only its recorded controls.
 
-This is version 2: a rewrite of version 1 with a more accurate reconstruction of the inputs between frames (jump
-holds, analog sticks, steer in the air; held-out car velocity p90 about 11% lower) and much more in each file (see
-[CHANGELOG.md](CHANGELOG.md)).
+## Differences from upstream replicar
+
+Upstream replicar fits inputs primarily across single packet gaps, so residual velocity, heading, boost-latch,
+handbrake, and contact-timing errors compound once a rollout runs past roughly 16 ticks without resets. This fork
+changes four parts of the reconstruction pipeline:
+
+- **Replay decoding and update tick alignment (`decode`, `update_ticks`, `bridge`, `align`)**: skips exact-duplicate
+  cached state snapshots re-emitted on Unreal keyframes so stale body, boost, and input packets are not restamped;
+  chains ball updates into runs bridged across bounces and gaps with ball-only RocketSim rollouts; aligns car and ball
+  runs at observed contacts.
+- **Air physics parity, free-air stepping, and simulation fits (`air`, `fast_air`, `infer`, `simulate`, `resets`)**:
+  matches RocketSim 0.3.7 tick angular-velocity clamping and flip torque in the air BVP solver; adds a pure-Rust
+  free-air stepper (`FreeAirCar`) and tight surface/ball bounds for faster candidate rollouts; tracks persistent
+  per-player control shifts for leading remote cars; fits continuous analog ground `(steer, throttle)` offsets; times
+  airborne boost and throttle across full body-update spans; aligns kickoff release timing; backdates inferred flip
+  resets to the contact that granted them.
+- **Single-interval and contact post-refinement (`refine`, `contact_refine`)**: runs after 120 Hz conversion to move
+  car update ticks along shortest-path chains, slide discrete jump, dodge, boost, and handbrake edges, and fit
+  continuous ground and air controls in single-car arenas (`refine`) and full-scene multi-car/ball contact arenas
+  (`contact_refine`).
+- **Multi-interval trajectory refinement (`traj_refine`, `scene_traj`)**: runs a forward receding-horizon pass over
+  2-6 update windows (up to 60 ticks) for both isolated car runs and full-scene contact neighborhoods. It leaves server
+  truth ticks and server body/boost updates unchanged and optimizes controls to reduce open-loop drift across multiple
+  future packets under single-interval Pareto and ground/wall transition guards.
+
+### Open-loop rollout accuracy
+
+Measured by starting RocketSim from converted 120 Hz rows every 40 ticks and stepping open-loop for 120 ticks with only
+the recorded controls (no state resets), then comparing against actual server state packets on 40 unseen mixed replays
+(20 1v1, 10 2v2, 10 SSL) with RocketSim 0.3.7 (`upstream` = `Rolv-Arild/replicar@ba868c0`):
+
+| Metric (vs server packets) | Horizon (ticks) | Upstream p50 / p90 | This fork p50 / p90 |
+| --- | --- | --- | --- |
+| Car position (UU) | 16-30 | 1.07 / 15.6 | 0.07 / 1.52 |
+| Car position (UU) | 31-60 | 5.08 / 34.0 | 0.25 / 5.54 |
+| Car position (UU) | 61-120 | 18.6 / 104.4 | 1.28 / 18.6 |
+| Car velocity (UU/s) | 16-30 | 9.31 / 80.6 | 0.83 / 10.1 |
+| Car velocity (UU/s) | 31-60 | 22.1 / 147.5 | 1.52 / 22.1 |
+| Car velocity (UU/s) | 61-120 | 52.3 / 294.3 | 4.28 / 52.3 |
+| Car rotation (deg) | 16-30 | 0.59 / 6.04 | 0.05 / 0.70 |
+| Car rotation (deg) | 31-60 | 1.65 / 11.1 | 0.12 / 1.80 |
+| Car rotation (deg) | 61-120 | 3.60 / 22.1 | 0.32 / 4.66 |
+| Car boost (0-100) | 16-30 / 31-60 / 61-120 p90 | 0.42 / 1.07 / 2.14 | 0.23 / 0.49 / 0.83 |
+| Ball position, all (UU) | 16-30 / 31-60 / 61-120 p90 | 7.18 / 20.2 / 113.8 | 0.54 / 11.1 / 34.0 |
+| Ball position, free flight (UU) | 16-30 / 31-60 / 61-120 p90 | 0.03 / 1.17 / 9.31 | 0.02 / 0.04 / 0.90 |
+
+Discrete events reproduced by recorded controls alone on the same 40 unseen mixed replays:
+
+| Event | Upstream | This fork |
+| --- | --- | --- |
+| `jump` | 97.8% | 99.95% |
+| `double_jump` | 85.4% | 99.0% |
+| `flip` | 98.6% | 99.9% |
+| `flip_reset` | 89.2% | 97.8% |
+| `takeoff` | 98.8% | 99.6% |
+| `landing` | 98.8% | 99.8% |
+| `flip_end` | 99.6% | 99.9% |
+
+On a separate 40-replay 1v1 set, car position error follows the same curve: `0.07 / 1.52` UU at 16-30 ticks,
+`0.25 / 5.54` UU at 31-60 ticks, and `1.39 / 17.0` UU at 61-120 ticks (versus `1.07 / 14.3`, `4.66 / 31.2`, and
+`18.6 / 95.8` UU upstream).
+
+### Runtime and refinement toggles
+
+Post-conversion refinement runs only for full 120 Hz output (`RowRate::Ticks(1)`) and increases conversion wall time
+by roughly 4-5x compared to upstream: on Windows at `--jobs 8`, 40 mixed replays take about 186 s (vs 36 s upstream)
+and 40 1v1 replays take about 159 s (vs 39 s upstream).
+
+Environment variables let you trade accuracy for speed without rebuilding:
+
+| Variable | Effect |
+| --- | --- |
+| `REPLICAR_NO_TRAJ_REFINE=1` | skip multi-interval trajectory refinement (`traj_refine` and `scene_traj`) |
+| `REPLICAR_NO_SCENE_TRAJ=1` | keep single-car trajectory refinement, skip full-scene contact trajectory refinement |
+| `REPLICAR_NO_CONTACT_REFINE=1` | skip single-interval full-scene contact refinement (`contact_refine`) |
+| `REPLICAR_NO_REFINE=1` | disable all post-conversion refinement passes (`refine`, `contact_refine`, `traj_refine`) |
+| `REPLICAR_REFINE_LOG=1` | print per-replay refinement summary counters to stderr |
 
 ## Quick start
 
@@ -40,9 +113,8 @@ cargo build --release -p replicar-cli
 | `--groups game,updates,future,resimulation` | a file without states, from which `replicar resimulate` rebuilds them exactly |
 | `--all-frames` | also the frames outside play (countdowns, goal pauses and replays) |
 
-A long 3v3 replay (1.6 MB) takes about 5 s on one core and 330 MB of memory; 120 replays at 32 jobs on a 16-core
-machine take 39 s. Files are about 8 MB per replay with tick rows, 3 MB with frame rows and 1.7 MB with
-`--tick-step 8` (RESULTS.md, "v2: a row per tick").
+Files are about 8 MB per replay with tick rows, 3 MB with frame rows and 1.7 MB with `--tick-step 8` (see
+[RESULTS.md](RESULTS.md) for upstream's baseline measurements).
 
 ## Reading the files
 
@@ -107,8 +179,9 @@ group.
 - Air pitch, yaw and roll are not in the replay; they are fitted to reproduce the motion between packets (per
   tick where a schedule is solved, else per packet gap), not the player's stick. `car_<i>_air_controls_source`
   says which fit set them.
-- The fits use later packets: this is an offline reconstruction, not a causal predictor. A tick row between two
-  frames is simulated toward the next frame's packets.
+- The fits and post-conversion refinement passes use later packets: this is an offline reconstruction, not a causal
+  predictor. Refinement adjusts controls and car update placement within legal frame windows to match recorded server
+  packets.
 - Only standard soccar is supported.
 - Ground truth for timing, inputs and events comes from two LAN games recorded with RLBot; online replays with real
   latency are checked only indirectly.
@@ -122,7 +195,7 @@ group.
 | Path | What |
 | --- | --- |
 | `crates/replicar-format` | the file: rows, header, writer, reader (no parser, no simulator) |
-| `crates/replicar` | the library: decode, update ticks, simulate, infer, annotate, convert, restore |
+| `crates/replicar` | the library: decode, update ticks, simulate, infer, refine, annotate, convert, restore |
 | `crates/replicar-cli` | the `replicar` command |
 | `crates/replicar-python`, `python/v2` | the Python package, its native extra and its RocketSim and RLGym bridges |
 | `crates/replicar-eval` | the evaluator (`evaluate`, `error_budget`), parity with v1 (`parity`) and checks; not published |
@@ -135,20 +208,12 @@ cd python/v2 && PYTHONPATH=src python -m pytest tests
 
 CI (`.github/workflows/ci.yml`) runs the format check, clippy and v2's tests on Linux and Windows with the newest
 compatible RocketSim and boxcars; the tests that need collision meshes or replays skip there, and version 1's unit
-tests (which need the meshes) run locally only. replicar accepts any compatible RocketSim and boxcars release (the
-newest is assumed best; each file records its RocketSim release). `.github/workflows/dependencies.yml` checks daily
-for new ones: when the lock changes and the checks pass, it commits the lock and rebuilds the latest release's native
-wheels with a wheel build number, which pip prefers; a newer release outside the requirement (a new minor version of
-RocketSim 0.x) needs a change here, so it opens an issue instead. `.github/workflows/release.yml` builds the native wheels (Linux
-x86_64 and aarch64 manylinux_2_28, Windows x86_64, macOS universal2; one abi3 wheel each for CPython 3.12+), the
-reader's wheel and sdist, and the `replicar` command per platform; it publishes to PyPI and crates.io by trusted
-publishing when that is set up (see the workflow). A release is: bump the version, push the `v*` tag.
+tests (which need the meshes) run locally only.
 
 The evaluation tools refuse paths with a `test` component unless given `--final-assessment`.
 
-- [RESULTS.md](RESULTS.md): measurements, experiments (including the ones that did not work), the test-split
-  assessments, and the v2 checks.
-- [docs/v2-plan.md](docs/v2-plan.md): the design of v2 and its stories. [PLAN.md](PLAN.md): plan and work log.
+- [RESULTS.md](RESULTS.md): upstream measurements, experiments, test-split assessments, and v2 checks.
+- [docs/v2-plan.md](docs/v2-plan.md): the design of v2 and its stories. [PLAN.md](PLAN.md): upstream plan and work log.
 - [TEST_PROTOCOL.md](TEST_PROTOCOL.md): the protocol of the test-split runs.
 - [ROCKETSIM_NOTES.md](ROCKETSIM_NOTES.md): differences from the game found in RocketSim, for its developers.
 - [AGENTS.md](AGENTS.md): guidance for contributors and coding agents. [data/README.md](data/README.md): the
@@ -161,10 +226,9 @@ The `replays/`, `collision_meshes/`, `external/` and `target/` folders are local
 Version 1 (tag `v1-final`) is still in the repository as the package `replicar-v1`: `cargo run --release
 --bin convert_replay -- my_match.replay my_match.parquet` writes its format ([docs/output-format.md](docs/output-format.md):
 JSON Lines, or Parquet with seven record tables beside it), and `python/replicar.py` and
-`python/replay_columnar.py` read it. v2 was checked against it stage by stage (`replicar-eval`'s `parity`); v2's
-evaluator reproduces v1's held-out reports byte for byte. v2 differs from it by design in a flipping car's air-control
-segments, the inputs between frames, the per-tick rows and the controls a row holds (CHANGELOG.md).
+`python/replay_columnar.py` read it.
 
 ## License
 
-MIT, see [LICENSE](LICENSE). RocketSim and boxcars are MIT-licensed as well.
+MIT, see [LICENSE](LICENSE). Originally created by [Rolv-Arild/replicar](https://github.com/Rolv-Arild/replicar).
+RocketSim and boxcars are MIT-licensed as well.
