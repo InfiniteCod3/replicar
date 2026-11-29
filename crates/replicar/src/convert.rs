@@ -391,8 +391,15 @@ fn run(
         } else {
             crate::contact_refine::ContactRefined::default()
         };
+        let traj_refined = if std::env::var_os("REPLICAR_NO_TRAJ_REFINE").is_none() {
+            crate::traj_refine::refine_trajectories(&mut frames, &hitboxes, &teams)
+        } else {
+            crate::traj_refine::TrajRefined::default()
+        };
         if std::env::var_os("REPLICAR_REFINE_LOG").is_some() {
-            eprintln!("REFINE {refined:?} {presses:?} {changes:?} {contact_refined:?}");
+            eprintln!(
+                "REFINE {refined:?} {presses:?} {changes:?} {contact_refined:?} {traj_refined:?}"
+            );
         }
     }
     fill_pings(network, &simulation, &mut frames);

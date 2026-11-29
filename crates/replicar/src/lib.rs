@@ -25,9 +25,11 @@ mod refine;
 mod resets;
 mod resimulate;
 pub mod restore;
+mod scene_traj;
 pub mod simulate;
 #[cfg(test)]
 mod testkit;
+mod traj_refine;
 pub mod update_ticks;
 
 pub use convert::{Config, Conversion, Converter};
