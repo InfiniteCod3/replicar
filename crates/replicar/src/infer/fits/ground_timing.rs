@@ -10,7 +10,7 @@ use super::{
     FitContext, GroundSchedule, network_controls, prepare_ball_mode, same_car, seed_car, vec3,
 };
 use crate::decode::NetworkCar;
-use crate::fast_air::{BallClearance, ball_can_touch_tight, single_surface_car_tight};
+use crate::fast_air::{BallClearance, ball_can_touch_any_surface};
 use crate::fast_plane::{FastPlaneCar, FastPlaneConfig, select_plane_for_pos};
 use crate::infer::FitQuery;
 
@@ -406,8 +406,7 @@ pub(in crate::infer) fn fit_ground_timing(
         || state.is_boosting
         || own.boost
         || entries.iter().any(|e| e.4);
-    let near_ball = ball_can_touch_tight(state, &scratch_ball, max_horizon, can_boost, false)
-        || !single_surface_car_tight(state, max_horizon, can_boost, false);
+    let near_ball = ball_can_touch_any_surface(state, &scratch_ball, max_horizon, can_boost, false);
     prepare_ball_mode(scratch, ball_parked, near_ball.then_some(scratch_ball));
     let fast_cfg = FastPlaneConfig::new(*scratch.cars()[0].get_config());
     let ball_clr = BallClearance::new(state, &scratch_ball, max_horizon, can_boost, false);

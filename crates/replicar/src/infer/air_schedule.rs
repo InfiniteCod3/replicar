@@ -11,7 +11,7 @@ use super::PressInFlight;
 use super::fits::{prepare_ball_mode, seed_car};
 use crate::air::{self, AirControls};
 use crate::decode::{CarLife, GameState, NetworkCar, NetworkFrame};
-use crate::fast_air::{FreeAirCar, in_free_air_oriented, single_surface_car_tight};
+use crate::fast_air::{FreeAirCar, in_free_air_oriented};
 use crate::hitbox::Hitbox;
 use crate::update_ticks::{UpdateTicks, Withheld, quaternion};
 
@@ -207,20 +207,8 @@ pub(super) fn plan(
             let hitbox_config = query.hitbox.config();
             let base_boost = state.controls.boost;
             let base_throttle = state.controls.throttle;
-            let sleep_safe =
-                single_surface_car_tight(state, total as usize, base_boost, press.is_some());
-            let parked = if sleep_safe {
-                prepare_ball_mode(soccar_scratch, soccar_parked, None);
-                None
-            } else {
-                let mut p = BallState::default();
-                p.phys.pos = Vec3A::new(0.0, 0.0, 1800.0);
-                if (state.phys.pos - p.phys.pos).length() < 600.0 {
-                    p.phys.pos = Vec3A::new(3000.0, 4000.0, 300.0);
-                }
-                prepare_ball_mode(soccar_scratch, soccar_parked, Some(p));
-                Some(p)
-            };
+            prepare_ball_mode(soccar_scratch, soccar_parked, None);
+            let parked: Option<BallState> = None;
             // Segments of about four ticks; at least two so 6 DOF can satisfy 6 end conditions.
             let parts = total.div_ceil(4).max(2);
             let segments = split_segments(total, parts);

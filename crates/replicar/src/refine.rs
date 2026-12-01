@@ -24,8 +24,8 @@ use rocketsim::{
 
 use crate::air::{self, AirControls};
 use crate::fast_air::{
-    BallClearance, FreeAirCar, aabb_in_free_air_interior, ball_can_touch_tight, car_motion_aabb,
-    in_free_air_oriented, quantize_axis_byte, single_surface_car_tight,
+    BallClearance, FreeAirCar, aabb_in_free_air_interior, ball_can_touch_any_surface,
+    ball_can_touch_tight, car_motion_aabb, in_free_air_oriented, quantize_axis_byte,
 };
 use crate::fast_plane::{FastPlaneCar, FastPlaneConfig, select_plane_for_pos};
 use crate::hitbox::Hitbox;
@@ -1243,8 +1243,7 @@ impl Scratch {
         self.last_sim_tick = seed.sim_tick;
         self.last_orig_hit = seed.car.last_extra_hit_tick;
         let use_sleep = !need_ball
-            && !ball_can_touch_tight(&seed.car, &seed.ball, total_steps, can_boost, can_jump)
-            && single_surface_car_tight(&seed.car, total_steps, can_boost, can_jump);
+            && !ball_can_touch_any_surface(&seed.car, &seed.ball, total_steps, can_boost, can_jump);
         let now = self.arena.tick_count();
         let mut car = seed.car;
         car.last_extra_hit_tick = seed.extra_hit_age.and_then(|age| now.checked_sub(age));

@@ -9,8 +9,8 @@ use super::{
 };
 use crate::decode::NetworkCar;
 use crate::fast_air::{
-    BallClearance, FreeAirCar, ball_can_touch_tight, ball_sweep_radius_sq, in_free_air_oriented,
-    quantize_axis_byte, single_surface_car_tight,
+    BallClearance, FreeAirCar, ball_can_touch_any_surface, ball_can_touch_tight,
+    ball_sweep_radius_sq, in_free_air_oriented, quantize_axis_byte,
 };
 use crate::fast_plane::{FastPlaneCar, FastPlaneConfig, select_plane_for_pos};
 use crate::infer::FitQuery;
@@ -187,8 +187,7 @@ pub(in crate::infer) fn fit_jump_timing(
     let own_entry = (own.throttle, own.steer, own.handbrake, own.boost);
     let refine_horizon = second_hold.map_or(ticks_ac, |(_, t2, _, _)| t2 - t_a) as usize;
     let can_boost = state.is_boosting || own.boost || entries.iter().any(|e| e.5);
-    let near_ball = ball_can_touch_tight(state, ball, refine_horizon, can_boost, true)
-        || !single_surface_car_tight(state, refine_horizon, can_boost, true);
+    let near_ball = ball_can_touch_any_surface(state, ball, refine_horizon, can_boost, true);
     prepare_ball_mode(scratch, ball_parked, near_ball.then_some(*ball));
     let hitbox_cfg = query.hitbox.config();
     let fast_cfg = FastPlaneConfig::new(hitbox_cfg);

@@ -955,6 +955,41 @@ pub(crate) fn ball_can_touch_tight(
     }
 }
 
+/// Sound conservative test across all arena surfaces (including curved corners, ramps, and walls):
+/// uses `ball_can_touch_tight` when the car stays on a single flat surface, and falls back to an
+/// isotropic `MAX_SPEED * dt` wall-bounce car bound otherwise so the ball can stay safely parked
+/// whenever it is too far away to ever reach the car regardless of surface deflections.
+#[inline]
+#[must_use]
+pub(crate) fn ball_can_touch_any_surface(
+    car: &CarState,
+    ball: &BallState,
+    steps: usize,
+    can_boost: bool,
+    can_jump_or_flip: bool,
+) -> bool {
+    if single_surface_car_tight(car, steps, can_boost, can_jump_or_flip) {
+        return ball_can_touch_tight(car, ball, steps, can_boost, can_jump_or_flip);
+    }
+    let cp = car.phys.pos;
+    let bp = ball.phys.pos;
+    let bv = ball.phys.vel;
+    if !cp.is_finite() || !bp.is_finite() || !bv.is_finite() {
+        return true;
+    }
+    let dt = steps as f32 * TICK_TIME;
+    let v0 = car.phys.vel.length().min(car_consts::MAX_SPEED);
+    let has_boost = can_boost && (car.boost > 0.0 || car.is_boosting);
+    let a_max = 7500.0 + if has_boost { 1000.0 } else { 0.0 };
+    let dv_action = if can_jump_or_flip { 1800.0 } else { 0.0 };
+    let car_disp = ((v0 + dv_action) * dt + 0.5 * a_max * dt * dt).min(car_consts::MAX_SPEED * dt);
+    let r_car = car_disp + 115.0;
+    let ball_spd = bv.length().min(6000.0);
+    let r_ball = (ball_spd * dt + 0.5 * 650.0 * dt * dt).min(6000.0 * dt) + 115.0;
+    let r = r_car + r_ball;
+    (cp - bp).length_squared() <= r * r
+}
+
 /// Per-tick sound ball-clearance test for [`FreeAirCar`] and [`FastPlaneCar`] rollouts.
 ///
 /// Tighter than a single rollout-wide `ball_sweep_radius_sq` sphere:

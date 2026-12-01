@@ -36,8 +36,7 @@ use rocketsim::{
 
 use crate::air;
 use crate::fast_air::{
-    BallClearance, FreeAirCar, ball_can_touch_tight, in_free_air_oriented, quantize_axis_byte,
-    single_surface_car_tight,
+    BallClearance, FreeAirCar, ball_can_touch_any_surface, in_free_air_oriented, quantize_axis_byte,
 };
 use crate::fast_plane::{FastPlaneCar, FastPlaneConfig, select_plane_for_pos};
 use crate::hitbox::Hitbox;
@@ -962,8 +961,7 @@ impl TrajArena {
         }
 
         let park_ball = !need_ball
-            && !ball_can_touch_tight(&snap.car, &snap.ball, steps, can_boost, can_jump)
-            && single_surface_car_tight(&snap.car, steps, can_boost, can_jump);
+            && !ball_can_touch_any_surface(&snap.car, &snap.ball, steps, can_boost, can_jump);
 
         if need_pads {
             let _ = self.ensure_pads_arena();
@@ -2114,8 +2112,11 @@ pub(crate) fn refine_trajectories(
     let mut jac_buf: Vec<f32> = Vec::with_capacity(MAX_DIM * (12 * CONT_MAX_UPDATES + 18));
     let mut res_buf: Vec<f32> = Vec::with_capacity(12 * CONT_MAX_UPDATES + 18);
     let mut trial_res: Vec<f32> = Vec::with_capacity(12 * CONT_MAX_UPDATES + 18);
-    let mut car_edited: Vec<Vec<bool>> = vec![vec![false; frames.len()]; players];
-    let mut any_edited: Vec<bool> = vec![false; frames.len()];
+    let mut pass0_ctrl_edited: Vec<Vec<bool>> = vec![vec![false; frames.len()]; players];
+    let mut pass2_traj_car_edited: Vec<Vec<bool>> = vec![vec![false; frames.len()]; players];
+    let mut scene_car_edited: Vec<Vec<bool>> = vec![vec![false; frames.len()]; players];
+    let mut scene_ball_edited: Vec<bool> = vec![false; frames.len()];
+    let mut pass2_any_edited: Vec<bool> = vec![false; frames.len()];
 
     for pass in 0..n_passes {
         let pass2 = pass > 0;
@@ -2163,7 +2164,11 @@ pub(crate) fn refine_trajectories(
                 if !own_touch_int0
                     && w_max >= 2
                     && let end_max = updates[i + w_max]
-                    && (!pass2 || was_dirty || car_edited[p][a..=end_max].iter().any(|&e| e))
+                    && (!pass2
+                        || was_dirty
+                        || pass0_ctrl_edited[p][a..=end_max].iter().any(|&e| e)
+                        || scene_car_edited[p][a..=end_max].iter().any(|&e| e)
+                        || scene_ball_edited[a..=end_max].iter().any(|&e| e))
                     && let (Some(&start_car), Some(&target_b)) =
                         (car_at(frames, a, p), car_at(frames, b, p))
                 {
@@ -3396,8 +3401,12 @@ pub(crate) fn refine_trajectories(
                                     if shifted && write_b_int {
                                         dirty_at = Some(b);
                                     }
-                                    car_edited[p][a..=b].fill(true);
-                                    any_edited[a..=b].fill(true);
+                                    if pass2 {
+                                        pass2_traj_car_edited[p][a..=b].fill(true);
+                                        pass2_any_edited[a..=b].fill(true);
+                                    } else {
+                                        pass0_ctrl_edited[p][a..b].fill(true);
+                                    }
                                     edited_this = true;
 
                                     // Overlapping block commit (`stride = 2`): when `w_lm >= 3` and interval 1
@@ -3505,8 +3514,12 @@ pub(crate) fn refine_trajectories(
                                                 } else {
                                                     None
                                                 };
-                                                car_edited[p][b..=c].fill(true);
-                                                any_edited[b..=c].fill(true);
+                                                if pass2 {
+                                                    pass2_traj_car_edited[p][b..=c].fill(true);
+                                                    pass2_any_edited[b..=c].fill(true);
+                                                } else {
+                                                    pass0_ctrl_edited[p][b..c].fill(true);
+                                                }
                                                 done.intervals_edited += 1;
                                                 step_i = 2;
                                             }
@@ -3524,8 +3537,10 @@ pub(crate) fn refine_trajectories(
                         propagate_interval(frames, arena, p, a, b, next_elig, &mut trial_buf)
                 {
                     done.internals_propagated += 1;
-                    car_edited[p][a..=b].fill(true);
-                    any_edited[a..=b].fill(true);
+                    if pass2 {
+                        pass2_traj_car_edited[p][a..=b].fill(true);
+                        pass2_any_edited[a..=b].fill(true);
+                    }
                     if still_dirty {
                         dirty_at = Some(b);
                     }
@@ -3540,8 +3555,10 @@ pub(crate) fn refine_trajectories(
                 frames,
                 pass2,
                 &all_updates,
-                &mut car_edited,
-                &mut any_edited,
+                &pass2_traj_car_edited,
+                &mut scene_car_edited,
+                &mut scene_ball_edited,
+                &mut pass2_any_edited,
                 &mut done,
             );
         }

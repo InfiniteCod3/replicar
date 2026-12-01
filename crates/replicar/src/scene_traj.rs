@@ -27,6 +27,7 @@ use rocketsim::{
     CarState, DemoMode, GameMode,
 };
 
+use crate::fast_air::ball_can_touch_any_surface;
 use crate::hitbox::Hitbox;
 use crate::restore;
 use crate::traj_refine::{
@@ -79,6 +80,7 @@ struct SceneSnap {
     pads: [f32; MAX_PADS],
     n_pads: usize,
     use_pads: bool,
+    ball_parkable: bool,
     active_mask: u16,
     other_controls: Vec<Vec<CarControls>>,
 }
@@ -90,11 +92,20 @@ impl SceneSnap {
     }
 }
 
+#[inline]
+fn parked_ball() -> BallState {
+    let mut b = BallState::default();
+    b.phys.pos = Vec3A::new(5200.0, 5600.0, 1800.0);
+    b
+}
+
 struct SubsetArena {
     arena_pads: Option<Arena>,
     arena_nopads: Arena,
     tick_pads: u64,
     tick_nopads: u64,
+    pads_ball_parked: bool,
+    nopads_ball_parked: bool,
     local_to_global: Vec<usize>,
     global_to_local: [u8; 16],
 }
@@ -133,6 +144,8 @@ impl SubsetArena {
             arena_nopads,
             tick_pads: restore::EXTRA_HIT_WARMUP_TICKS,
             tick_nopads: restore::EXTRA_HIT_WARMUP_TICKS,
+            pads_ball_parked: false,
+            nopads_ball_parked: false,
             local_to_global,
             global_to_local,
         }
@@ -388,6 +401,12 @@ impl SceneTrajArena {
             tick_count_since_kickoff: fr0.state.ball.ticks_since_kickoff,
             ..BallState::default()
         };
+        let ball_parkable = min_ball_dist(frames, p, from, from + steps) >= BALL_GUARD_DIST
+            && !has_own_ball_contact(frames, p, from, from + steps)
+            && (0..self.players).all(|pl| {
+                (self.players <= 16 && (active_mask & (1u16 << pl)) == 0)
+                    || !ball_can_touch_any_surface(&cars[pl].0, &ball, steps, true, true)
+            });
         let mut pads = [0.0f32; MAX_PADS];
         if use_pads {
             for (idx, slot) in pads.iter_mut().take(self.n_pads).enumerate() {
@@ -412,6 +431,7 @@ impl SceneTrajArena {
             pads,
             n_pads: self.n_pads,
             use_pads,
+            ball_parkable,
             active_mask,
             other_controls,
         })
@@ -485,22 +505,41 @@ impl SceneTrajArena {
                 sub.ensure_pads(hitboxes, teams);
             }
             let l2g = &sub.local_to_global;
-            let (arena, tick) = if snap.use_pads {
+            let (arena, tick, ball_parked) = if snap.use_pads {
                 (
                     sub.arena_pads.as_mut().expect("ensured"),
                     &mut sub.tick_pads,
+                    &mut sub.pads_ball_parked,
                 )
             } else {
-                (&mut sub.arena_nopads, &mut sub.tick_nopads)
+                (
+                    &mut sub.arena_nopads,
+                    &mut sub.tick_nopads,
+                    &mut sub.nopads_ball_parked,
+                )
             };
             arena.clear_persistent_manifolds();
+            if snap.ball_parkable {
+                if !*ball_parked {
+                    arena.set_ball_state(parked_ball());
+                    arena.sleep_ball();
+                    *ball_parked = true;
+                }
+            } else {
+                arena.set_ball_state(snap.ball);
+                if *ball_parked {
+                    *ball_parked = false;
+                    for local_i in 0..l2g.len() {
+                        arena.refresh_car_contact_state(local_i);
+                    }
+                }
+            }
             for (local_i, &pl) in l2g.iter().enumerate() {
                 let (mut state, age) = snap.cars[pl];
                 state.last_extra_hit_tick = age.and_then(|a| tick.checked_sub(a));
                 arena.reset_car_transient_contacts(local_i);
                 arena.set_car_state_full(local_i, state);
             }
-            arena.set_ball_state(snap.ball);
             for local_i in 0..l2g.len() {
                 arena.refresh_car_sticky_gate(local_i);
             }
@@ -1469,13 +1508,16 @@ fn eval_scene_disc(
 }
 
 /// Full-scene multi-interval open-loop refinement over contact & touch neighborhoods for all players.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn refine_scene_trajectories(
     arena: &mut SceneTrajArena,
     frames: &mut [Frame],
     pass2: bool,
     all_updates: &[Vec<usize>],
-    car_edited: &mut [Vec<bool>],
-    any_edited: &mut [bool],
+    pass2_traj_car_edited: &[Vec<bool>],
+    scene_car_edited: &mut [Vec<bool>],
+    scene_ball_edited: &mut [bool],
+    pass2_any_edited: &mut [bool],
     done: &mut TrajRefined,
 ) {
     let players = arena.players;
@@ -1522,7 +1564,7 @@ pub(crate) fn refine_scene_trajectories(
                 w_max += 1;
             }
             let end_max = updates[i + w_max];
-            if pass2 && !any_edited[a..=end_max].iter().any(|&e| e) {
+            if pass2 && !pass2_any_edited[a..=end_max].iter().any(|&e| e) {
                 continue;
             }
             if !window_needs_scene(frames, p, a, b, end_max) {
@@ -1541,6 +1583,21 @@ pub(crate) fn refine_scene_trajectories(
             let Some(snap) = arena.snap_from_frame(frames, a, p, end_max - a) else {
                 continue;
             };
+            if pass2
+                && !scene_ball_edited[a..=end_max].iter().any(|&e| e)
+                && !(0..players).any(|pl| {
+                    snap.is_active(pl)
+                        && (pass2_traj_car_edited[pl][a..=end_max].iter().any(|&e| e)
+                            || if pl == p {
+                                b < end_max
+                                    && scene_car_edited[p][b + 1..=end_max].iter().any(|&e| e)
+                            } else {
+                                scene_car_edited[pl][a..=end_max].iter().any(|&e| e)
+                            })
+                })
+            {
+                continue;
+            }
             // Collect other cars' truth updates inside `(a..=end_max]` upfront so a single initial rollout
             // yields exact base states for `p`, ball, and all other cars (including any bumped car `o` in `(a..=b]`).
             let mut other_targets = Vec::new();
@@ -3153,7 +3210,7 @@ pub(crate) fn refine_scene_trajectories(
             );
             // Commit bumped car `o` non-update rows in `(a, bo)` without touching any update body or boost.
             if let Some((o, bo, o_states, write_bo_internals)) = other_prop {
-                car_edited[o][a..=bo].fill(true);
+                scene_car_edited[o][a..=bo].fill(true);
                 for r in a + 1..=bo {
                     let step = r - a - 1;
                     let new_car = crate::convert::car(&o_states[step]);
@@ -3172,6 +3229,7 @@ pub(crate) fn refine_scene_trajectories(
             }
             // Commit non-update ball rows in `(a, b_ball)` without ever touching any ball truth update row.
             if let Some((bb, new_balls)) = ball_prop {
+                scene_ball_edited[a..=bb].fill(true);
                 for r in a + 1..bb {
                     if frames[r].updates.ball_ticks_since_update != Some(0) {
                         frames[r].state.ball.body =
@@ -3179,8 +3237,8 @@ pub(crate) fn refine_scene_trajectories(
                     }
                 }
             }
-            car_edited[p][a..=b].fill(true);
-            any_edited[a..=commit_end].fill(true);
+            scene_car_edited[p][a..=b].fill(true);
+            pass2_any_edited[a..=commit_end].fill(true);
             done.scene_edited += 1;
         }
     }
@@ -3231,6 +3289,7 @@ mod tests {
             pads: [0.0; MAX_PADS],
             n_pads: 0,
             use_pads: false,
+            ball_parkable: false,
             active_mask: 0b11,
             other_controls: vec![
                 Vec::new(),
@@ -3321,6 +3380,7 @@ mod tests {
             pads: [0.0; MAX_PADS],
             n_pads: scene.n_pads,
             use_pads: false,
+            ball_parkable: false,
             active_mask: 0b1111,
             other_controls: vec![
                 Vec::new(),
@@ -3341,6 +3401,7 @@ mod tests {
             pads: [0.0; MAX_PADS],
             n_pads: scene.n_pads,
             use_pads: false,
+            ball_parkable: false,
             active_mask: 0b0101,
             other_controls: vec![Vec::new(), Vec::new(), ctrls_other, Vec::new()],
         };
