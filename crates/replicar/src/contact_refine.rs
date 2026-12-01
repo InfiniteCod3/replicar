@@ -516,9 +516,11 @@ impl SceneScratch {
             state.last_extra_hit_tick = delta.and_then(|d| self.tick.checked_sub(d));
             self.arena.reset_car_transient_contacts(pl);
             self.arena.set_car_state_full(pl, state);
-            self.arena.refresh_car_sticky_gate(pl);
         }
         self.arena.set_ball_state(snap.ball);
+        for pl in 0..self.players {
+            self.arena.refresh_car_sticky_gate(pl);
+        }
         out.cars.clear();
         out.ball.clear();
         out.cars.reserve(steps);

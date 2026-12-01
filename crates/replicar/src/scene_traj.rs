@@ -237,6 +237,9 @@ impl SceneTrajArena {
             arena.set_car_state_full(pl, state);
         }
         arena.set_ball_state(snap.ball);
+        for pl in 0..snap.cars.len() {
+            arena.refresh_car_sticky_gate(pl);
+        }
         if snap.use_pads {
             for (idx, &cd) in snap.pads[..snap.n_pads].iter().enumerate() {
                 arena.set_boost_pad_state(
@@ -338,6 +341,9 @@ impl SceneTrajArena {
                 ..BallState::default()
             };
             self.arena.set_ball_state(ball);
+            for pl in 0..self.players {
+                self.arena.refresh_car_sticky_gate(pl);
+            }
             for idx in 0..self.n_pads {
                 let cd = fr_b.state.pad_cooldowns.get(idx).copied().unwrap_or(0.0);
                 self.arena.set_boost_pad_state(
@@ -408,6 +414,9 @@ impl SceneTrajArena {
             ..BallState::default()
         };
         self.arena.set_ball_state(ball);
+        for pl in 0..self.players {
+            self.arena.refresh_car_sticky_gate(pl);
+        }
         for idx in 0..self.n_pads {
             let cd = fr0.state.pad_cooldowns.get(idx).copied().unwrap_or(0.0);
             self.arena.set_boost_pad_state(
@@ -453,6 +462,7 @@ impl SceneTrajArena {
                     };
                     self.arena.set_ball_state(snap_b);
                 }
+                let mut snapped_mask = 0u64;
                 for pl in 0..self.players {
                     if pl == p {
                         if next_row == b
@@ -468,6 +478,7 @@ impl SceneTrajArena {
                             });
                             self.arena.reset_car_transient_contacts(p);
                             self.arena.set_car_state_full(p, st_b);
+                            snapped_mask |= 1u64 << pl;
                         }
                     } else if frames[next_row].updates.car_updated.get(pl) == Some(&Some(true))
                         && let Some(car_o) = car_at(frames, next_row, pl)
@@ -479,6 +490,12 @@ impl SceneTrajArena {
                         });
                         self.arena.reset_car_transient_contacts(pl);
                         self.arena.set_car_state_full(pl, st_o);
+                        snapped_mask |= 1u64 << pl;
+                    }
+                }
+                for pl in 0..self.players {
+                    if (snapped_mask >> pl) & 1 != 0 {
+                        self.arena.refresh_car_sticky_gate(pl);
                     }
                 }
             }

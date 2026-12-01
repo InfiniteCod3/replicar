@@ -733,6 +733,7 @@ impl TrajArena {
                 }
                 arena.set_car_state_full(0, state);
             }
+            arena.refresh_car_sticky_gate(0);
             for (idx, &cd) in snap.pads[..snap.n_pads].iter().enumerate() {
                 arena.set_boost_pad_state(
                     idx,
@@ -784,6 +785,7 @@ impl TrajArena {
                 }
                 arena.set_car_state_full(0, state);
             }
+            arena.refresh_car_sticky_gate(0);
             car_out.clear();
             if let Some(bo) = ball_out {
                 bo.clear();
@@ -914,6 +916,7 @@ impl TrajArena {
                 self.arena_nopads.refresh_car_contact_state(0);
             }
             self.arena_nopads.set_car_state_full(0, state);
+            self.arena_nopads.refresh_car_sticky_gate(0);
             self.arena_nopads
                 .set_car_controls(0, restore::controls(&mod_b.controls));
             self.arena_nopads.step_tick();
