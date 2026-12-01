@@ -566,7 +566,7 @@ impl TrajArena {
             Team::Orange => rocketsim::Team::Orange,
         };
         let mut cfg_np = ArenaConfig::new(GameMode::Soccar);
-        cfg_np.mem_weight_mode = ArenaMemWeightMode::Light;
+        cfg_np.mem_weight_mode = ArenaMemWeightMode::Balanced;
         cfg_np.mutators.demo_mode = DemoMode::Disabled;
         cfg_np.mutators.boost_pads_enabled = false;
         cfg_np.custom_boost_pads = Some(vec![BoostPadConfig {
@@ -600,7 +600,7 @@ impl TrajArena {
         let hitbox_config = self.hitbox_config;
         self.arena.get_or_insert_with(|| {
             let mut config = ArenaConfig::new(GameMode::Soccar);
-            config.mem_weight_mode = ArenaMemWeightMode::Light;
+            config.mem_weight_mode = ArenaMemWeightMode::Balanced;
             config.mutators.demo_mode = DemoMode::Disabled;
             let mut arena = Arena::new_with_config(config);
             for _ in 0..restore::EXTRA_HIT_WARMUP_TICKS {

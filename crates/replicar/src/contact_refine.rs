@@ -11,10 +11,14 @@
 //!    `(steer, throttle)` and airborne `(pitch, yaw, roll)` jointly minimizing car 12D+boost and post-touch ball
 //!    state error.
 
+use std::collections::HashMap;
+
 use glam::{Mat3A, Quat, Vec3A};
 use replicar_format::record::{Body, Car, Controls, Frame};
 use replicar_format::{CarStatus, Team};
-use rocketsim::{Arena, ArenaConfig, BallState, CarState, DemoMode, GameMode};
+use rocketsim::{
+    Arena, ArenaConfig, ArenaMemWeightMode, BallState, BoostPadConfig, CarState, DemoMode, GameMode,
+};
 
 use crate::hitbox::Hitbox;
 use crate::restore;
@@ -422,11 +426,60 @@ struct SceneSnapshot {
     /// Flattened `steps * players` controls array (`step * players + pl`).
     controls: Vec<rocketsim::CarControls>,
     steps: usize,
+    active_mask: u16,
 }
 
-/// Full-scene RocketSim scratch arena with all replay players.
+struct SubsetScratch {
+    arena: Arena,
+    tick: u64,
+    local_to_global: Vec<usize>,
+    global_to_local: [u8; 16],
+}
+
+impl SubsetScratch {
+    fn new(mask: u16, hitboxes: &[Hitbox], teams: &[Team]) -> Self {
+        let mut config = ArenaConfig::new(GameMode::Soccar);
+        config.mem_weight_mode = ArenaMemWeightMode::Balanced;
+        config.mutators.demo_mode = DemoMode::Disabled;
+        config.mutators.boost_pads_enabled = false;
+        config.custom_boost_pads = Some(vec![BoostPadConfig {
+            pos: Vec3A::new(0.0, 0.0, -10_000.0),
+            is_big: false,
+        }]);
+        let mut arena = Arena::new_with_config(config);
+        for _ in 0..restore::EXTRA_HIT_WARMUP_TICKS {
+            arena.step_tick();
+        }
+        let mut local_to_global = Vec::new();
+        let mut global_to_local = [u8::MAX; 16];
+        for (pl, (&hb, &team)) in hitboxes.iter().zip(teams).enumerate() {
+            if pl >= 16 || (mask & (1u16 << pl)) == 0 {
+                continue;
+            }
+            let rs_team = match team {
+                Team::Blue => rocketsim::Team::Blue,
+                Team::Orange => rocketsim::Team::Orange,
+            };
+            let li = local_to_global.len();
+            arena.add_car(rs_team, hb.config());
+            local_to_global.push(pl);
+            global_to_local[pl] = li as u8;
+        }
+        Self {
+            arena,
+            tick: restore::EXTRA_HIT_WARMUP_TICKS,
+            local_to_global,
+            global_to_local,
+        }
+    }
+}
+
+/// Full-scene RocketSim scratch arena with lazy active-car subset arenas.
 struct SceneScratch {
     arena: Arena,
+    hitboxes: Vec<Hitbox>,
+    teams: Vec<Team>,
+    subsets: HashMap<u16, SubsetScratch>,
     players: usize,
     tick: u64,
 }
@@ -434,8 +487,13 @@ struct SceneScratch {
 impl SceneScratch {
     fn new(hitboxes: &[Hitbox], teams: &[Team]) -> Self {
         let mut config = ArenaConfig::new(GameMode::Soccar);
+        config.mem_weight_mode = ArenaMemWeightMode::Balanced;
         config.mutators.demo_mode = DemoMode::Disabled;
         config.mutators.boost_pads_enabled = false;
+        config.custom_boost_pads = Some(vec![BoostPadConfig {
+            pos: Vec3A::new(0.0, 0.0, -10_000.0),
+            is_big: false,
+        }]);
         let mut arena = Arena::new_with_config(config);
         for _ in 0..restore::EXTRA_HIT_WARMUP_TICKS {
             arena.step_tick();
@@ -449,20 +507,97 @@ impl SceneScratch {
         }
         Self {
             arena,
+            hitboxes: hitboxes.to_vec(),
+            teams: teams.to_vec(),
+            subsets: HashMap::new(),
             players: hitboxes.len(),
             tick: restore::EXTRA_HIT_WARMUP_TICKS,
         }
     }
 
-    fn snapshot(&self, frames: &[Frame], from: usize, steps: usize) -> Option<SceneSnapshot> {
+    fn snapshot(
+        &self,
+        frames: &[Frame],
+        from: usize,
+        steps: usize,
+        p: usize,
+    ) -> Option<SceneSnapshot> {
         let fr0 = frames.get(from)?;
         if from + steps >= frames.len() {
             return None;
         }
+        let all_mask: u16 = if self.players <= 16 {
+            ((1u32 << self.players) - 1) as u16
+        } else {
+            u16::MAX
+        };
+        let active_mask = if self.players <= 16 && self.players > 1 {
+            const BALL_LINK_DIST_SQ: f32 = 650.0 * 650.0;
+            const CAR_LINK_DIST_SQ: f32 = 550.0 * 550.0;
+            let mut near_ball = [false; 16];
+            for r in from..=from + steps {
+                let fr = &frames[r];
+                let bpos = Vec3A::from(fr.state.ball.body.position);
+                for bc in &fr.game.ball_contacts {
+                    if let Some(pl) = bc.player
+                        && (pl as usize) < self.players
+                    {
+                        near_ball[pl as usize] = true;
+                    }
+                }
+                for pl in 0..self.players {
+                    if let Some(c) = car_at(frames, r, pl)
+                        && Vec3A::from(c.body.position).distance_squared(bpos) < BALL_LINK_DIST_SQ
+                    {
+                        near_ball[pl] = true;
+                    }
+                }
+            }
+            let mut mask: u16 = 1u16 << p;
+            loop {
+                let mut added = false;
+                let active_ball =
+                    (0..self.players).any(|a_pl| (mask & (1u16 << a_pl)) != 0 && near_ball[a_pl]);
+                for pl in 0..self.players {
+                    if (mask & (1u16 << pl)) != 0 {
+                        continue;
+                    }
+                    let linked = (active_ball && near_ball[pl])
+                        || (from..=from + steps).any(|r| {
+                            let Some(co) = car_at(frames, r, pl) else {
+                                return false;
+                            };
+                            let po = Vec3A::from(co.body.position);
+                            (0..self.players).any(|a_pl| {
+                                (mask & (1u16 << a_pl)) != 0
+                                    && car_at(frames, r, a_pl).is_some_and(|ca| {
+                                        po.distance_squared(Vec3A::from(ca.body.position))
+                                            < CAR_LINK_DIST_SQ
+                                    })
+                            })
+                        });
+                    if linked {
+                        mask |= 1u16 << pl;
+                        added = true;
+                    }
+                }
+                if !added {
+                    break;
+                }
+            }
+            mask
+        } else {
+            all_mask
+        };
         let mut cars = Vec::with_capacity(self.players);
         let mut extra_hit_deltas = Vec::with_capacity(self.players);
         for pl in 0..self.players {
             let car = car_at(frames, from, pl)?;
+            if self.players <= 16 && (active_mask & (1u16 << pl)) == 0 {
+                cars.push(CarState::DEFAULT);
+                extra_hit_deltas.push(None);
+                continue;
+            }
             let state = restore::car_state(car).ok()?;
             let delta = state
                 .last_extra_hit_tick
@@ -489,6 +624,7 @@ impl SceneScratch {
             ball,
             controls,
             steps,
+            active_mask,
         })
     }
 
@@ -508,6 +644,71 @@ impl SceneScratch {
             && tape.len() < steps
         {
             return false;
+        }
+        let all_mask: u16 = if self.players <= 16 {
+            ((1u32 << self.players) - 1) as u16
+        } else {
+            u16::MAX
+        };
+        let players = self.players;
+        let orig_hit_p = start_p.map_or(snap.cars[p].last_extra_hit_tick, |(c, _)| {
+            c.last_extra_hit_tick
+        });
+        if self.players <= 16 && snap.active_mask != all_mask && snap.active_mask != 0 {
+            let hitboxes = &self.hitboxes;
+            let teams = &self.teams;
+            let sub = self
+                .subsets
+                .entry(snap.active_mask)
+                .or_insert_with(|| SubsetScratch::new(snap.active_mask, hitboxes, teams));
+            let local_p = usize::from(sub.global_to_local[p]);
+            let l2g = &sub.local_to_global;
+            sub.arena.clear_persistent_manifolds();
+            for (li, &pl) in l2g.iter().enumerate() {
+                let (mut state, delta) = if pl == p
+                    && let Some(ov) = start_p
+                {
+                    ov
+                } else {
+                    (snap.cars[pl], snap.extra_hit_deltas[pl])
+                };
+                state.last_extra_hit_tick = delta.and_then(|d| sub.tick.checked_sub(d));
+                sub.arena.reset_car_transient_contacts(li);
+                sub.arena.set_car_state_full(li, state);
+            }
+            sub.arena.set_ball_state(snap.ball);
+            for li in 0..l2g.len() {
+                sub.arena.refresh_car_sticky_gate(li);
+            }
+            out.cars.clear();
+            out.ball.clear();
+            out.cars.reserve(steps);
+            out.ball.reserve(steps);
+            for step in 0..steps {
+                let base = step * players;
+                for (li, &pl) in l2g.iter().enumerate() {
+                    let ctl = if pl == p
+                        && let Some(tape) = tape_p
+                    {
+                        restore::controls(&tape[step])
+                    } else {
+                        snap.controls[base + pl]
+                    };
+                    sub.arena.set_car_controls(li, ctl);
+                }
+                sub.arena.step_tick();
+                sub.tick += 1;
+                let mut st = *sub.arena.get_car_state(local_p);
+                st.last_extra_hit_tick = restore::rebase_last_extra_hit(
+                    st.last_extra_hit_tick,
+                    sub.tick,
+                    snap.sim_tick + step as u64 + 1,
+                    orig_hit_p,
+                );
+                out.cars.push(st);
+                out.ball.push(*sub.arena.get_ball_state());
+            }
+            return true;
         }
         self.arena.clear_persistent_manifolds();
         for pl in 0..self.players {
@@ -530,10 +731,6 @@ impl SceneScratch {
         out.ball.clear();
         out.cars.reserve(steps);
         out.ball.reserve(steps);
-        let orig_hit_p = start_p.map_or(snap.cars[p].last_extra_hit_tick, |(c, _)| {
-            c.last_extra_hit_tick
-        });
-        let players = self.players;
         for step in 0..steps {
             let base = step * players;
             for pl in 0..players {
@@ -586,7 +783,7 @@ impl SceneScratch {
         start_p: Option<&Car>,
         tape_p: Option<&[Controls]>,
     ) -> Option<(Vec<CarState>, Vec<BallState>)> {
-        let snap = self.snapshot(frames, from, steps)?;
+        let snap = self.snapshot(frames, from, steps, p)?;
         let fr0 = frames.get(from)?;
         let ov = match start_p {
             Some(car) => {
@@ -1632,7 +1829,7 @@ fn place_contact_controls(
             let boost_ok = no_boost_pickup(frames, p, a, b);
             let orig_transitions =
                 orig_ground_transitions(frames, p, start.internals.is_on_ground, a, b);
-            let Some(snap) = scratch.snapshot(frames, a, roll_steps) else {
+            let Some(snap) = scratch.snapshot(frames, a, roll_steps, p) else {
                 continue;
             };
             let mut tape: Vec<Controls> = (a..max_end)

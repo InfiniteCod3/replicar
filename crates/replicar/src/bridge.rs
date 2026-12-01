@@ -214,7 +214,7 @@ fn bridge_ball_intervals(
         })
         .collect();
     let mut bcfg = ArenaConfig::new(GameMode::Soccar);
-    bcfg.mem_weight_mode = ArenaMemWeightMode::Light;
+    bcfg.mem_weight_mode = ArenaMemWeightMode::Balanced;
     bcfg.mutators.boost_pads_enabled = false;
     let mut arena = Arena::new_with_config(bcfg);
     let mut out = BTreeMap::new();

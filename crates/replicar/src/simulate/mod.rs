@@ -657,7 +657,7 @@ pub fn simulate(
         return Err(Error::UnsupportedMode(network.header.game_type.clone()));
     }
     let mut config = ArenaConfig::new(GameMode::Soccar);
-    config.mem_weight_mode = ArenaMemWeightMode::Light;
+    config.mem_weight_mode = ArenaMemWeightMode::Balanced;
     config.rng_seed = Some(options.seed);
     if !options.simulated_demolitions {
         // The replay reports every demolition; RocketSim's own rule reproduced 83% of them and invented as many

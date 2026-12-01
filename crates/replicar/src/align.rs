@@ -285,7 +285,7 @@ pub fn align_contacts(
     };
     let make_light_soccar = || {
         let mut cfg = ArenaConfig::new(GameMode::Soccar);
-        cfg.mem_weight_mode = ArenaMemWeightMode::Light;
+        cfg.mem_weight_mode = ArenaMemWeightMode::Balanced;
         cfg
     };
     let mut ball_arena = Arena::new_with_config(make_light_soccar());

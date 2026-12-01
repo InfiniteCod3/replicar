@@ -17,6 +17,8 @@
 //! - Every committed edit satisfies the strict `pareto_end0_ok`, `ground_transitions`, `strict_wall_gnd`,
 //!   and full-scene 1-tick `post_boundary_flags_ok` checks at `b -> b+1`.
 
+use std::collections::HashMap;
+
 use glam::Vec3A;
 use replicar_format::record::{Body, Car, Controls, Frame};
 use replicar_format::{CarStatus, Team};
@@ -77,7 +79,86 @@ struct SceneSnap {
     pads: [f32; MAX_PADS],
     n_pads: usize,
     use_pads: bool,
+    active_mask: u16,
     other_controls: Vec<Vec<CarControls>>,
+}
+
+impl SceneSnap {
+    #[inline]
+    fn is_active(&self, pl: usize) -> bool {
+        pl < 16 && (self.active_mask & (1u16 << pl)) != 0
+    }
+}
+
+struct SubsetArena {
+    arena_pads: Option<Arena>,
+    arena_nopads: Arena,
+    tick_pads: u64,
+    tick_nopads: u64,
+    local_to_global: Vec<usize>,
+    global_to_local: [u8; 16],
+}
+
+impl SubsetArena {
+    fn new(mask: u16, hitboxes: &[Hitbox], teams: &[Team]) -> Self {
+        let mut cfg_np = ArenaConfig::new(GameMode::Soccar);
+        cfg_np.mem_weight_mode = ArenaMemWeightMode::Balanced;
+        cfg_np.mutators.demo_mode = DemoMode::Disabled;
+        cfg_np.mutators.boost_pads_enabled = false;
+        cfg_np.custom_boost_pads = Some(vec![BoostPadConfig {
+            pos: Vec3A::new(0.0, 0.0, -10_000.0),
+            is_big: false,
+        }]);
+        let mut arena_nopads = Arena::new_with_config(cfg_np);
+        for _ in 0..restore::EXTRA_HIT_WARMUP_TICKS {
+            arena_nopads.step_tick();
+        }
+        let mut local_to_global = Vec::new();
+        let mut global_to_local = [u8::MAX; 16];
+        for (pl, (&hb, &team)) in hitboxes.iter().zip(teams).enumerate() {
+            if pl >= 16 || (mask & (1u16 << pl)) == 0 {
+                continue;
+            }
+            let rs_team = match team {
+                Team::Blue => rocketsim::Team::Blue,
+                Team::Orange => rocketsim::Team::Orange,
+            };
+            let local_idx = local_to_global.len();
+            arena_nopads.add_car(rs_team, hb.config());
+            local_to_global.push(pl);
+            global_to_local[pl] = local_idx as u8;
+        }
+        Self {
+            arena_pads: None,
+            arena_nopads,
+            tick_pads: restore::EXTRA_HIT_WARMUP_TICKS,
+            tick_nopads: restore::EXTRA_HIT_WARMUP_TICKS,
+            local_to_global,
+            global_to_local,
+        }
+    }
+
+    fn ensure_pads(&mut self, hitboxes: &[Hitbox], teams: &[Team]) -> (&mut Arena, &mut u64) {
+        let l2g = &self.local_to_global;
+        let arena = self.arena_pads.get_or_insert_with(|| {
+            let mut config = ArenaConfig::new(GameMode::Soccar);
+            config.mem_weight_mode = ArenaMemWeightMode::Balanced;
+            config.mutators.demo_mode = DemoMode::Disabled;
+            let mut arena = Arena::new_with_config(config);
+            for _ in 0..restore::EXTRA_HIT_WARMUP_TICKS {
+                arena.step_tick();
+            }
+            for &pl in l2g {
+                let rs_team = match teams[pl] {
+                    Team::Blue => rocketsim::Team::Blue,
+                    Team::Orange => rocketsim::Team::Orange,
+                };
+                arena.add_car(rs_team, hitboxes[pl].config());
+            }
+            arena
+        });
+        (arena, &mut self.tick_pads)
+    }
 }
 
 struct OtherTarget {
@@ -106,6 +187,9 @@ struct SceneBallTarget {
 pub(crate) struct SceneTrajArena {
     arena: Arena,
     arena_nopads: Arena,
+    hitboxes: Vec<Hitbox>,
+    teams: Vec<Team>,
+    subsets: HashMap<u16, SubsetArena>,
     players: usize,
     tick: u64,
     tick_nopads: u64,
@@ -116,11 +200,11 @@ pub(crate) struct SceneTrajArena {
 impl SceneTrajArena {
     pub(crate) fn new(hitboxes: &[Hitbox], teams: &[Team]) -> Self {
         let mut config = ArenaConfig::new(GameMode::Soccar);
-        config.mem_weight_mode = ArenaMemWeightMode::Light;
+        config.mem_weight_mode = ArenaMemWeightMode::Balanced;
         config.mutators.demo_mode = DemoMode::Disabled;
         let mut arena = Arena::new_with_config(config);
         let mut cfg_np = ArenaConfig::new(GameMode::Soccar);
-        cfg_np.mem_weight_mode = ArenaMemWeightMode::Light;
+        cfg_np.mem_weight_mode = ArenaMemWeightMode::Balanced;
         cfg_np.mutators.demo_mode = DemoMode::Disabled;
         cfg_np.mutators.boost_pads_enabled = false;
         cfg_np.custom_boost_pads = Some(vec![BoostPadConfig {
@@ -146,6 +230,9 @@ impl SceneTrajArena {
         Self {
             arena,
             arena_nopads,
+            hitboxes: hitboxes.to_vec(),
+            teams: teams.to_vec(),
+            subsets: HashMap::new(),
             players: hitboxes.len(),
             tick: restore::EXTRA_HIT_WARMUP_TICKS,
             tick_nopads: restore::EXTRA_HIT_WARMUP_TICKS,
@@ -165,9 +252,111 @@ impl SceneTrajArena {
         if from + steps >= frames.len() {
             return None;
         }
+        let all_mask: u16 = if self.players <= 16 {
+            ((1u32 << self.players) - 1) as u16
+        } else {
+            u16::MAX
+        };
+        let (active_mask, use_pads) = if self.players <= 16 && self.players > 1 {
+            const BALL_LINK_DIST_SQ: f32 = 650.0 * 650.0;
+            const CAR_LINK_DIST_SQ: f32 = 550.0 * 550.0;
+            let mut near_ball = [false; 16];
+            let mut pad_masks = [0u64; 16];
+            for r in from..=from + steps {
+                let fr = &frames[r];
+                let bpos = Vec3A::from(fr.state.ball.body.position);
+                for bc in &fr.game.ball_contacts {
+                    if let Some(pl) = bc.player
+                        && (pl as usize) < self.players
+                    {
+                        near_ball[pl as usize] = true;
+                    }
+                }
+                for pl in 0..self.players {
+                    let Some(c) = car_at(frames, r, pl) else {
+                        continue;
+                    };
+                    let pos = Vec3A::from(c.body.position);
+                    if pos.distance_squared(bpos) < BALL_LINK_DIST_SQ {
+                        near_ball[pl] = true;
+                    }
+                    if !self.pad_positions.is_empty() && pos.z <= 440.0 {
+                        for (idx, &pp) in self.pad_positions.iter().enumerate() {
+                            if idx < 64 && pos.distance_squared(pp) < PAD_SKIP_DIST_SQ {
+                                pad_masks[pl] |= 1u64 << idx;
+                            }
+                        }
+                    }
+                }
+            }
+            let mut mask: u16 = 1u16 << p;
+            loop {
+                let mut added = false;
+                let mut active_ball = false;
+                let mut active_pads = 0u64;
+                for a_pl in 0..self.players {
+                    if (mask & (1u16 << a_pl)) != 0 {
+                        active_ball |= near_ball[a_pl];
+                        active_pads |= pad_masks[a_pl];
+                    }
+                }
+                for pl in 0..self.players {
+                    if (mask & (1u16 << pl)) != 0 {
+                        continue;
+                    }
+                    let linked = (active_ball && near_ball[pl])
+                        || (pad_masks[pl] & active_pads) != 0
+                        || (from..=from + steps).any(|r| {
+                            let Some(co) = car_at(frames, r, pl) else {
+                                return false;
+                            };
+                            let po = Vec3A::from(co.body.position);
+                            (0..self.players).any(|a_pl| {
+                                (mask & (1u16 << a_pl)) != 0
+                                    && car_at(frames, r, a_pl).is_some_and(|ca| {
+                                        po.distance_squared(Vec3A::from(ca.body.position))
+                                            < CAR_LINK_DIST_SQ
+                                    })
+                            })
+                        });
+                    if linked {
+                        mask |= 1u16 << pl;
+                        added = true;
+                    }
+                }
+                if !added {
+                    break;
+                }
+            }
+            let mut final_pads = 0u64;
+            for a_pl in 0..self.players {
+                if (mask & (1u16 << a_pl)) != 0 {
+                    final_pads |= pad_masks[a_pl];
+                }
+            }
+            (mask, final_pads != 0)
+        } else {
+            let up = !self.pad_positions.is_empty()
+                && (from..=from + steps).any(|r| {
+                    (0..self.players).any(|pl| {
+                        car_at(frames, r, pl).is_some_and(|c| {
+                            let pos = Vec3A::from(c.body.position);
+                            self.pad_positions
+                                .iter()
+                                .any(|&pp| pos.distance_squared(pp) < PAD_SKIP_DIST_SQ)
+                        })
+                    })
+                });
+            (all_mask, up)
+        };
+
         let mut cars = Vec::with_capacity(self.players);
         for pl in 0..self.players {
             let car_row = car_at(frames, from, pl)?;
+            if self.players <= 16 && (active_mask & (1u16 << pl)) == 0 {
+                cars.push((CarState::DEFAULT, None));
+                continue;
+            }
             let state = restore::car_state(car_row).ok()?;
             let age = state
                 .last_extra_hit_tick
@@ -179,17 +368,6 @@ impl SceneTrajArena {
             tick_count_since_kickoff: fr0.state.ball.ticks_since_kickoff,
             ..BallState::default()
         };
-        let use_pads = !self.pad_positions.is_empty()
-            && (from..=from + steps).any(|r| {
-                (0..self.players).any(|pl| {
-                    car_at(frames, r, pl).is_some_and(|c| {
-                        let pos = Vec3A::from(c.body.position);
-                        self.pad_positions
-                            .iter()
-                            .any(|&pp| pos.distance_squared(pp) < PAD_SKIP_DIST_SQ)
-                    })
-                })
-            });
         let mut pads = [0.0f32; MAX_PADS];
         if use_pads {
             for (idx, slot) in pads.iter_mut().take(self.n_pads).enumerate() {
@@ -198,7 +376,7 @@ impl SceneTrajArena {
         }
         let mut other_controls = vec![Vec::new(); self.players];
         for (pl, slot) in other_controls.iter_mut().enumerate() {
-            if pl == p {
+            if pl == p || (self.players <= 16 && (active_mask & (1u16 << pl)) == 0) {
                 continue;
             }
             slot.reserve(steps);
@@ -214,6 +392,7 @@ impl SceneTrajArena {
             pads,
             n_pads: self.n_pads,
             use_pads,
+            active_mask,
             other_controls,
         })
     }
@@ -231,6 +410,116 @@ impl SceneTrajArena {
         other_end0_out: &mut Vec<CarState>,
         other_states_out: &mut Vec<CarState>,
     ) {
+        let all_mask: u16 = if self.players <= 16 {
+            ((1u32 << self.players) - 1) as u16
+        } else {
+            u16::MAX
+        };
+        if self.players <= 16 && snap.active_mask != all_mask && snap.active_mask != 0 {
+            let hitboxes = &self.hitboxes;
+            let teams = &self.teams;
+            let sub = self
+                .subsets
+                .entry(snap.active_mask)
+                .or_insert_with(|| SubsetArena::new(snap.active_mask, hitboxes, teams));
+            let local_p = usize::from(sub.global_to_local[p]);
+            let g2l = sub.global_to_local;
+            if snap.use_pads && sub.arena_pads.is_none() {
+                sub.ensure_pads(hitboxes, teams);
+            }
+            let l2g = &sub.local_to_global;
+            let (arena, tick) = if snap.use_pads {
+                (
+                    sub.arena_pads.as_mut().expect("ensured"),
+                    &mut sub.tick_pads,
+                )
+            } else {
+                (&mut sub.arena_nopads, &mut sub.tick_nopads)
+            };
+            arena.clear_persistent_manifolds();
+            for (local_i, &pl) in l2g.iter().enumerate() {
+                let (mut state, age) = snap.cars[pl];
+                state.last_extra_hit_tick = age.and_then(|a| tick.checked_sub(a));
+                arena.reset_car_transient_contacts(local_i);
+                arena.set_car_state_full(local_i, state);
+            }
+            arena.set_ball_state(snap.ball);
+            for local_i in 0..l2g.len() {
+                arena.refresh_car_sticky_gate(local_i);
+            }
+            if snap.use_pads {
+                for (idx, &cd) in snap.pads[..snap.n_pads].iter().enumerate() {
+                    arena.set_boost_pad_state(
+                        idx,
+                        BoostPadState {
+                            cooldown: cd,
+                            ..BoostPadState::default()
+                        },
+                    );
+                }
+            }
+            car_p_out.clear();
+            ball_out.clear();
+            other_end0_out.clear();
+            other_states_out.clear();
+            other_states_out.resize(other_targets.len(), CarState::DEFAULT);
+            let mut ot_cursor = 0usize;
+            for (step, c_p) in tape_p.iter().enumerate() {
+                for (local_i, &pl) in l2g.iter().enumerate() {
+                    let ctrl = if pl == p {
+                        restore::controls(c_p)
+                    } else {
+                        snap.other_controls[pl][step]
+                    };
+                    arena.set_car_controls(local_i, ctrl);
+                }
+                arena.step_tick();
+                *tick += 1;
+                let dst_tick = snap.sim_tick + step as u64 + 1;
+                let mut st_p = *arena.get_car_state(local_p);
+                st_p.last_extra_hit_tick = restore::rebase_last_extra_hit(
+                    st_p.last_extra_hit_tick,
+                    *tick,
+                    dst_tick,
+                    snap.cars[p].0.last_extra_hit_tick,
+                );
+                car_p_out.push(st_p);
+                ball_out.push(*arena.get_ball_state());
+                if step + 1 == l0 {
+                    for pl in 0..self.players {
+                        let li = g2l[pl];
+                        if li == u8::MAX {
+                            other_end0_out.push(CarState::DEFAULT);
+                        } else {
+                            let mut st_pl = *arena.get_car_state(usize::from(li));
+                            st_pl.last_extra_hit_tick = restore::rebase_last_extra_hit(
+                                st_pl.last_extra_hit_tick,
+                                *tick,
+                                dst_tick,
+                                snap.cars[pl].0.last_extra_hit_tick,
+                            );
+                            other_end0_out.push(st_pl);
+                        }
+                    }
+                }
+                while ot_cursor < other_targets.len() && other_targets[ot_cursor].idx == step {
+                    let pl = other_targets[ot_cursor].player;
+                    let li = g2l[pl];
+                    if li != u8::MAX {
+                        let mut st_pl = *arena.get_car_state(usize::from(li));
+                        st_pl.last_extra_hit_tick = restore::rebase_last_extra_hit(
+                            st_pl.last_extra_hit_tick,
+                            *tick,
+                            dst_tick,
+                            snap.cars[pl].0.last_extra_hit_tick,
+                        );
+                        other_states_out[ot_cursor] = st_pl;
+                    }
+                    ot_cursor += 1;
+                }
+            }
+            return;
+        }
         let (arena, tick) = if snap.use_pads {
             (&mut self.arena, &mut self.tick)
         } else {
@@ -1192,7 +1481,10 @@ pub(crate) fn refine_scene_trajectories(
             for r in a + 1..=end_max {
                 let idx = r - a - 1;
                 for pl in 0..players {
-                    if pl == p || frames[r].updates.car_updated.get(pl) != Some(&Some(true)) {
+                    if pl == p
+                        || !snap.is_active(pl)
+                        || frames[r].updates.car_updated.get(pl) != Some(&Some(true))
+                    {
                         continue;
                     }
                     if let Some(&oc) = car_at(frames, r, pl) {
@@ -2723,6 +3015,9 @@ mod tests {
         let mut scene = SceneTrajArena {
             arena,
             arena_nopads,
+            hitboxes: vec![Hitbox::Octane, Hitbox::Octane],
+            teams: vec![Team::Blue, Team::Orange],
+            subsets: HashMap::new(),
             players: 2,
             tick: 0,
             tick_nopads: 0,
@@ -2744,6 +3039,7 @@ mod tests {
             pads: [0.0; MAX_PADS],
             n_pads: 0,
             use_pads: false,
+            active_mask: 0b11,
             other_controls: vec![
                 Vec::new(),
                 vec![
@@ -2773,6 +3069,146 @@ mod tests {
             assert_eq!(a.phys.vel.to_array(), b.phys.vel.to_array());
         }
         assert_eq!(o1[1].phys.pos.to_array(), o2[1].phys.pos.to_array());
+    }
+
+    #[test]
+    fn scene_subset_arena_matches_full_scene_bit_exact() {
+        let meshes =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../collision_meshes");
+        let alt_meshes = std::path::Path::new(r"C:\stainless2\collision_meshes");
+        let mesh_dir = if meshes.join("soccar").is_dir() {
+            meshes
+        } else if alt_meshes.join("soccar").is_dir() {
+            alt_meshes.to_path_buf()
+        } else {
+            return;
+        };
+        crate::Meshes::load(&mesh_dir).expect("meshes");
+
+        let hitboxes = [
+            Hitbox::Octane,
+            Hitbox::Dominus,
+            Hitbox::Hybrid,
+            Hitbox::Breakout,
+        ];
+        let teams = [Team::Blue, Team::Blue, Team::Orange, Team::Orange];
+        let mut scene = SceneTrajArena::new(&hitboxes, &teams);
+
+        let mut c0 = CarState::DEFAULT;
+        c0.phys.pos = Vec3A::new(0.0, -500.0, 17.01);
+        c0.phys.vel = Vec3A::new(0.0, 900.0, 0.0);
+        c0.phys.rot_mat = Mat3A::from_rotation_z(std::f32::consts::FRAC_PI_2);
+        c0.set_contact_flags(true, [true; 4]);
+        let mut c1 = CarState::DEFAULT;
+        c1.phys.pos = Vec3A::new(-2500.0, -3500.0, 17.01);
+        c1.set_contact_flags(true, [true; 4]);
+        let mut c2 = CarState::DEFAULT;
+        c2.phys.pos = Vec3A::new(120.0, 0.0, 17.01);
+        c2.phys.vel = Vec3A::new(-400.0, -300.0, 0.0);
+        c2.set_contact_flags(true, [true; 4]);
+        let mut c3 = CarState::DEFAULT;
+        c3.phys.pos = Vec3A::new(2500.0, 3500.0, 17.01);
+        c3.set_contact_flags(true, [true; 4]);
+
+        let mut ball = BallState::default();
+        ball.phys.pos = Vec3A::new(0.0, -200.0, 93.0);
+        ball.phys.vel = Vec3A::new(50.0, 100.0, 0.0);
+
+        let ctrls_other = vec![
+            CarControls {
+                throttle: 0.7,
+                steer: -0.2,
+                ..CarControls::default()
+            };
+            24
+        ];
+        let snap_full = SceneSnap {
+            cars: vec![(c0, None), (c1, None), (c2, None), (c3, None)],
+            sim_tick: 100,
+            ball,
+            pads: [0.0; MAX_PADS],
+            n_pads: scene.n_pads,
+            use_pads: false,
+            active_mask: 0b1111,
+            other_controls: vec![
+                Vec::new(),
+                ctrls_other.clone(),
+                ctrls_other.clone(),
+                ctrls_other.clone(),
+            ],
+        };
+        let snap_sub = SceneSnap {
+            cars: vec![
+                (c0, None),
+                (CarState::DEFAULT, None),
+                (c2, None),
+                (CarState::DEFAULT, None),
+            ],
+            sim_tick: 100,
+            ball,
+            pads: [0.0; MAX_PADS],
+            n_pads: scene.n_pads,
+            use_pads: false,
+            active_mask: 0b0101,
+            other_controls: vec![Vec::new(), Vec::new(), ctrls_other, Vec::new()],
+        };
+        let tape = vec![
+            Controls {
+                throttle: 1.0,
+                boost: true,
+                steer: 0.15,
+                ..Controls::default()
+            };
+            24
+        ];
+        let (mut pf, mut bf, mut of, mut osf) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        let (mut ps, mut bs, mut os, mut oss) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        scene.roll_into(
+            &snap_full,
+            0,
+            &tape,
+            12,
+            &[],
+            &mut pf,
+            &mut bf,
+            &mut of,
+            &mut osf,
+        );
+        scene.roll_into(
+            &snap_sub,
+            0,
+            &tape,
+            12,
+            &[],
+            &mut ps,
+            &mut bs,
+            &mut os,
+            &mut oss,
+        );
+        for (a, b) in pf.iter().zip(&ps) {
+            assert_eq!(
+                a.phys.pos.to_array().map(f32::to_bits),
+                b.phys.pos.to_array().map(f32::to_bits)
+            );
+            assert_eq!(
+                a.phys.vel.to_array().map(f32::to_bits),
+                b.phys.vel.to_array().map(f32::to_bits)
+            );
+        }
+        for (a, b) in bf.iter().zip(&bs) {
+            assert_eq!(
+                a.phys.pos.to_array().map(f32::to_bits),
+                b.phys.pos.to_array().map(f32::to_bits)
+            );
+            assert_eq!(
+                a.phys.vel.to_array().map(f32::to_bits),
+                b.phys.vel.to_array().map(f32::to_bits)
+            );
+        }
+        assert_eq!(
+            of[2].phys.pos.to_array().map(f32::to_bits),
+            os[2].phys.pos.to_array().map(f32::to_bits)
+        );
     }
 
     #[test]

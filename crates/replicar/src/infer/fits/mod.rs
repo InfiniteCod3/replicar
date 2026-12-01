@@ -160,7 +160,7 @@ pub(super) fn refine_cancel(mut eval: impl FnMut(f32) -> f32) -> Option<f32> {
 /// needs at least one pad, so the only one lies far below the floor.
 fn scratch_arena(seed: u64, hitbox: Hitbox) -> Arena {
     let mut config = ArenaConfig::new(GameMode::Soccar);
-    config.mem_weight_mode = ArenaMemWeightMode::Light;
+    config.mem_weight_mode = ArenaMemWeightMode::Balanced;
     config.rng_seed = Some(seed);
     config.mutators.boost_pads_enabled = false;
     config.custom_boost_pads = Some(vec![BoostPadConfig {

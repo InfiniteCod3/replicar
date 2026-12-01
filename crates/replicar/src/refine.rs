@@ -1185,7 +1185,7 @@ impl Scratch {
         let hitbox_config = hitbox.config();
         let fast_plane_cfg = FastPlaneConfig::new(hitbox_config);
         let mut config = ArenaConfig::new(GameMode::Soccar);
-        config.mem_weight_mode = ArenaMemWeightMode::Light;
+        config.mem_weight_mode = ArenaMemWeightMode::Balanced;
         config.mutators.boost_pads_enabled = false;
         config.custom_boost_pads = Some(vec![BoostPadConfig {
             pos: Vec3A::new(0.0, 0.0, -10_000.0),
