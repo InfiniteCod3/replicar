@@ -28,17 +28,17 @@ use rocketsim::{
 use crate::hitbox::Hitbox;
 use crate::restore;
 use crate::traj_refine::{
-    BALL_GUARD_DIST, BALL_RES_POS, BALL_RES_VEL, BallTarget, DISC_MAX_TICKS, DISC_MAX_UPDATES,
-    DISC_MIN_GAIN, DISC_MOVES, DISC_REACH, FD_STEP, FLIP_RESET_MARGIN, HIGH_ERR_POS,
-    HIGH_ERR_ROT_RAD, MAX_DIM, MAX_INTERVAL_TICKS, MAX_PADS, MAX_TICK_STEP, MAX_UPDATE_STEP,
-    MIN_ERR_GAIN, MIN_LOSS_GAIN, MIN_REL_GAIN, PAD_SKIP_DIST_SQ, PARETO_BOOST_STRICT,
-    SKIP_ANG_RADS, SKIP_POS_UU, SKIP_ROT_RAD, SKIP_VEL_TAIL_UUS, THREE_ITER_POS,
-    THREE_ITER_ROT_RAD, TrajRefined, UPDATE_WEIGHTS, WindowTarget, apply_params_into,
-    ball_body_error, ball_untouched_ok, body_finite, build_params, car_at, car_flags, comp_errors,
-    flags, flip_dir_ok, ground_seq_matches, ground_transitions, has_flip_reset,
-    has_own_ball_contact, huber_scale, interval_moved, interval_same_ok, min_ball_dist,
-    no_boost_pickup, orig_rows_transitions, pareto_end0_ok, residual_12, rot_error_rad, rot_mat,
-    soccar_pad_positions, solve_small, span_has_wall, state_error, write_interval_rows,
+    BALL_GUARD_DIST, BALL_RES_POS, BALL_RES_VEL, BallTarget, DISC_MAX_UPDATES, DISC_MIN_GAIN,
+    DISC_MOVES, DISC_REACH, FD_STEP, FLIP_RESET_MARGIN, HIGH_ERR_POS, HIGH_ERR_ROT_RAD, MAX_DIM,
+    MAX_INTERVAL_TICKS, MAX_PADS, MAX_TICK_STEP, MAX_UPDATE_STEP, MIN_ERR_GAIN, MIN_LOSS_GAIN,
+    MIN_REL_GAIN, PAD_SKIP_DIST_SQ, PARETO_BOOST_STRICT, SKIP_ANG_RADS, SKIP_POS_UU, SKIP_ROT_RAD,
+    SKIP_VEL_TAIL_UUS, THREE_ITER_POS, THREE_ITER_ROT_RAD, TrajRefined, UPDATE_WEIGHTS,
+    WindowTarget, apply_params_into, ball_body_error, ball_untouched_ok, body_finite, build_params,
+    car_at, car_flags, comp_errors, flags, flip_dir_ok, ground_seq_matches, ground_transitions,
+    has_flip_reset, has_own_ball_contact, huber_scale, interval_moved, interval_same_ok,
+    min_ball_dist, no_boost_pickup, orig_rows_transitions, pareto_end0_ok, residual_12,
+    rot_error_rad, rot_mat, soccar_pad_positions, solve_small, span_has_wall, state_error,
+    write_interval_rows,
 };
 
 /// Full-scene multi-interval window bounds.
@@ -603,6 +603,12 @@ fn ball_pareto_ok(cand: &BallState, bt: &SceneBallTarget) -> bool {
             && cv <= bt.base_vel_err + 0.02
             && ca <= bt.base_ang_err + 0.002
             && ce <= bt.base_err + 0.001;
+    }
+    if bt.base_pos_err > 0.5 || bt.base_vel_err > 10.0 {
+        return cp <= bt.base_pos_err * 1.02 + 0.02
+            && cv <= bt.base_vel_err * 1.02 + 0.5
+            && ca <= bt.base_ang_err * 1.10 + 0.20
+            && ce <= bt.base_err;
     }
     cp <= bt.base_pos_err + 0.002
         && cv <= bt.base_vel_err + 0.05
@@ -1244,6 +1250,7 @@ pub(crate) fn refine_scene_trajectories(
                 }
             }
 
+            let start_gnd = start_car.internals.is_on_ground;
             let mut w_valid = 0usize;
             for k in 1..=w_max {
                 let tk = updates[i + k];
@@ -1257,6 +1264,8 @@ pub(crate) fn refine_scene_trajectories(
                     || !flip_dir_ok(st, tc)
                     || !pos_e.is_finite()
                     || pos_e > SCENE_MAX_WINDOW_POS_ERR
+                    || ground_transitions(start_gnd, &base_p_buf[..=idx])
+                        != orig_rows_transitions(frames, p, a, tk)
                 {
                     break;
                 }
@@ -1408,7 +1417,6 @@ pub(crate) fn refine_scene_trajectories(
                 continue;
             }
 
-            let start_gnd = start_car.internals.is_on_ground;
             let orig_tr = orig_rows_transitions(frames, p, a, end);
             let orig_tr0 = orig_rows_transitions(frames, p, a, b);
             if ground_transitions(start_gnd, &base_p_buf) != orig_tr {
@@ -1477,7 +1485,9 @@ pub(crate) fn refine_scene_trajectories(
                 || target_b.controls.jump != full_tape[l0 - 1].jump;
 
             // Stage 1: Full-scene discrete `boost` / `handbrake` / `jump` edge search on `[a .. end]` (Pass 0 only).
-            if !pass2 && (has_boost_edge || has_hb_edge || has_jump_edge) && total <= DISC_MAX_TICKS
+            if !pass2
+                && (has_boost_edge || has_hb_edge || has_jump_edge)
+                && total <= SCENE_MAX_TICKS
             {
                 let w_disc = w_valid.min(DISC_MAX_UPDATES);
                 let w_norm_d = UPDATE_WEIGHTS[..w_disc]
