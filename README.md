@@ -18,30 +18,40 @@ Upstream replicar fits inputs primarily across single packet gaps, so residual v
 handbrake, and contact-timing errors compound once a rollout runs past roughly 16 ticks without resets. This fork
 changes four parts of the reconstruction pipeline:
 
-- **Replay decoding and update tick alignment (`decode`, `update_ticks`, `bridge`, `align`)**: skips exact-duplicate
-  cached state snapshots re-emitted on Unreal keyframes so stale body, boost, and input packets are not restamped;
-  chains ball updates into runs bridged across bounces and gaps with ball-only RocketSim rollouts; aligns car and ball
-  runs at observed contacts.
-- **Air physics parity, free-air stepping, and simulation fits (`air`, `fast_air`, `infer`, `simulate`, `resets`)**:
-  matches RocketSim 0.3.7 tick angular-velocity clamping and flip torque in the air BVP solver; adds a pure-Rust
-  free-air stepper (`FreeAirCar`) and tight surface/ball bounds for faster candidate rollouts; tracks persistent
-  per-player control shifts for leading remote cars; fits continuous analog ground `(steer, throttle)` offsets; times
-  airborne boost and throttle across full body-update spans; aligns kickoff release timing; backdates inferred flip
-  resets to the contact that granted them.
-- **Single-interval and contact post-refinement (`refine`, `contact_refine`)**: runs after 120 Hz conversion to move
-  car update ticks along shortest-path chains, slide discrete jump, dodge, boost, and handbrake edges, and fit
-  continuous ground and air controls in single-car arenas (`refine`) and full-scene multi-car/ball contact arenas
-  (`contact_refine`).
+- **Replay decoding, hitboxes, and update tick alignment (`decode`, `hitbox`, `update_ticks`, `bridge`, `align`)**:
+  skips exact-duplicate cached state snapshots re-emitted on Unreal keyframes so stale body, boost, and input packets
+  are not restamped; infers unmapped or contradicted car hitboxes from flat-floor suspension equilibrium; allows
+  half-tick early-arrival jitter in update chains; bridges ball runs across bounces and gaps with ball-only RocketSim
+  rollouts; aligns car and ball runs at observed contacts.
+- **Physics parity, fast bit-exact steppers, and simulation fits (`air`, `fast_air`, `fast_plane`, `infer`, `simulate`,
+  `resets`)**: matches RocketSim 0.3.7 tick angular-velocity clamping and flip torque in the air BVP solver; adds
+  bit-exact pure-Rust steppers for free air (`FreeAirCar`) and single-plane ground driving (`FastPlaneCar`) with
+  per-tick ball clearance, exact boost-pad trigger cylinder checks, and velocity-aware distant-ball parking; tracks
+  persistent per-player control shifts for leading remote cars; fits continuous analog ground `(steer, throttle)`
+  offsets; plans ground jumps ahead when the next frame's update falls inside the current interval; times airborne
+  boost and throttle across full body-update spans; aligns kickoff release timing; backdates inferred flip resets to
+  the contact that granted them.
+- **Single-interval and contact post-refinement (`restore`, `refine`, `contact_refine`)**: runs after 120 Hz conversion
+  to move car update ticks along shortest-path chains, slide discrete jump, dodge, boost, and handbrake edges, and fit
+  continuous ground and air controls in single-car arenas (`refine`) and active-car `Balanced`-broadphase contact
+  arenas (`contact_refine`). Restores arena state via `set_arena_state` so RocketSim refreshes sticky-wheel gates
+  after body placement, and rebases `last_extra_hit_tick` back to `sim_tick` so scratch arena tick offsets never leak
+  into contact tracking.
 - **Multi-interval trajectory refinement (`traj_refine`, `scene_traj`)**: runs a forward receding-horizon pass over
-  2-6 update windows (up to 60 ticks) for both isolated car runs and full-scene contact neighborhoods. It leaves server
-  truth ticks and server body/boost updates unchanged and optimizes controls to reduce open-loop drift across multiple
-  future packets under single-interval Pareto and ground/wall transition guards.
+  2-6 update windows (up to 60 ticks) for both isolated car runs and active-car scene neighborhoods. It leaves server
+  truth ticks and server body/boost updates unchanged, skips dead-channel finite-difference probes, aborts failed
+  first-interval rollouts early, relaxes ball spin vetoes on high-error touches, and truncates rollouts on
+  ground-transition drift under single-interval Pareto guards.
 
 ### Open-loop rollout accuracy
 
 Measured by starting RocketSim from converted 120 Hz rows every 40 ticks and stepping open-loop for 120 ticks with only
-the recorded controls (no state resets), then comparing against actual server state packets on 40 unseen mixed replays
-(20 1v1, 10 2v2, 10 SSL) with RocketSim 0.3.7 (`upstream` = `Rolv-Arild/replicar@ba868c0`):
+the recorded controls (no state resets), then comparing against actual server state packets.
+
+#### Fork vs upstream (`ba868c0`)
+
+Measured on 40 unseen mixed replays (20 1v1, 10 2v2, 10 SSL) with RocketSim 0.3.7 (`upstream` =
+`Rolv-Arild/replicar@ba868c0`, `fork` = initial fork release `49fc3e0`):
 
 | Metric (vs server packets) | Horizon (ticks) | Upstream p50 / p90 | This fork p50 / p90 |
 | --- | --- | --- | --- |
@@ -74,11 +84,43 @@ On a separate 40-replay 1v1 set, car position error follows the same curve: `0.0
 `0.25 / 5.54` UU at 31-60 ticks, and `1.39 / 17.0` UU at 61-120 ticks (versus `1.07 / 14.3`, `4.66 / 31.2`, and
 `18.6 / 95.8` UU upstream).
 
+#### Accuracy and speed improvements vs initial fork release (`49fc3e0`)
+
+Measured on two disjoint unseen holdout sets against the initial fork solver (`6eaf94d`, bit-identical conversion to
+`49fc3e0`) on Windows at `--jobs 8` with RocketSim 0.3.7:
+
+- **70 unseen SSL replays** (35 1v1 and 35 2v2, 58,469 starts): conversion wall time drops from `391.09 s` to `297.99 s`
+  (`1.31x` faster, `-23.8%`), and total per-replay CPU time drops from `2899.14 s` to `2185.18 s` (`-20.5%` on 1v1,
+  `-26.8%` on 2v2). Aggregate `H_pos` drops `1.4%` (`0.9857` to `0.9715`) and `H_all` drops `2.6%` (`1.6195` to
+  `1.5780`).
+- **20 unseen non-SSL replays** (14,090 starts): conversion wall time drops from `91.98 s` to `68.75 s` (`1.34x` faster,
+  `-25.3%`), and total per-replay CPU time drops from `483.72 s` to `347.42 s` (`-28.2%`). Aggregate `H_pos` drops `5.6%`
+  (`0.5383` to `0.5081`) and `H_all` drops `3.8%` (`0.5675` to `0.5459`).
+
+| Metric (vs server packets) | Horizon (ticks) | 70 SSL baseline | 70 SSL current | 20 non-SSL baseline | 20 non-SSL current |
+| --- | --- | --- | --- | --- | --- |
+| Car position p50 / p90 (UU) | 16-30 | 0.048 / 1.28 | 0.044 / 1.28 | 0.013 / 0.70 | 0.013 / 0.70 |
+| Car position p50 / p90 (UU) | 31-60 | 0.191 / 4.66 | 0.191 / 4.66 | 0.081 / 3.92 | 0.074 / 3.60 |
+| Car position p50 / p90 (UU) | 61-120 | 1.07 / 15.6 | 1.07 / 15.6 | 0.587 / 14.3 | 0.539 / 13.1 |
+| Car rotation p90 (deg) | 31-60 / 61-120 | 1.52 / 3.92 | 1.39 / 3.60 | 1.07 / 2.78 | 1.07 / 2.55 |
+| Car position on wall p50 / p90 (UU) | 31-60 | 0.494 / 7.83 | 0.416 / 7.18 | 0.175 / 6.59 | 0.147 / 6.59 |
+| Ball position, all p90 (UU) | 16-30 / 31-60 / 61-120 | 0.35 / 11.1 / 34.0 | 0.27 / 8.54 / 34.0 | 0.59 / 12.1 / 24.1 | 0.35 / 10.1 / 22.1 |
+| Ball position, free flight p90 (UU) | 31-60 / 61-120 | 0.040 / 2.55 | 0.034 / 0.068 | 1.28 / 10.1 | 0.044 / 8.54 |
+| Ball position, touch p90 (UU) | 16-30 / 31-60 / 61-120 | 37.1 / 62.2 / 135.3 | 31.2 / 57.1 / 135.3 | 24.1 / 40.4 / 95.8 | 20.2 / 34.0 / 80.6 |
+
+On the 70 unseen SSL replays, discrete event reproduction stays at `99.9%` for `jump`, `99.5%` for `double_jump`,
+`99.9%` for `flip`, `97.4%` for `flip_reset` (vs `98.0%` baseline), `99.7%` for `takeoff`, `99.8%` for `landing`, and
+`99.9%` for `flip_end`. On the 20 unseen non-SSL replays, `flip_reset` reproduction rises from `95.7%` to `97.9%`, while
+all other events stay between `98.3%` and `100.0%`.
+
 ### Runtime and refinement toggles
 
-Post-conversion refinement runs only for full 120 Hz output (`RowRate::Ticks(1)`) and increases conversion wall time
-by roughly 4-5x compared to upstream: on Windows at `--jobs 8`, 40 mixed replays take about 186 s (vs 36 s upstream)
-and 40 1v1 replays take about 159 s (vs 39 s upstream).
+Post-conversion refinement runs only for full 120 Hz output (`RowRate::Ticks(1)`). On Windows at `--jobs 8`, full
+120 Hz conversion takes `297.99 s` for 70 SSL replays (about `4.3 s` wall time per replay, `1.31x` faster than the
+initial fork release) and `68.75 s` for 20 non-SSL replays (about `3.4 s` per replay, `1.34x` faster than the initial
+fork release). On the original 40-replay mixed set, the initial fork took `186 s` versus `36 s` for upstream without
+refinement. On a single pinned P-core, a 1v1 plus 2v2 SSL pair drops from `45.75 s` to `37.90 s` (`1.21x` faster,
+`-24.1%` on the 2v2 replay).
 
 Environment variables let you trade accuracy for speed without rebuilding:
 
