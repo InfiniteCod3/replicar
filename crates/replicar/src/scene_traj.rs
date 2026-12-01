@@ -15,7 +15,7 @@
 //!   next ball truth update `b_ball` (snapping at any interior ball update without modifying it), keeping
 //!   `ball` `RESTORE =1` bit-exact; pre-touch approaches enforce exact `1e-4 UU` non-disturbance through `b`.
 //! - Every committed edit satisfies the strict `pareto_end0_ok`, `ground_transitions`, `strict_wall_gnd`,
-//!   `wall_mid_ok`, and full-scene 1-tick `post_boundary_flags_ok` checks at `b -> b+1`.
+//!   and full-scene 1-tick `post_boundary_flags_ok` checks at `b -> b+1`.
 
 use glam::Vec3A;
 use replicar_format::record::{Body, Car, Controls, Frame};
@@ -875,7 +875,7 @@ fn check_scene_guards(
         if !o_untouched0
             && ot.in_b_other
             && (!flip_dir_ok(cs, &ot.car)
-                || !pareto_end0_ok(cs, &ot.base_state, &ot.car, true, false, false))
+                || !pareto_end0_ok(cs, &ot.base_state, &ot.car, true, false))
         {
             return GuardVerdict::OtherFail;
         }
@@ -1177,12 +1177,10 @@ pub(crate) fn refine_scene_trajectories(
                 &mut base_other_states,
             );
 
-            let is_wall = span_has_wall(frames, p, a, b);
-            if !interval_same_ok(frames, p, b, &base_p_buf[..l0], is_wall) {
+            if !interval_same_ok(frames, p, b, &base_p_buf[..l0]) {
                 // Recover contact/touch windows where open-loop `base_p_buf` drifted past `SAME_POS_UU`
                 // solely due to an interior ball/other-car truth snap or benign ground suspension bounce.
-                let recovered = !is_wall
-                    && l0 >= 2
+                let recovered = l0 >= 2
                     && car_at(frames, b - 1, p).is_some_and(|prev_row| {
                         let sim_prev = &base_p_buf[l0 - 2];
                         let dp = (sim_prev.phys.pos - Vec3A::from(prev_row.body.position)).length();
@@ -1542,7 +1540,6 @@ pub(crate) fn refine_scene_trajectories(
                                 &base_end0,
                                 &target_b,
                                 d_targets[0].check_boost,
-                                is_wall,
                                 false,
                             ) {
                                 return;
@@ -1931,7 +1928,6 @@ pub(crate) fn refine_scene_trajectories(
                                     &orig_end0,
                                     &target_b,
                                     false,
-                                    is_wall,
                                     true,
                                 )
                                 && let Some(err) = eval_scene_cont(
@@ -1992,7 +1988,6 @@ pub(crate) fn refine_scene_trajectories(
                                 &orig_end0,
                                 &target_b,
                                 false,
-                                is_wall,
                                 true,
                             )
                             && let Some(err) = eval_scene_cont(
@@ -2219,7 +2214,6 @@ pub(crate) fn refine_scene_trajectories(
                                 &orig_end0,
                                 &target_b,
                                 false,
-                                is_wall,
                                 true,
                             );
                             if !pareto_ok {
@@ -2430,15 +2424,11 @@ pub(crate) fn refine_scene_trajectories(
             else {
                 continue;
             };
-            let wall_mid_ok = !is_wall
-                || (0..l0.saturating_sub(1))
-                    .all(|k| (new_p0[k].phys.vel - orig_p0[k].phys.vel).length() <= 3.0);
             let mid_boost_ok = boost_changed
                 || (0..l0)
                     .all(|k| (new_p0[k].boost - orig_p0[k].boost).abs() <= PARETO_BOOST_STRICT);
             let new_end0 = new_p0[l0 - 1];
-            if !wall_mid_ok
-                || !mid_boost_ok
+            if !mid_boost_ok
                 || flags(&new_end0) != car_flags(&target_b)
                 || !flip_dir_ok(&new_end0, &target_b)
                 || ground_transitions(start_gnd, &new_p0) != orig_tr0
@@ -2448,7 +2438,6 @@ pub(crate) fn refine_scene_trajectories(
                     &orig_p0[l0 - 1],
                     &target_b,
                     boost_changed,
-                    is_wall,
                     !disc_edited,
                 )
             {
@@ -2533,7 +2522,7 @@ pub(crate) fn refine_scene_trajectories(
                     let orig_o = &orig_cars_steps[step][o];
                     if flags(new_o) != car_flags(target_o)
                         || !flip_dir_ok(new_o, target_o)
-                        || !pareto_end0_ok(new_o, orig_o, target_o, true, false, false)
+                        || !pareto_end0_ok(new_o, orig_o, target_o, true, false)
                     {
                         o_upds_ok = false;
                         break;

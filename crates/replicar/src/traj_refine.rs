@@ -1482,14 +1482,13 @@ pub(crate) fn eval_window_disc(
 }
 
 /// Piecewise proportional Pareto non-regression check at interval 0's end update `b`:
-/// ultra-tight near `k=1` p50/p90 quantiles (protecting `pos_p90@1`, `angvel_p50@1`, `car:wall`),
+/// ultra-tight near `k=1` p50/p90 quantiles (protecting `pos_p90@1`, `angvel_p50@1`),
 /// and proportional on high-error intervals so multi-interval open-loop fixes are not choked.
 pub(crate) fn pareto_end0_ok(
     cand: &CarState,
     base: &CarState,
     target: &Car,
     check_boost: bool,
-    is_wall: bool,
     relax_valley: bool,
 ) -> bool {
     let (cp, cv, cr, ca) = comp_errors(cand, target);
@@ -1500,15 +1499,6 @@ pub(crate) fn pareto_end0_ok(
     let boost_ok = !check_boost
         || (cand.boost - target.boost).abs()
             <= (base.boost - target.boost).abs() + PARETO_BOOST_STRICT;
-    if is_wall {
-        return ce.is_finite()
-            && boost_ok
-            && cp <= bp + 0.001
-            && cv <= bv + 0.05
-            && cr <= br + 0.01_f32.to_radians()
-            && ca <= ba + 0.0001
-            && ce <= be;
-    }
     if !relax_valley {
         let pos_ok = cp <= bp * 1.02 + 0.004;
         let vel_ok = if bv < 1.0 {
@@ -1686,10 +1676,9 @@ fn propagate_interval(
     }
     let start_car = *car_at(frames, a, p)?;
     let target_b = *car_at(frames, b, p)?;
-    let is_wall = span_has_wall(frames, p, a, b);
     let snap = arena.snap_from_frame(frames, a, b, p)?;
     arena.roll_into(&snap, &tape0, roll_buf, None);
-    if !interval_same_ok(frames, p, b, roll_buf, is_wall) {
+    if !interval_same_ok(frames, p, b, roll_buf) {
         return None;
     }
     let end0 = *roll_buf.get(l0 - 1)?;
@@ -1708,13 +1697,7 @@ fn propagate_interval(
 
 /// Checks `SAME` consistency of a rolled interval `[a, b)` against `frames[b - 1]` so we never overwrite
 /// mid-interval trajectories that differ from a truth-anchored rollout from `a`.
-pub(crate) fn interval_same_ok(
-    frames: &[Frame],
-    p: usize,
-    b: usize,
-    rolled0: &[CarState],
-    is_wall: bool,
-) -> bool {
+pub(crate) fn interval_same_ok(frames: &[Frame], p: usize, b: usize, rolled0: &[CarState]) -> bool {
     let l0 = rolled0.len();
     if l0 < 2 {
         return true;
@@ -1725,12 +1708,10 @@ pub(crate) fn interval_same_ok(
     let sim_prev = &rolled0[l0 - 2];
     let pos_diff = (sim_prev.phys.pos - Vec3A::from(prev_row.body.position)).length();
     let vel_diff = (sim_prev.phys.vel - Vec3A::from(prev_row.body.velocity)).length();
-    let pos_lim = if is_wall { 0.05 } else { SAME_POS_UU };
-    let vel_lim = if is_wall { 2.0 } else { SAME_VEL_UUS };
     pos_diff.is_finite()
         && vel_diff.is_finite()
-        && pos_diff < pos_lim
-        && vel_diff < vel_lim
+        && pos_diff < SAME_POS_UU
+        && vel_diff < SAME_VEL_UUS
         && flags(sim_prev) == car_flags(prev_row)
 }
 
@@ -1868,9 +1849,7 @@ pub(crate) fn refine_trajectories(
                             w_valid = k;
                         }
 
-                        let is_wall = span_has_wall(frames, p, a, b);
-                        if w_valid >= 2 && interval_same_ok(frames, p, b, &base_buf[..l0], is_wall)
-                        {
+                        if w_valid >= 2 && interval_same_ok(frames, p, b, &base_buf[..l0]) {
                             done.windows_checked += 1;
                             let end = updates[i + w_valid];
                             let total = end - a;
@@ -2056,7 +2035,6 @@ pub(crate) fn refine_trajectories(
                                                     &base_end0,
                                                     &target_b,
                                                     d_targets[0].check_boost,
-                                                    is_wall,
                                                     false,
                                                 ) {
                                                     return;
@@ -2552,7 +2530,6 @@ pub(crate) fn refine_trajectories(
                                                         &base_end0,
                                                         &target_b,
                                                         false,
-                                                        is_wall,
                                                         true,
                                                     )
                                                     && let Some(err) = eval_window_cont(
@@ -2776,7 +2753,6 @@ pub(crate) fn refine_trajectories(
                                                     &base_end0,
                                                     &target_b,
                                                     false,
-                                                    is_wall,
                                                     true,
                                                 );
                                                 if !pareto_ok {
@@ -2902,16 +2878,12 @@ pub(crate) fn refine_trajectories(
                                 };
 
                             if let (Some(ft), Some(fr)) = (final_tape0, final_rolled0) {
-                                let wall_mid_ok = !is_wall
-                                    || (0..l0.saturating_sub(1)).all(|k| {
-                                        (fr[k].phys.vel - base_rolled[k].phys.vel).length() <= 3.0
-                                    });
                                 let mid_boost_ok = boost_changed
                                     || (0..l0).all(|k| {
                                         (fr[k].boost - base_rolled[k].boost).abs()
                                             <= PARETO_BOOST_STRICT
                                     });
-                                if wall_mid_ok && mid_boost_ok {
+                                if mid_boost_ok {
                                     let new_end0 = &fr[l0 - 1];
                                     let shifted = internals_shifted(&target_b, new_end0);
                                     let write_b_int = next_elig
@@ -2969,23 +2941,8 @@ pub(crate) fn refine_trajectories(
                                                 None,
                                             )
                                             .0;
-                                        let is_wall_1 = span_has_wall(frames, p, b, c);
-                                        if interval_same_ok(
-                                            frames,
-                                            p,
-                                            c,
-                                            &base_buf[..len1],
-                                            is_wall_1,
-                                        ) {
+                                        if interval_same_ok(frames, p, c, &base_buf[..len1]) {
                                             let orig_end1 = base_buf[len1 - 1];
-                                            let orig_vels1: Vec<Vec3A> = if is_wall_1 {
-                                                base_buf[..len1.saturating_sub(1)]
-                                                    .iter()
-                                                    .map(|s| s.phys.vel)
-                                                    .collect()
-                                            } else {
-                                                Vec::new()
-                                            };
                                             let orig_boosts1: Vec<f32> =
                                                 base_buf[..len1].iter().map(|s| s.boost).collect();
                                             let new_ball1 = arena
@@ -3003,10 +2960,6 @@ pub(crate) fn refine_trajectories(
                                             let strict_wall_1 = orig_tr1.0 > 0
                                                 && target_b.body.position[2] > 150.0
                                                 && !ft[l0..l1].iter().any(|x| x.jump);
-                                            let wall_mid1_ok = !is_wall_1
-                                                || orig_vels1.iter().enumerate().all(|(k, &v)| {
-                                                    (trial_buf[k].phys.vel - v).length() <= 3.0
-                                                });
                                             let mid_boost1_ok =
                                                 orig_boosts1.iter().enumerate().all(|(k, &b0)| {
                                                     (trial_buf[k].boost - b0).abs()
@@ -3034,10 +2987,8 @@ pub(crate) fn refine_trajectories(
                                                 && mid_boost1_ok
                                                 && (!check_b1
                                                     || ball_untouched_ok(&new_ball1, &orig_ball1))
-                                                && wall_mid1_ok
                                                 && pareto_end0_ok(
-                                                    &new_end1, &orig_end1, &target_c, false,
-                                                    is_wall_1, true,
+                                                    &new_end1, &orig_end1, &target_c, false, true,
                                                 )
                                             {
                                                 let write_c_int = next_elig_1
@@ -3260,7 +3211,7 @@ mod tests {
     }
 
     #[test]
-    fn pareto_end0_locks_p50_vel_boundary_and_wall_but_allows_safe_valley() {
+    fn pareto_end0_locks_p50_vel_boundary_but_allows_safe_valley() {
         let mut base = CarState::DEFAULT;
         base.phys.pos = Vec3A::new(0.0, 0.0, 17.0);
         base.phys.vel = Vec3A::new(500.40, 0.0, 0.0);
@@ -3272,37 +3223,13 @@ mod tests {
         // Velocity drift inside [0.25, 0.60] (k=5-8 p50 zone) is strictly rejected even with valley unlock.
         let mut worse_vel = base;
         worse_vel.phys.vel.x = 500.43;
-        assert!(!pareto_end0_ok(
-            &worse_vel, &base, &target, false, false, true
-        ));
+        assert!(!pareto_end0_ok(&worse_vel, &base, &target, false, true));
 
-        // Angular velocity trade inside the safe valley [0.008, 1.0] passes high-drift non-wall, fails clean/wall.
+        // Angular velocity trade inside the safe valley [0.008, 1.0] passes with valley unlock, fails strict.
         let mut ang_valley = base;
         ang_valley.phys.ang_vel.z = 0.075;
-        assert!(pareto_end0_ok(
-            &ang_valley,
-            &base,
-            &target,
-            false,
-            false,
-            true
-        ));
-        assert!(!pareto_end0_ok(
-            &ang_valley,
-            &base,
-            &target,
-            false,
-            false,
-            false
-        ));
-        assert!(!pareto_end0_ok(
-            &ang_valley,
-            &base,
-            &target,
-            false,
-            true,
-            true
-        ));
+        assert!(pareto_end0_ok(&ang_valley, &base, &target, false, true));
+        assert!(!pareto_end0_ok(&ang_valley, &base, &target, false, false));
     }
 
     #[test]
