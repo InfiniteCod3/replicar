@@ -518,4 +518,36 @@ mod tests {
             assert_eq!(ticks.ball[f], Some(((f / 4) % 2) as u32), "frame {f}");
         }
     }
+
+    /// A single packet whose true server tick falls half a tick earlier than the previous frame's rounded
+    /// timestamp does not shatter an exact physics chain or shift the following run late.
+    #[test]
+    fn early_arrival_jitter_does_not_shatter_chain() {
+        let mut frames = Vec::new();
+        // Frame 4 arrives at 15.7 ticks (rounds to 16), and frame 5 carries tick 15 (0.7 ticks earlier than
+        // frame 4's real time): the whole chain stays one run and keeps frame 6+ at their exact server ticks.
+        let frame_ticks = [0.0f32, 4.0, 8.0, 12.0, 15.7, 19.8, 23.8, 27.8, 31.8, 35.8];
+        let server_ticks = [0i64, 3, 7, 10, 14, 15, 22, 26, 30, 34];
+        for (i, (&ft, &st)) in frame_ticks.iter().zip(&server_ticks).enumerate() {
+            let delta = if i == 0 {
+                4.0 / 120.0
+            } else {
+                (ft - frame_ticks[i - 1]) / 120.0
+            };
+            let pos = [
+                VELOCITY[0] * st as f32 / 120.0,
+                VELOCITY[1] * st as f32 / 120.0,
+                400.0,
+            ];
+            let mut fr = frame(i as u32, ft / 120.0, delta);
+            fr.ball = Some(moving_body(i as u32, pos, VELOCITY));
+            frames.push(fr);
+        }
+        let ticks = infer(&replay(frames), true, Withheld::default());
+        assert_eq!(ticks.ball_runs.len(), 1);
+        for (i, (&ft, &st)) in frame_ticks.iter().zip(&server_ticks).enumerate() {
+            let expected = (ft.round() as i64 - st) as u32;
+            assert_eq!(ticks.ball[i], Some(expected), "frame {i}");
+        }
+    }
 }

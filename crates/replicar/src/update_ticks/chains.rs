@@ -53,15 +53,18 @@ impl<'a> Timeline<'a> {
         }
     }
 
-    /// The integer bounds on a run's start from one update at cumulative interval `k`: the update is no
-    /// earlier than the previous frame and no later than its own.
+    /// The integer bounds on a run's start from one update at cumulative interval `k`: the update is no later
+    /// than its frame (`round(real_tick(f))`) and no earlier than the previous frame minus a half-tick of
+    /// arrival jitter (`ceil(real_tick(f - 1) - 1.0)`), so sub-tick frame-timestamp rounding and slight packet
+    /// delay do not shatter exact physics chains or pin runs late.
     fn bounds(&self, frame: usize, k: i64) -> (i64, i64) {
         let earliest = if frame == 0 {
-            self.tick(0) - self.window(0).round() as i64
+            (self.real_tick(0) - self.window(0) - 1.0).ceil() as i64
         } else {
-            self.tick(frame - 1)
+            (self.real_tick(frame - 1) - 1.0).ceil() as i64
         };
-        (earliest - k, self.tick(frame) - k)
+        let latest = (self.real_tick(frame) + 0.5).floor() as i64;
+        (earliest - k, latest - k)
     }
 }
 
