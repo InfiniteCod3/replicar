@@ -12,6 +12,7 @@ use rocketsim::{Arena, BallState, CarControls, CarState};
 use super::ground_timing::TickCtrl;
 use super::seed_car;
 use crate::fast_air::quantize_axis_byte;
+use crate::fast_plane::{FastPlaneCar, FastPlaneConfig, select_plane_for_pos};
 
 /// Number of continuous control parameters `[d_s0, d_s1, d_t0, d_t1, d_s2]`.
 const PARAMS: usize = 5;
@@ -126,26 +127,51 @@ pub(super) fn refine_ground_controls(
     let cand = &mut cand_arr[..n];
     let best_step_buf = &mut best_step_arr[..n];
 
+    let fast_cfg = FastPlaneConfig::new(*scratch.cars()[0].get_config());
+    let fast_init = (!near_ball && FastPlaneCar::can_start(&state))
+        .then(|| select_plane_for_pos(state.phys.pos))
+        .flatten()
+        .map(|plane| FastPlaneCar::new(state, &fast_cfg, plane));
+
     let eval_buf =
         |scratch: &mut Arena, buf: &[TickCtrl], p: &[f32; PARAMS]| -> Option<EvalResult> {
-            if near_ball {
-                scratch.set_ball_state(ball);
-            }
-            seed_car(scratch, state, now_tick);
-            for c in buf {
-                scratch.set_car_controls(
-                    0,
-                    CarControls {
+            let end_state = fast_init.and_then(|mut fast| {
+                for c in buf {
+                    let ctrl = CarControls {
                         throttle: c.throttle,
                         steer: c.steer,
                         handbrake: c.handbrake,
                         boost: c.boost,
                         ..CarControls::default()
-                    },
-                );
-                scratch.step_tick();
-            }
-            let end = scratch.get_car_state(0);
+                    };
+                    if !fast.step_tick(&fast_cfg, ctrl) {
+                        return None;
+                    }
+                }
+                Some(fast.state)
+            });
+            let end = if let Some(st) = end_state {
+                st
+            } else {
+                if near_ball {
+                    scratch.set_ball_state(ball);
+                }
+                seed_car(scratch, state, now_tick);
+                for c in buf {
+                    scratch.set_car_controls(
+                        0,
+                        CarControls {
+                            throttle: c.throttle,
+                            steer: c.steer,
+                            handbrake: c.handbrake,
+                            boost: c.boost,
+                            ..CarControls::default()
+                        },
+                    );
+                    scratch.step_tick();
+                }
+                *scratch.get_car_state(0)
+            };
             let r_pos = (end.phys.pos - target.pos) * target.pos_weight;
             let r_vel = (end.phys.vel - target.vel) * VEL_SCALE;
             let r_rot = rot_err_vec(&end.phys.rot_mat, target.rot) * ROT_SCALE;

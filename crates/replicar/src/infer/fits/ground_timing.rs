@@ -11,6 +11,7 @@ use super::{
 };
 use crate::decode::NetworkCar;
 use crate::fast_air::{ball_can_touch_tight, single_surface_car_tight};
+use crate::fast_plane::{FastPlaneCar, FastPlaneConfig, select_plane_for_pos};
 use crate::infer::FitQuery;
 
 /// Shifts, in ticks later than the midpoint rule, tried for the observed control changes. A client's replay
@@ -408,25 +409,49 @@ pub(in crate::infer) fn fit_ground_timing(
     let near_ball = ball_can_touch_tight(state, &scratch_ball, max_horizon, can_boost, false)
         || !single_surface_car_tight(state, max_horizon, can_boost, false);
     prepare_ball_mode(scratch, ball_parked, near_ball.then_some(scratch_ball));
+    let fast_cfg = FastPlaneConfig::new(*scratch.cars()[0].get_config());
+    let fast_init = (!near_ball && FastPlaneCar::can_start(state))
+        .then(|| select_plane_for_pos(state.phys.pos))
+        .flatten()
+        .map(|plane| FastPlaneCar::new(*state, &fast_cfg, plane));
     let eval_tape = |scratch: &mut Arena, tape: &[TickCtrl]| -> (f32, f32) {
-        if near_ball {
-            scratch.set_ball_state(scratch_ball);
-        }
-        seed_car(scratch, *state, now_tick);
-        for c in tape {
-            scratch.set_car_controls(
-                0,
-                CarControls {
+        let fast_end = fast_init.and_then(|mut fast| {
+            for c in tape {
+                let ctrl = CarControls {
                     throttle: c.throttle,
                     steer: c.steer,
                     handbrake: c.handbrake,
                     boost: c.boost,
                     ..CarControls::default()
-                },
-            );
-            scratch.step_tick();
-        }
-        let end = scratch.get_car_state(0);
+                };
+                if !fast.step_tick(&fast_cfg, ctrl) {
+                    return None;
+                }
+            }
+            Some(fast.state)
+        });
+        let end = if let Some(st) = fast_end {
+            st
+        } else {
+            if near_ball {
+                scratch.set_ball_state(scratch_ball);
+            }
+            seed_car(scratch, *state, now_tick);
+            for c in tape {
+                scratch.set_car_controls(
+                    0,
+                    CarControls {
+                        throttle: c.throttle,
+                        steer: c.steer,
+                        handbrake: c.handbrake,
+                        boost: c.boost,
+                        ..CarControls::default()
+                    },
+                );
+                scratch.step_tick();
+            }
+            *scratch.get_car_state(0)
+        };
         let phys = (end.phys.pos - target_pos).length() * pos_weight
             + (end.phys.vel - target_vel).length() / 50.0
             + rot_err_vec(&end.phys.rot_mat, target_rot).length() / 0.02
@@ -678,6 +703,7 @@ pub(in crate::infer) fn fit_ground_timing(
         phys1: f32,
         eb1: f32,
         latched1: bool,
+        fast_mid: Option<FastPlaneCar>,
     }
     #[derive(Clone, Copy)]
     struct Eval2 {
@@ -688,24 +714,43 @@ pub(in crate::infer) fn fit_ground_timing(
         latched1: bool,
     }
     let eval_2_p1 = |scratch: &mut Arena, cand: &[TickCtrl]| -> Eval1 {
-        if near_ball {
-            scratch.set_ball_state(scratch_ball);
-        }
-        seed_car(scratch, *state, now_tick);
-        for c in cand {
-            scratch.set_car_controls(
-                0,
-                CarControls {
+        let fast_mid = fast_init.and_then(|mut fast| {
+            for c in cand {
+                let ctrl = CarControls {
                     throttle: c.throttle,
                     steer: c.steer,
                     handbrake: c.handbrake,
                     boost: c.boost,
                     ..CarControls::default()
-                },
-            );
-            scratch.step_tick();
-        }
-        let end1 = scratch.get_car_state(0);
+                };
+                if !fast.step_tick(&fast_cfg, ctrl) {
+                    return None;
+                }
+            }
+            Some(fast)
+        });
+        let end1 = if let Some(fast) = fast_mid {
+            fast.state
+        } else {
+            if near_ball {
+                scratch.set_ball_state(scratch_ball);
+            }
+            seed_car(scratch, *state, now_tick);
+            for c in cand {
+                scratch.set_car_controls(
+                    0,
+                    CarControls {
+                        throttle: c.throttle,
+                        steer: c.steer,
+                        handbrake: c.handbrake,
+                        boost: c.boost,
+                        ..CarControls::default()
+                    },
+                );
+                scratch.step_tick();
+            }
+            *scratch.get_car_state(0)
+        };
         let phys1 = (end1.phys.pos - target_pos).length() * pos_weight
             + (end1.phys.vel - target_vel).length() / 50.0
             + rot_err_vec(&end1.phys.rot_mat, target_rot).length() / 0.02
@@ -716,9 +761,10 @@ pub(in crate::infer) fn fit_ground_timing(
             phys1,
             eb1,
             latched1,
+            fast_mid,
         }
     };
-    let eval_2_tail = |scratch: &mut Arena, p1: Eval1| -> Eval2 {
+    let eval_2_tail = |scratch: &mut Arena, cand: &[TickCtrl], p1: Eval1| -> Eval2 {
         let Some((u2, tail)) = &lookahead_2 else {
             return Eval2 {
                 phys1: p1.phys1,
@@ -728,20 +774,58 @@ pub(in crate::infer) fn fit_ground_timing(
                 latched1: p1.latched1,
             };
         };
-        for c in tail {
-            scratch.set_car_controls(
-                0,
-                CarControls {
+        let fast_end2 = p1.fast_mid.and_then(|mut fast| {
+            for c in tail {
+                let ctrl = CarControls {
                     throttle: c.throttle,
                     steer: c.steer,
                     handbrake: c.handbrake,
                     boost: c.boost,
                     ..CarControls::default()
-                },
-            );
-            scratch.step_tick();
-        }
-        let end2 = scratch.get_car_state(0);
+                };
+                if !fast.step_tick(&fast_cfg, ctrl) {
+                    return None;
+                }
+            }
+            Some(fast.state)
+        });
+        let end2 = if let Some(st) = fast_end2 {
+            st
+        } else {
+            if p1.fast_mid.is_some() {
+                if near_ball {
+                    scratch.set_ball_state(scratch_ball);
+                }
+                seed_car(scratch, *state, now_tick);
+                for c in cand {
+                    scratch.set_car_controls(
+                        0,
+                        CarControls {
+                            throttle: c.throttle,
+                            steer: c.steer,
+                            handbrake: c.handbrake,
+                            boost: c.boost,
+                            ..CarControls::default()
+                        },
+                    );
+                    scratch.step_tick();
+                }
+            }
+            for c in tail {
+                scratch.set_car_controls(
+                    0,
+                    CarControls {
+                        throttle: c.throttle,
+                        steer: c.steer,
+                        handbrake: c.handbrake,
+                        boost: c.boost,
+                        ..CarControls::default()
+                    },
+                );
+                scratch.step_tick();
+            }
+            *scratch.get_car_state(0)
+        };
         let pw2 = if u2.known_tick { 1.0 / 3.0 } else { 0.0 };
         let phys2 = (end2.phys.pos - u2.pos).length() * pw2
             + (end2.phys.vel - u2.vel).length() / 50.0
@@ -760,7 +844,7 @@ pub(in crate::infer) fn fit_ground_timing(
     let mut hb_improved = false;
     if can_refine_hb {
         let base_p1_ev = eval_2_p1(scratch, tape);
-        let base_eval = eval_2_tail(scratch, base_p1_ev);
+        let base_eval = eval_2_tail(scratch, tape, base_p1_ev);
         let base_p1 = base_eval.phys1;
         let base_total = hb_total(base_eval);
         if base_p1.is_finite() && base_total.is_finite() && base_total > 0.04 {
@@ -789,7 +873,7 @@ pub(in crate::infer) fn fit_ground_timing(
                 if !p1.phys1.is_finite() || p1.phys1 > base_p1 + 0.05 || p1.phys1 >= limit {
                     continue;
                 }
-                let res = eval_2_tail(scratch, p1);
+                let res = eval_2_tail(scratch, &cand_arr[..n_ticks], p1);
                 let total = hb_total(res);
                 if total.is_finite() && total < limit {
                     best_arr[..n_ticks].copy_from_slice(&cand_arr[..n_ticks]);
@@ -808,7 +892,7 @@ pub(in crate::infer) fn fit_ground_timing(
     let mut bst_improved = false;
     if can_refine_boost {
         let base_p1_ev = eval_2_p1(scratch, tape);
-        let base_eval = eval_2_tail(scratch, base_p1_ev);
+        let base_eval = eval_2_tail(scratch, tape, base_p1_ev);
         let base_phys = base_eval.phys1;
         let boost_pen1 =
             |eb1: f32| target_boost.map_or(0.0, |tb| ((eb1 - tb).abs() - 1.0).max(0.0) / 3.0);
@@ -871,7 +955,7 @@ pub(in crate::infer) fn fit_ground_timing(
                 }
                 let need_tail = lookahead_2.is_some() && (couple_2 || p1.latched1);
                 let (total, phys1_slack) = if need_tail {
-                    let res = eval_2_tail(scratch, p1);
+                    let res = eval_2_tail(scratch, &cand_arr[..n_ticks], p1);
                     let cand_p2 = boost_2(res);
                     if !couple_2 && res.latched1 && cand_p2 > base_p2 + 0.15 {
                         continue;
@@ -927,7 +1011,7 @@ pub(in crate::infer) fn fit_ground_timing(
         // powerslide interval, re-check single-switch handbrake edges under the fitted controls.
         if can_refine_hb && ctrl_improved {
             let base_p1_ev = eval_2_p1(scratch, tape);
-            let base_eval = eval_2_tail(scratch, base_p1_ev);
+            let base_eval = eval_2_tail(scratch, tape, base_p1_ev);
             let base_p1 = base_eval.phys1;
             let base_total = hb_total(base_eval);
             if base_p1.is_finite() && base_total.is_finite() && base_total > 0.05 {
@@ -954,7 +1038,7 @@ pub(in crate::infer) fn fit_ground_timing(
                     if !p1.phys1.is_finite() || p1.phys1 > base_p1 + 0.05 || p1.phys1 >= limit {
                         continue;
                     }
-                    let res = eval_2_tail(scratch, p1);
+                    let res = eval_2_tail(scratch, &cand_arr[..n_ticks], p1);
                     let total = hb_total(res);
                     if total.is_finite() && total < limit {
                         best_arr[..n_ticks].copy_from_slice(&cand_arr[..n_ticks]);

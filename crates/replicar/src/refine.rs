@@ -24,9 +24,10 @@ use rocketsim::{
 
 use crate::air::{self, AirControls};
 use crate::fast_air::{
-    FreeAirCar, aabb_in_free_air_interior, ball_can_touch_tight, ball_sweep_radius_sq,
-    car_motion_aabb, in_free_air_oriented, quantize_axis_byte, single_surface_car_tight,
+    BallClearance, FreeAirCar, aabb_in_free_air_interior, ball_can_touch_tight, car_motion_aabb,
+    in_free_air_oriented, quantize_axis_byte, single_surface_car_tight,
 };
+use crate::fast_plane::{FastPlaneCar, FastPlaneConfig, select_plane_for_pos};
 use crate::hitbox::Hitbox;
 use crate::restore;
 
@@ -1150,16 +1151,31 @@ fn tape_action_flags(tape: &[Controls]) -> (bool, bool) {
     (boost, jump)
 }
 
-/// One car's scratch arena (`Soccar/Light`) paired with pure-Rust free-air stepping (`FreeAirCar`):
+#[derive(Clone, Copy)]
+struct FastPlaneCont {
+    fast: FastPlaneCar,
+    seed: SeedState,
+    total_steps: usize,
+    ball_clr: BallClearance,
+    step_idx: usize,
+}
+
+/// One car's scratch arena (`Soccar/Light`) paired with pure-Rust free-air (`FreeAirCar`) and
+/// single-plane (`FastPlaneCar`) steppers:
 /// - Airborne rollouts that stay strictly inside the Soccar interior and away from the ball execute directly
 ///   in `FreeAirCar` with zero Bullet overhead (bit-exact to `Arena::step_tick()`).
-/// - Ground/wall/near-surface rollouts use `Soccar/Light`, parking the ball sleeping whenever tight
+/// - Flat-floor/wall/ceiling rollouts clear of corners, meshes, and the ball execute directly in
+///   `FastPlaneCar` (including `continue_tape` lookaheads, falling back to `Arena` on any bailout).
+/// - Corner/mesh/near-ball rollouts use `Soccar/Light`, parking the ball sleeping whenever tight
 ///   directional motion bounds prove the car stays on a single surface and cannot contact the ball.
 struct Scratch {
     arena: Arena,
     hitbox_config: CarBodyConfig,
+    fast_plane_cfg: FastPlaneConfig,
     ball_parked: bool,
     fast_car: Option<FreeAirCar>,
+    fast_plane: Option<FastPlaneCont>,
+    fast_plane_prefix: Vec<Controls>,
     last_sim_tick: u64,
     last_orig_hit: Option<u64>,
 }
@@ -1167,6 +1183,7 @@ struct Scratch {
 impl Scratch {
     fn new(hitbox: Hitbox) -> Self {
         let hitbox_config = hitbox.config();
+        let fast_plane_cfg = FastPlaneConfig::new(hitbox_config);
         let mut config = ArenaConfig::new(GameMode::Soccar);
         config.mem_weight_mode = ArenaMemWeightMode::Light;
         config.mutators.boost_pads_enabled = false;
@@ -1183,8 +1200,11 @@ impl Scratch {
         Self {
             arena,
             hitbox_config,
+            fast_plane_cfg,
             ball_parked: false,
             fast_car: None,
+            fast_plane: None,
+            fast_plane_prefix: Vec::new(),
             last_sim_tick: 0,
             last_orig_hit: None,
         }
@@ -1215,6 +1235,7 @@ impl Scratch {
         can_jump: bool,
     ) -> &mut Arena {
         self.fast_car = None;
+        self.fast_plane = None;
         self.last_sim_tick = seed.sim_tick;
         self.last_orig_hit = seed.car.last_extra_hit_tick;
         let use_sleep = !need_ball
@@ -1285,14 +1306,8 @@ impl Scratch {
                 &self.hitbox_config,
             )
         {
-            let ball_r_sq =
-                if !ball_can_touch_tight(&seed.car, &seed.ball, steps, can_boost, can_jump) {
-                    -1.0
-                } else {
-                    ball_sweep_radius_sq(&seed.ball, steps)
-                };
-            let bp = seed.ball.phys.pos;
-            if ball_r_sq < 0.0 || (seed.car.phys.pos - bp).length_squared() > ball_r_sq {
+            let ball_clr = BallClearance::new(&seed.car, &seed.ball, steps, can_boost, can_jump);
+            if ball_clr.is_clear_at(seed.car.phys.pos, 0) {
                 let mut fast = FreeAirCar::new(seed.car, self.hitbox_config);
                 out.clear();
                 out.reserve(steps);
@@ -1304,8 +1319,7 @@ impl Scratch {
                         fast.state.phys.pos,
                         fast.state.phys.rot_mat,
                         &self.hitbox_config,
-                    ) || (ball_r_sq >= 0.0
-                        && (fast.state.phys.pos - bp).length_squared() <= ball_r_sq)
+                    ) || !ball_clr.is_clear_at(fast.state.phys.pos, step + 1)
                     {
                         ok = false;
                         break;
@@ -1314,6 +1328,33 @@ impl Scratch {
                 }
                 if ok {
                     self.fast_car = None;
+                    self.fast_plane = None;
+                    return true;
+                }
+            }
+        }
+        if FastPlaneCar::can_start(&seed.car)
+            && let Some(plane) = select_plane_for_pos(seed.car.phys.pos)
+        {
+            let ball_clr = BallClearance::new(&seed.car, &seed.ball, steps, can_boost, can_jump);
+            if ball_clr.is_clear_at(seed.car.phys.pos, 0) {
+                let mut fast = FastPlaneCar::new(seed.car, &self.fast_plane_cfg, plane);
+                out.clear();
+                out.reserve(steps);
+                let mut ok = true;
+                for step in 0..steps {
+                    let car = car_at(frames, from + step, p).expect("checked above");
+                    if !fast.step_tick(&self.fast_plane_cfg, restore::controls(&car.controls))
+                        || !ball_clr.is_clear_at(fast.state.phys.pos, step + 1)
+                    {
+                        ok = false;
+                        break;
+                    }
+                    out.push(fast.state);
+                }
+                if ok {
+                    self.fast_car = None;
+                    self.fast_plane = None;
                     return true;
                 }
             }
@@ -1369,31 +1410,20 @@ impl Scratch {
             )
         {
             if total_steps == tape.len() {
-                let ball_r_sq = if !ball_can_touch_tight(
-                    &seed.car,
-                    &seed.ball,
-                    total_steps,
-                    can_boost,
-                    can_jump,
-                ) {
-                    -1.0
-                } else {
-                    ball_sweep_radius_sq(&seed.ball, total_steps)
-                };
-                let bp = seed.ball.phys.pos;
-                if ball_r_sq < 0.0 || (seed.car.phys.pos - bp).length_squared() > ball_r_sq {
+                let ball_clr =
+                    BallClearance::new(&seed.car, &seed.ball, total_steps, can_boost, can_jump);
+                if ball_clr.is_clear_at(seed.car.phys.pos, 0) {
                     let mut fast = FreeAirCar::new(seed.car, self.hitbox_config);
                     out.clear();
                     out.reserve(tape.len());
                     let mut ok = true;
-                    for controls in tape {
+                    for (step, controls) in tape.iter().enumerate() {
                         fast.step_tick(restore::controls(controls));
                         if !in_free_air_oriented(
                             fast.state.phys.pos,
                             fast.state.phys.rot_mat,
                             &self.hitbox_config,
-                        ) || (ball_r_sq >= 0.0
-                            && (fast.state.phys.pos - bp).length_squared() <= ball_r_sq)
+                        ) || !ball_clr.is_clear_at(fast.state.phys.pos, step + 1)
                         {
                             ok = false;
                             break;
@@ -1402,6 +1432,7 @@ impl Scratch {
                     }
                     if ok {
                         self.fast_car = None;
+                        self.fast_plane = None;
                         return;
                     }
                 }
@@ -1417,7 +1448,47 @@ impl Scratch {
                     out.push(fast.state);
                 }
                 self.fast_car = Some(fast);
+                self.fast_plane = None;
                 return;
+            }
+        }
+        if !need_ball
+            && FastPlaneCar::can_start(&seed.car)
+            && let Some(plane) = select_plane_for_pos(seed.car.phys.pos)
+        {
+            let ball_clr =
+                BallClearance::new(&seed.car, &seed.ball, total_steps, can_boost, can_jump);
+            if ball_clr.is_clear_at(seed.car.phys.pos, 0) {
+                let mut fast = FastPlaneCar::new(seed.car, &self.fast_plane_cfg, plane);
+                out.clear();
+                out.reserve(tape.len());
+                let mut ok = true;
+                for (step, controls) in tape.iter().enumerate() {
+                    if !fast.step_tick(&self.fast_plane_cfg, restore::controls(controls))
+                        || !ball_clr.is_clear_at(fast.state.phys.pos, step + 1)
+                    {
+                        ok = false;
+                        break;
+                    }
+                    out.push(fast.state);
+                }
+                if ok {
+                    self.fast_car = None;
+                    if total_steps > tape.len() {
+                        self.fast_plane_prefix.clear();
+                        self.fast_plane_prefix.extend_from_slice(tape);
+                        self.fast_plane = Some(FastPlaneCont {
+                            fast,
+                            seed,
+                            total_steps,
+                            ball_clr,
+                            step_idx: tape.len(),
+                        });
+                    } else {
+                        self.fast_plane = None;
+                    }
+                    return;
+                }
             }
         }
         let orig_hit = seed.car.last_extra_hit_tick;
@@ -1450,6 +1521,58 @@ impl Scratch {
             }
             return;
         }
+        if let Some(mut cont) = self.fast_plane {
+            let prefix_len = out.len();
+            let mut ok = true;
+            for controls in tape {
+                cont.step_idx += 1;
+                if !cont
+                    .fast
+                    .step_tick(&self.fast_plane_cfg, restore::controls(controls))
+                    || !cont
+                        .ball_clr
+                        .is_clear_at(cont.fast.state.phys.pos, cont.step_idx)
+                {
+                    ok = false;
+                    break;
+                }
+                out.push(cont.fast.state);
+            }
+            if ok {
+                self.fast_plane = Some(cont);
+                self.fast_plane_prefix.extend_from_slice(tape);
+                return;
+            }
+            // Rare bailout mid-continuation: replay exact prefix + suffix on Bullet arena.
+            out.truncate(prefix_len.saturating_sub(self.fast_plane_prefix.len()));
+            let seed = cont.seed;
+            let orig_hit = seed.car.last_extra_hit_tick;
+            let sim_start = seed.sim_tick;
+            let total_steps = cont
+                .total_steps
+                .max(self.fast_plane_prefix.len() + tape.len());
+            let mut prefix = std::mem::take(&mut self.fast_plane_prefix);
+            let arena = self.seed_for_roll(seed, total_steps, false, true, true);
+            let mut step = 0usize;
+            for controls in prefix.iter().chain(tape.iter()) {
+                arena.set_car_controls(0, restore::controls(controls));
+                arena.step_tick();
+                step += 1;
+                let mut st = *arena.get_car_state(0);
+                let dst_tick = sim_start + step as u64;
+                st.last_extra_hit_tick = restore::rebase_last_extra_hit(
+                    st.last_extra_hit_tick,
+                    arena.tick_count(),
+                    dst_tick,
+                    orig_hit,
+                );
+                out.push(st);
+            }
+            self.last_sim_tick = sim_start + step as u64;
+            prefix.clear();
+            self.fast_plane_prefix = prefix;
+            return;
+        }
         let orig_hit = self.last_orig_hit;
         for controls in tape {
             self.arena.set_car_controls(0, restore::controls(controls));
@@ -1467,7 +1590,7 @@ impl Scratch {
     }
 
     fn ball_state(&self) -> BallState {
-        debug_assert!(self.fast_car.is_none() && !self.ball_parked);
+        debug_assert!(self.fast_car.is_none() && self.fast_plane.is_none() && !self.ball_parked);
         *self.arena.get_ball_state()
     }
 }

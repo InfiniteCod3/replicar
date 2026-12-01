@@ -18,7 +18,7 @@ const GRAVITY_BT: Vec3A = Vec3A::new(0.0, 0.0, GRAVITY_Z * UU_TO_BT);
 
 #[inline]
 #[must_use]
-fn round_ties_even(x: f32) -> f32 {
+pub(crate) fn round_ties_even(x: f32) -> f32 {
     if x.abs() < MAGIC_ROUND {
         let magic = MAGIC_ROUND.copysign(x);
         let rounded = (x + magic) - magic;
@@ -34,7 +34,7 @@ fn round_ties_even(x: f32) -> f32 {
 
 #[inline]
 #[must_use]
-fn round_ties_even_vec3a(v: Vec3A) -> Vec3A {
+pub(crate) fn round_ties_even_vec3a(v: Vec3A) -> Vec3A {
     let limit = Vec3A::splat(MAGIC_ROUND);
     if v.abs().cmplt(limit).all() {
         let magic = limit.copysign(v);
@@ -79,7 +79,7 @@ pub(crate) fn quantize_axis_input(x: f32) -> f32 {
 
 #[inline]
 #[must_use]
-fn quantize_axis_inputs(ctrls: Vec3A) -> Vec3A {
+pub(crate) fn quantize_axis_inputs(ctrls: Vec3A) -> Vec3A {
     const UPPER_BOUND: Vec3A = Vec3A::splat(128.0);
     const LOWER_BOUND: Vec3A = Vec3A::splat(127.0);
 
@@ -128,7 +128,7 @@ fn fallback_quat_from_basis(fwd: Vec3A, right: Vec3A, up: Vec3A) -> Quat {
 
 #[inline]
 #[must_use]
-fn quat_from_basis(fwd: Vec3A, right: Vec3A, up: Vec3A) -> Quat {
+pub(crate) fn quat_from_basis(fwd: Vec3A, right: Vec3A, up: Vec3A) -> Quat {
     if fwd.is_normalized() && right.is_normalized() && up.is_normalized() {
         let quat = Quat::from_mat3a(&Mat3A::from_cols(fwd, right, up));
         if quat.is_normalized() {
@@ -164,13 +164,13 @@ fn truncate_scaled_velocity(scaled: Vec3A, inv_scale: f32) -> Vec3A {
 
 #[inline]
 #[must_use]
-fn quantize_pos_ue3(vec: Vec3A) -> Vec3A {
+pub(crate) fn quantize_pos_ue3(vec: Vec3A) -> Vec3A {
     (vec * quantize::POS_SCALE + 0.5).floor() * (1.0 / quantize::POS_SCALE)
 }
 
 #[inline]
 #[must_use]
-fn quantize_vel_ue3(vec: Vec3A, scale: f32) -> Vec3A {
+pub(crate) fn quantize_vel_ue3(vec: Vec3A, scale: f32) -> Vec3A {
     let inv_scale = 1.0 / scale;
     let scaled = vec * scale;
     let rounded = truncate_scaled_velocity(scaled, inv_scale);
@@ -193,7 +193,7 @@ fn game_quat_quantize_component(c: f32) -> f32 {
 
 #[inline]
 #[must_use]
-fn game_rb_state_quantize_quat(q_in: Quat) -> Quat {
+pub(crate) fn game_rb_state_quantize_quat(q_in: Quat) -> Quat {
     let q = game_quat_normalize_scalar(q_in, 1e-8);
     let c = [q.x, q.y, q.z, q.w];
     let a = [c[0].abs(), c[1].abs(), c[2].abs(), c[3].abs()];
@@ -237,7 +237,7 @@ fn game_rb_state_quantize_quat(q_in: Quat) -> Quat {
 
 #[inline]
 #[must_use]
-fn dodge_direction(forward: Vec3A) -> Vec3A {
+pub(crate) fn dodge_direction(forward: Vec3A) -> Vec3A {
     let horizontal = Vec3A::new(forward.x, forward.y, 0.0).normalize_or_zero();
     if horizontal == Vec3A::ZERO {
         let (sin, cos) = forward.y.atan2(forward.x).sin_cos();
@@ -247,7 +247,7 @@ fn dodge_direction(forward: Vec3A) -> Vec3A {
 }
 
 #[inline]
-fn limit_vels(lin_vel: &mut Vec3A, ang_vel: &mut Vec3A) {
+pub(crate) fn limit_vels(lin_vel: &mut Vec3A, ang_vel: &mut Vec3A) {
     const MAX_LIN_BT: f32 = car_consts::MAX_SPEED * UU_TO_BT;
     const MAX_LIN_BT_SQ: f32 = MAX_LIN_BT * MAX_LIN_BT;
     const MAX_ANG: f32 = car_consts::MAX_ANG_SPEED;
@@ -262,7 +262,11 @@ fn limit_vels(lin_vel: &mut Vec3A, ang_vel: &mut Vec3A) {
 }
 
 #[inline]
-fn integrate_orientation(rot_mat: &mut Mat3A, q_mirror: &mut Quat, ang_vel_world: Vec3A) {
+pub(crate) fn integrate_orientation(
+    rot_mat: &mut Mat3A,
+    q_mirror: &mut Quat,
+    ang_vel_world: Vec3A,
+) {
     let mut angle = ang_vel_world.length_squared().sqrt();
     if angle * TICK_TIME > ANGULAR_MOTION_THRESHOLD {
         angle = ANGULAR_MOTION_THRESHOLD / TICK_TIME;
@@ -951,10 +955,83 @@ pub(crate) fn ball_can_touch_tight(
     }
 }
 
+/// Per-tick sound ball-clearance test for [`FreeAirCar`] and [`FastPlaneCar`] rollouts.
+///
+/// Tighter than a single rollout-wide `ball_sweep_radius_sq` sphere:
+/// - `Clear`: `ball_can_touch_tight` already proved zero contact over the whole rollout.
+/// - `Parabolic`: the ball stays strictly clear of all arena walls/floor/ceiling/corners over `steps`
+///   ticks, so at tick `k` (`t = k * TICK_TIME`) it is guaranteed within `235 + 0.03 * spd * t^2` UU
+///   of `bp + bv * t + (0, 0, -325 * t^2)` (~245 UU moving bubble instead of a ~1400 UU static sphere).
+/// - `Expanding`: the ball may bounce, so at tick `k` it is guaranteed within
+///   `(spd * t + 325 * t^2).min(6000 * t) + 235` UU of `bp`.
+#[derive(Clone, Copy)]
+pub(crate) enum BallClearance {
+    Clear,
+    Parabolic { bp: Vec3A, bv: Vec3A, spd: f32 },
+    Expanding { bp: Vec3A, spd: f32 },
+    Unknown,
+}
+
+impl BallClearance {
+    #[inline]
+    #[must_use]
+    pub(crate) fn new(
+        car: &CarState,
+        ball: &BallState,
+        steps: usize,
+        can_boost: bool,
+        can_jump: bool,
+    ) -> Self {
+        if !ball_can_touch_tight(car, ball, steps, can_boost, can_jump) {
+            return Self::Clear;
+        }
+        let bp = ball.phys.pos;
+        let bv = ball.phys.vel;
+        if !bp.is_finite() || !bv.is_finite() {
+            return Self::Unknown;
+        }
+        let dt = steps as f32 * TICK_TIME;
+        let spd = bv.length().min(6000.0);
+        let b_disp = (spd * dt + 0.5 * 650.0 * dt * dt).min(6000.0 * dt);
+        let ball_free = bp.z - b_disp > 110.0
+            && bp.z + b_disp < 2044.0 - 110.0
+            && bp.x.abs() + b_disp < 3470.0 - 110.0
+            && bp.y.abs() + b_disp < 4330.0 - 110.0
+            && !(bp.x.abs() + b_disp >= 2420.0 - 110.0 && bp.y.abs() + b_disp >= 3320.0 - 110.0);
+        if ball_free {
+            Self::Parabolic { bp, bv, spd }
+        } else {
+            Self::Expanding { bp, spd }
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) fn is_clear_at(&self, car_pos: Vec3A, step: usize) -> bool {
+        match *self {
+            Self::Clear => true,
+            Self::Unknown => false,
+            Self::Parabolic { bp, bv, spd } => {
+                let t = step as f32 * TICK_TIME;
+                let t2 = t * t;
+                let center = bp + bv * t + Vec3A::new(0.0, 0.0, -325.0 * t2);
+                let r = 235.0 + 0.03 * (spd + 650.0 * t) * t2;
+                (car_pos - center).length_squared() > r * r
+            }
+            Self::Expanding { bp, spd } => {
+                let t = step as f32 * TICK_TIME;
+                let r = (spd * t + 325.0 * t * t).min(6000.0 * t) + 235.0;
+                (car_pos - bp).length_squared() > r * r
+            }
+        }
+    }
+}
+
 /// Returns a sound upper bound on the ball's maximum distance from `ball.phys.pos` after `steps` ticks
 /// (plus ball radius + car hitbox margin), for fast per-tick ball clearance checks during [`FreeAirCar`] rollouts.
 #[inline]
 #[must_use]
+#[allow(dead_code)]
 pub(crate) fn ball_sweep_radius_sq(ball: &BallState, steps: usize) -> f32 {
     if !ball.phys.pos.is_finite() || !ball.phys.vel.is_finite() {
         return f32::INFINITY;
