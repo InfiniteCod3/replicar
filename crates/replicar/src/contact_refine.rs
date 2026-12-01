@@ -417,6 +417,7 @@ struct RollBuf {
 struct SceneSnapshot {
     cars: Vec<CarState>,
     extra_hit_deltas: Vec<Option<u64>>,
+    sim_tick: u64,
     ball: BallState,
     /// Flattened `steps * players` controls array (`step * players + pl`).
     controls: Vec<rocketsim::CarControls>,
@@ -436,6 +437,9 @@ impl SceneScratch {
         config.mutators.demo_mode = DemoMode::Disabled;
         config.mutators.boost_pads_enabled = false;
         let mut arena = Arena::new_with_config(config);
+        for _ in 0..restore::EXTRA_HIT_WARMUP_TICKS {
+            arena.step_tick();
+        }
         for (hitbox, team) in hitboxes.iter().zip(teams) {
             let rs_team = match team {
                 Team::Blue => rocketsim::Team::Blue,
@@ -446,7 +450,7 @@ impl SceneScratch {
         Self {
             arena,
             players: hitboxes.len(),
-            tick: 0,
+            tick: restore::EXTRA_HIT_WARMUP_TICKS,
         }
     }
 
@@ -481,6 +485,7 @@ impl SceneScratch {
         Some(SceneSnapshot {
             cars,
             extra_hit_deltas,
+            sim_tick: fr0.sim_tick,
             ball,
             controls,
             steps,
@@ -525,6 +530,9 @@ impl SceneScratch {
         out.ball.clear();
         out.cars.reserve(steps);
         out.ball.reserve(steps);
+        let orig_hit_p = start_p.map_or(snap.cars[p].last_extra_hit_tick, |(c, _)| {
+            c.last_extra_hit_tick
+        });
         let players = self.players;
         for step in 0..steps {
             let base = step * players;
@@ -540,7 +548,14 @@ impl SceneScratch {
             }
             self.arena.step_tick();
             self.tick += 1;
-            out.cars.push(*self.arena.get_car_state(p));
+            let mut st = *self.arena.get_car_state(p);
+            st.last_extra_hit_tick = restore::rebase_last_extra_hit(
+                st.last_extra_hit_tick,
+                self.tick,
+                snap.sim_tick + step as u64 + 1,
+                orig_hit_p,
+            );
+            out.cars.push(st);
             out.ball.push(*self.arena.get_ball_state());
         }
         true

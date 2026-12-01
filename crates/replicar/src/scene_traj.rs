@@ -72,6 +72,7 @@ struct ExactSpanRoll {
 
 struct SceneSnap {
     cars: Vec<(CarState, Option<u64>)>,
+    sim_tick: u64,
     ball: BallState,
     pads: [f32; MAX_PADS],
     n_pads: usize,
@@ -127,6 +128,10 @@ impl SceneTrajArena {
             is_big: false,
         }]);
         let mut arena_nopads = Arena::new_with_config(cfg_np);
+        for _ in 0..restore::EXTRA_HIT_WARMUP_TICKS {
+            arena.step_tick();
+            arena_nopads.step_tick();
+        }
         for (&hitbox, &team) in hitboxes.iter().zip(teams) {
             let rs_team = match team {
                 Team::Blue => rocketsim::Team::Blue,
@@ -142,8 +147,8 @@ impl SceneTrajArena {
             arena,
             arena_nopads,
             players: hitboxes.len(),
-            tick: 0,
-            tick_nopads: 0,
+            tick: restore::EXTRA_HIT_WARMUP_TICKS,
+            tick_nopads: restore::EXTRA_HIT_WARMUP_TICKS,
             pad_positions,
             n_pads,
         }
@@ -204,6 +209,7 @@ impl SceneTrajArena {
         }
         Some(SceneSnap {
             cars,
+            sim_tick: fr0.sim_tick,
             ball,
             pads,
             n_pads: self.n_pads,
@@ -268,16 +274,38 @@ impl SceneTrajArena {
             }
             arena.step_tick();
             *tick += 1;
-            car_p_out.push(*arena.get_car_state(p));
+            let dst_tick = snap.sim_tick + step as u64 + 1;
+            let mut st_p = *arena.get_car_state(p);
+            st_p.last_extra_hit_tick = restore::rebase_last_extra_hit(
+                st_p.last_extra_hit_tick,
+                *tick,
+                dst_tick,
+                snap.cars[p].0.last_extra_hit_tick,
+            );
+            car_p_out.push(st_p);
             ball_out.push(*arena.get_ball_state());
             if step + 1 == l0 {
                 for pl in 0..self.players {
-                    other_end0_out.push(*arena.get_car_state(pl));
+                    let mut st_pl = *arena.get_car_state(pl);
+                    st_pl.last_extra_hit_tick = restore::rebase_last_extra_hit(
+                        st_pl.last_extra_hit_tick,
+                        *tick,
+                        dst_tick,
+                        snap.cars[pl].0.last_extra_hit_tick,
+                    );
+                    other_end0_out.push(st_pl);
                 }
             }
             while ot_cursor < other_targets.len() && other_targets[ot_cursor].idx == step {
                 let pl = other_targets[ot_cursor].player;
-                other_states_out[ot_cursor] = *arena.get_car_state(pl);
+                let mut st_pl = *arena.get_car_state(pl);
+                st_pl.last_extra_hit_tick = restore::rebase_last_extra_hit(
+                    st_pl.last_extra_hit_tick,
+                    *tick,
+                    dst_tick,
+                    snap.cars[pl].0.last_extra_hit_tick,
+                );
+                other_states_out[ot_cursor] = st_pl;
                 ot_cursor += 1;
             }
         }
@@ -398,10 +426,12 @@ impl SceneTrajArena {
             return None;
         }
         let fr0 = &frames[a];
+        let mut orig_hits = Vec::with_capacity(self.players);
         self.arena.clear_persistent_manifolds();
         for pl in 0..self.players {
             let car_row = car_at(frames, a, pl)?;
             let mut state = restore::car_state(car_row).ok()?;
+            orig_hits.push(state.last_extra_hit_tick);
             state.last_extra_hit_tick = state
                 .last_extra_hit_tick
                 .and_then(|t| self.tick.checked_sub(fr0.sim_tick.checked_sub(t)?));
@@ -444,13 +474,21 @@ impl SceneTrajArena {
             self.arena.step_tick();
             self.tick += 1;
             let next_row = row + 1;
+            let dst_tick = frames[next_row].sim_tick;
             balls.push(*self.arena.get_ball_state());
-            if step < l0 {
-                car_p_0.push(*self.arena.get_car_state(p));
-            }
             let mut step_cars = Vec::with_capacity(self.players);
-            for pl in 0..self.players {
-                step_cars.push(*self.arena.get_car_state(pl));
+            for (pl, orig_hit) in orig_hits.iter().copied().enumerate() {
+                let mut st = *self.arena.get_car_state(pl);
+                st.last_extra_hit_tick = restore::rebase_last_extra_hit(
+                    st.last_extra_hit_tick,
+                    self.tick,
+                    dst_tick,
+                    orig_hit,
+                );
+                step_cars.push(st);
+            }
+            if step < l0 {
+                car_p_0.push(step_cars[p]);
             }
             cars_steps.push(step_cars);
             if next_row < end_row {
@@ -473,6 +511,7 @@ impl SceneTrajArena {
                                 mod_b.internals = crate::convert::car(st).internals;
                             }
                             let mut st_b = restore::car_state(&mod_b).ok()?;
+                            orig_hits[p] = st_b.last_extra_hit_tick;
                             st_b.last_extra_hit_tick = st_b.last_extra_hit_tick.and_then(|t| {
                                 self.tick.checked_sub(frames[b].sim_tick.checked_sub(t)?)
                             });
@@ -484,6 +523,7 @@ impl SceneTrajArena {
                         && let Some(car_o) = car_at(frames, next_row, pl)
                     {
                         let mut st_o = restore::car_state(car_o).ok()?;
+                        orig_hits[pl] = st_o.last_extra_hit_tick;
                         st_o.last_extra_hit_tick = st_o.last_extra_hit_tick.and_then(|t| {
                             self.tick
                                 .checked_sub(frames[next_row].sim_tick.checked_sub(t)?)
@@ -2689,6 +2729,7 @@ mod tests {
         c1.phys.rot_mat = Mat3A::IDENTITY;
         let snap = SceneSnap {
             cars: vec![(c0, None), (c1, None)],
+            sim_tick: 0,
             ball: BallState::default(),
             pads: [0.0; MAX_PADS],
             n_pads: 0,

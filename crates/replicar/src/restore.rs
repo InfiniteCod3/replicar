@@ -26,6 +26,29 @@ fn invalid(why: String) -> Error {
     Error::Resimulation(format!("cannot restore the state: {why}"))
 }
 
+/// Ticks stepped on a freshly created scratch arena (before adding cars) so active RocketSim
+/// extra-hit cooldowns (`<= 24` ticks / `0.2s`) never underflow tick 0 on the first roll.
+pub(crate) const EXTRA_HIT_WARMUP_TICKS: u64 = 30;
+
+/// Rebases a scratch arena's `last_extra_hit_tick` from `src_tick` coordinates back into replay
+/// `dst_tick` coordinates, preserving the exact age (`src_tick - t`). When `state_hit` is `None`
+/// (no hit in the scratch arena and any prior hit predated tick 0 of the scratch arena), keeps
+/// `fallback` if it does not exceed `dst_tick`.
+#[must_use]
+pub(crate) fn rebase_last_extra_hit(
+    state_hit: Option<u64>,
+    src_tick: u64,
+    dst_tick: u64,
+    fallback: Option<u64>,
+) -> Option<u64> {
+    match state_hit {
+        Some(t) => src_tick
+            .checked_sub(t)
+            .and_then(|age| dst_tick.checked_sub(age)),
+        None => fallback.filter(|&t| t <= dst_tick),
+    }
+}
+
 pub(crate) fn phys(body: &Body) -> PhysState {
     PhysState {
         pos: Vec3A::from(body.position),
@@ -268,6 +291,31 @@ mod tests {
             set_arena_state(&mut void, &state).expect("restore");
             assert_eq!(void.get_car_state(0).last_extra_hit_tick, rebased);
         }
+    }
+
+    #[test]
+    fn rebase_last_extra_hit_maps_scratch_ticks_back_to_sim_ticks() {
+        // New hit during roll at scratch tick 1_636_945 when dst sim_tick is 42_303 (age 0 and age 2).
+        assert_eq!(
+            rebase_last_extra_hit(Some(1_636_945), 1_636_945, 42_303, None),
+            Some(42_303)
+        );
+        assert_eq!(
+            rebase_last_extra_hit(Some(1_636_945), 1_636_947, 42_305, None),
+            Some(42_303)
+        );
+        // Inherited hit from 8 ticks earlier.
+        assert_eq!(
+            rebase_last_extra_hit(Some(1_636_937), 1_636_945, 42_303, Some(42_295)),
+            Some(42_295)
+        );
+        // Expired hit outside scratch arena's window preserves historical sim_tick fallback.
+        assert_eq!(
+            rebase_last_extra_hit(None, 40, 42_303, Some(10_000)),
+            Some(10_000)
+        );
+        // Corrupted future fallback is never kept.
+        assert_eq!(rebase_last_extra_hit(None, 40, 42_303, Some(99_999)), None);
     }
 
     #[test]

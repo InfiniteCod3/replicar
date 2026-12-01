@@ -1053,6 +1053,8 @@ fn changed(seen: Option<&Vec<u8>>, now: &[u8], lo: usize, hi: usize) -> bool {
 struct SeedState {
     car: CarState,
     ball: BallState,
+    sim_tick: u64,
+    extra_hit_age: Option<u64>,
 }
 
 #[derive(Clone, Copy)]
@@ -1158,6 +1160,8 @@ struct Scratch {
     hitbox_config: CarBodyConfig,
     ball_parked: bool,
     fast_car: Option<FreeAirCar>,
+    last_sim_tick: u64,
+    last_orig_hit: Option<u64>,
 }
 
 impl Scratch {
@@ -1171,6 +1175,9 @@ impl Scratch {
             is_big: false,
         }]);
         let mut arena = Arena::new_with_config(config);
+        for _ in 0..restore::EXTRA_HIT_WARMUP_TICKS {
+            arena.step_tick();
+        }
         arena.add_car(Team::Blue, hitbox_config);
 
         Self {
@@ -1178,15 +1185,25 @@ impl Scratch {
             hitbox_config,
             ball_parked: false,
             fast_car: None,
+            last_sim_tick: 0,
+            last_orig_hit: None,
         }
     }
 
     fn prepare_seed(frames: &[Frame], start: &Car, from: usize) -> Option<SeedState> {
-        let mut car = restore::car_state(start).ok()?;
-        car.last_extra_hit_tick = None;
+        let fr = frames.get(from)?;
+        let car = restore::car_state(start).ok()?;
+        let extra_hit_age = car
+            .last_extra_hit_tick
+            .and_then(|t| fr.sim_tick.checked_sub(t));
         let mut ball = BallState::default();
-        ball.phys = restore::phys(&frames.get(from)?.state.ball.body);
-        Some(SeedState { car, ball })
+        ball.phys = restore::phys(&fr.state.ball.body);
+        Some(SeedState {
+            car,
+            ball,
+            sim_tick: fr.sim_tick,
+            extra_hit_age,
+        })
     }
 
     fn seed_for_roll(
@@ -1198,9 +1215,14 @@ impl Scratch {
         can_jump: bool,
     ) -> &mut Arena {
         self.fast_car = None;
+        self.last_sim_tick = seed.sim_tick;
+        self.last_orig_hit = seed.car.last_extra_hit_tick;
         let use_sleep = !need_ball
             && !ball_can_touch_tight(&seed.car, &seed.ball, total_steps, can_boost, can_jump)
             && single_surface_car_tight(&seed.car, total_steps, can_boost, can_jump);
+        let now = self.arena.tick_count();
+        let mut car = seed.car;
+        car.last_extra_hit_tick = seed.extra_hit_age.and_then(|age| now.checked_sub(age));
         self.arena.clear_persistent_manifolds();
         self.arena.reset_car_transient_contacts(0);
         if use_sleep {
@@ -1208,7 +1230,7 @@ impl Scratch {
                 park_sleeping_ball(&mut self.arena);
                 self.ball_parked = true;
             }
-            self.arena.set_car_state_full(0, seed.car);
+            self.arena.set_car_state_full(0, car);
         } else {
             self.arena.set_ball_state(seed.ball);
             if self.ball_parked {
@@ -1216,7 +1238,7 @@ impl Scratch {
                 // Refresh ball broadphase AABB immediately after unparking so tick-0 wheel rays see it.
                 self.arena.refresh_car_contact_state(0);
             }
-            self.arena.set_car_state_full(0, seed.car);
+            self.arena.set_car_state_full(0, car);
         }
         self.arena.refresh_car_sticky_gate(0);
         &mut self.arena
@@ -1296,6 +1318,8 @@ impl Scratch {
                 }
             }
         }
+        let orig_hit = seed.car.last_extra_hit_tick;
+        let sim_start = seed.sim_tick;
         let arena = self.seed_for_roll(seed, steps, false, can_boost, can_jump);
         out.clear();
         out.reserve(steps);
@@ -1303,8 +1327,17 @@ impl Scratch {
             let car = car_at(frames, from + step, p).expect("checked above");
             arena.set_car_controls(0, restore::controls(&car.controls));
             arena.step_tick();
-            out.push(*arena.get_car_state(0));
+            let mut st = *arena.get_car_state(0);
+            let dst_tick = sim_start + step as u64 + 1;
+            st.last_extra_hit_tick = restore::rebase_last_extra_hit(
+                st.last_extra_hit_tick,
+                arena.tick_count(),
+                dst_tick,
+                orig_hit,
+            );
+            out.push(st);
         }
+        self.last_sim_tick = sim_start + steps as u64;
         true
     }
 }
@@ -1387,14 +1420,25 @@ impl Scratch {
                 return;
             }
         }
+        let orig_hit = seed.car.last_extra_hit_tick;
+        let sim_start = seed.sim_tick;
         let arena = self.seed_for_roll(seed, total_steps, need_ball, can_boost, can_jump);
         out.clear();
         out.reserve(tape.len());
-        for controls in tape {
+        for (step, controls) in tape.iter().enumerate() {
             arena.set_car_controls(0, restore::controls(controls));
             arena.step_tick();
-            out.push(*arena.get_car_state(0));
+            let mut st = *arena.get_car_state(0);
+            let dst_tick = sim_start + step as u64 + 1;
+            st.last_extra_hit_tick = restore::rebase_last_extra_hit(
+                st.last_extra_hit_tick,
+                arena.tick_count(),
+                dst_tick,
+                orig_hit,
+            );
+            out.push(st);
         }
+        self.last_sim_tick = sim_start + tape.len() as u64;
     }
 
     fn continue_tape(&mut self, tape: &[Controls], out: &mut Vec<CarState>) {
@@ -1406,10 +1450,19 @@ impl Scratch {
             }
             return;
         }
+        let orig_hit = self.last_orig_hit;
         for controls in tape {
             self.arena.set_car_controls(0, restore::controls(controls));
             self.arena.step_tick();
-            out.push(*self.arena.get_car_state(0));
+            self.last_sim_tick += 1;
+            let mut st = *self.arena.get_car_state(0);
+            st.last_extra_hit_tick = restore::rebase_last_extra_hit(
+                st.last_extra_hit_tick,
+                self.arena.tick_count(),
+                self.last_sim_tick,
+                orig_hit,
+            );
+            out.push(st);
         }
     }
 

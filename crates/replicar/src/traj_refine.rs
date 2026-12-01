@@ -532,6 +532,7 @@ fn tape_action_flags(tape: &[Controls]) -> (bool, bool) {
 #[derive(Clone, Copy)]
 struct FrameSnap {
     car: CarState,
+    sim_tick: u64,
     extra_hit_age: Option<u64>,
     ball: BallState,
     pads: [f32; MAX_PADS],
@@ -570,6 +571,9 @@ impl TrajArena {
             is_big: false,
         }]);
         let mut arena_nopads = Arena::new_with_config(cfg_np);
+        for _ in 0..restore::EXTRA_HIT_WARMUP_TICKS {
+            arena_nopads.step_tick();
+        }
         arena_nopads.add_car(rs_team, hitbox_config);
         let pad_positions = soccar_pad_positions();
         let n_pads = pad_positions.len().min(MAX_PADS);
@@ -578,8 +582,8 @@ impl TrajArena {
             arena_nopads,
             hitbox_config,
             rs_team,
-            tick: 0,
-            tick_nopads: 0,
+            tick: restore::EXTRA_HIT_WARMUP_TICKS,
+            tick_nopads: restore::EXTRA_HIT_WARMUP_TICKS,
             pads_ball_parked: false,
             nopads_ball_parked: false,
             pad_positions,
@@ -595,6 +599,9 @@ impl TrajArena {
             config.mem_weight_mode = ArenaMemWeightMode::Light;
             config.mutators.demo_mode = DemoMode::Disabled;
             let mut arena = Arena::new_with_config(config);
+            for _ in 0..restore::EXTRA_HIT_WARMUP_TICKS {
+                arena.step_tick();
+            }
             arena.add_car(rs_team, hitbox_config);
             arena
         })
@@ -636,6 +643,7 @@ impl TrajArena {
         }
         Some(FrameSnap {
             car,
+            sim_tick: fr.sim_tick,
             extra_hit_age,
             ball,
             pads,
@@ -744,21 +752,36 @@ impl TrajArena {
                 );
             }
             car_out.clear();
+            let orig_hit = snap.car.last_extra_hit_tick;
             if let Some(bo) = ball_out {
                 bo.clear();
-                for c in tape {
+                for (step, c) in tape.iter().enumerate() {
                     arena.set_car_controls(0, restore::controls(c));
                     arena.step_tick();
                     self.tick += 1;
-                    car_out.push(*arena.get_car_state(0));
+                    let mut st = *arena.get_car_state(0);
+                    st.last_extra_hit_tick = restore::rebase_last_extra_hit(
+                        st.last_extra_hit_tick,
+                        self.tick,
+                        snap.sim_tick + step as u64 + 1,
+                        orig_hit,
+                    );
+                    car_out.push(st);
                     bo.push(*arena.get_ball_state());
                 }
             } else {
-                for c in tape {
+                for (step, c) in tape.iter().enumerate() {
                     arena.set_car_controls(0, restore::controls(c));
                     arena.step_tick();
                     self.tick += 1;
-                    car_out.push(*arena.get_car_state(0));
+                    let mut st = *arena.get_car_state(0);
+                    st.last_extra_hit_tick = restore::rebase_last_extra_hit(
+                        st.last_extra_hit_tick,
+                        self.tick,
+                        snap.sim_tick + step as u64 + 1,
+                        orig_hit,
+                    );
+                    car_out.push(st);
                 }
             }
             (*arena.get_ball_state(), false)
@@ -787,21 +810,36 @@ impl TrajArena {
             }
             arena.refresh_car_sticky_gate(0);
             car_out.clear();
+            let orig_hit = snap.car.last_extra_hit_tick;
             if let Some(bo) = ball_out {
                 bo.clear();
-                for c in tape {
+                for (step, c) in tape.iter().enumerate() {
                     arena.set_car_controls(0, restore::controls(c));
                     arena.step_tick();
                     self.tick_nopads += 1;
-                    car_out.push(*arena.get_car_state(0));
+                    let mut st = *arena.get_car_state(0);
+                    st.last_extra_hit_tick = restore::rebase_last_extra_hit(
+                        st.last_extra_hit_tick,
+                        self.tick_nopads,
+                        snap.sim_tick + step as u64 + 1,
+                        orig_hit,
+                    );
+                    car_out.push(st);
                     bo.push(*arena.get_ball_state());
                 }
             } else {
-                for c in tape {
+                for (step, c) in tape.iter().enumerate() {
                     arena.set_car_controls(0, restore::controls(c));
                     arena.step_tick();
                     self.tick_nopads += 1;
-                    car_out.push(*arena.get_car_state(0));
+                    let mut st = *arena.get_car_state(0);
+                    st.last_extra_hit_tick = restore::rebase_last_extra_hit(
+                        st.last_extra_hit_tick,
+                        self.tick_nopads,
+                        snap.sim_tick + step as u64 + 1,
+                        orig_hit,
+                    );
+                    car_out.push(st);
                 }
             }
             (*arena.get_ball_state(), false)
@@ -3183,6 +3221,7 @@ mod tests {
         start.boost = 80.0;
         let snap = FrameSnap {
             car: start,
+            sim_tick: 0,
             extra_hit_age: None,
             ball: BallState::default(),
             pads: [0.0; MAX_PADS],
@@ -3291,6 +3330,7 @@ mod tests {
         start.boost = 50.0;
         let snap_pads = FrameSnap {
             car: start,
+            sim_tick: 0,
             extra_hit_age: None,
             ball: BallState::default(),
             pads: [0.0; MAX_PADS],
@@ -3299,6 +3339,7 @@ mod tests {
         };
         let snap_nopads = FrameSnap {
             car: start,
+            sim_tick: 0,
             extra_hit_age: None,
             ball: BallState::default(),
             pads: [0.0; MAX_PADS],
