@@ -257,6 +257,13 @@ impl SceneTrajArena {
         } else {
             u16::MAX
         };
+        let max_dt = steps as f32 / 120.0 + 0.10;
+        let mut avail_pad_mask = 0u64;
+        for idx in 0..self.n_pads.min(64) {
+            if fr0.state.pad_cooldowns.get(idx).copied().unwrap_or(0.0) <= max_dt {
+                avail_pad_mask |= 1u64 << idx;
+            }
+        }
         let (active_mask, use_pads) = if self.players <= 16 && self.players > 1 {
             const BALL_LINK_DIST_SQ: f32 = 650.0 * 650.0;
             const CAR_LINK_DIST_SQ: f32 = 550.0 * 550.0;
@@ -280,9 +287,12 @@ impl SceneTrajArena {
                     if pos.distance_squared(bpos) < BALL_LINK_DIST_SQ {
                         near_ball[pl] = true;
                     }
-                    if !self.pad_positions.is_empty() && pos.z <= 440.0 {
-                        for (idx, &pp) in self.pad_positions.iter().enumerate() {
-                            if idx < 64 && pos.distance_squared(pp) < PAD_SKIP_DIST_SQ {
+                    if avail_pad_mask != 0 && pos.z <= 440.0 {
+                        let mut m = avail_pad_mask & !pad_masks[pl];
+                        while m != 0 {
+                            let idx = m.trailing_zeros() as usize;
+                            m &= m - 1;
+                            if pos.distance_squared(self.pad_positions[idx]) < PAD_SKIP_DIST_SQ {
                                 pad_masks[pl] |= 1u64 << idx;
                             }
                         }
@@ -336,14 +346,24 @@ impl SceneTrajArena {
             }
             (mask, final_pads != 0)
         } else {
-            let up = !self.pad_positions.is_empty()
+            let up = avail_pad_mask != 0
                 && (from..=from + steps).any(|r| {
                     (0..self.players).any(|pl| {
                         car_at(frames, r, pl).is_some_and(|c| {
                             let pos = Vec3A::from(c.body.position);
-                            self.pad_positions
-                                .iter()
-                                .any(|&pp| pos.distance_squared(pp) < PAD_SKIP_DIST_SQ)
+                            if pos.z > 440.0 {
+                                return false;
+                            }
+                            let mut m = avail_pad_mask;
+                            while m != 0 {
+                                let idx = m.trailing_zeros() as usize;
+                                m &= m - 1;
+                                if pos.distance_squared(self.pad_positions[idx]) < PAD_SKIP_DIST_SQ
+                                {
+                                    return true;
+                                }
+                            }
+                            false
                         })
                     })
                 });

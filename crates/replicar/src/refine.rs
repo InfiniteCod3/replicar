@@ -1096,6 +1096,10 @@ impl Workspace {
         }
     }
 
+    pub(crate) fn ver_gen(&self) -> u32 {
+        self.ver_gen
+    }
+
     fn touch(&mut self, p: usize, lo: usize, hi: usize) {
         self.ver_gen = self.ver_gen.wrapping_add(1);
         let v = self.ver_gen;
@@ -3663,7 +3667,7 @@ fn refine_ground_analog(
     start_seed: SeedState,
     target: &Car,
     base_tape: &[Controls],
-    cur_end: &CarState,
+    base_rolled: &[CarState],
     flags: ([bool; 3], bool, bool),
     check_boost: bool,
     cur_cost: f32,
@@ -3676,9 +3680,10 @@ fn refine_ground_analog(
     const LM_ITERS: usize = 4;
 
     let len = base_tape.len();
-    if cur_cost < ANALOG_TRIGGER || len == 0 {
+    if cur_cost < ANALOG_TRIGGER || len == 0 || base_rolled.len() < len {
         return None;
     }
+    let cur_end = &base_rolled[len - 1];
     let dim: usize = if len >= 8 {
         5
     } else if len >= 4 {
@@ -3693,6 +3698,7 @@ fn refine_ground_analog(
     let ends = |s: &CarState| (jump_flags(s), s.is_on_ground(), s.is_jumping);
 
     let mut seed_tape = base_tape.to_vec();
+    let mut cur_rolled: Vec<CarState> = base_rolled[..len].to_vec();
     let mut best_tape: Option<Vec<Controls>> = None;
     let mut best_rolled: Option<Vec<CarState>> = None;
     let mut seed_cost = cur_cost;
@@ -3754,6 +3760,8 @@ fn refine_ground_analog(
                         seed_cost = c;
                         r = rc;
                         seed_tape = cand.to_vec();
+                        cur_rolled.clear();
+                        cur_rolled.extend_from_slice(&rolled_buf);
                         best_tape = Some(seed_tape.clone());
                         best_rolled = Some(rolled_buf.clone());
                     }
@@ -3860,7 +3868,16 @@ fn refine_ground_analog(
                         0.0
                     }
                 };
-                if step == 0.0 {
+                if step == 0.0
+                    || crate::traj_refine::probe_has_zero_physics_effect(
+                        &start_seed.car,
+                        &cur_rolled,
+                        &cur_tape,
+                        &probe_tape,
+                        0,
+                        len,
+                    )
+                {
                     jac[j] = [0.0; 12];
                     continue;
                 }
@@ -3938,6 +3955,8 @@ fn refine_ground_analog(
                     r = r_new;
                     cur_loss = new_loss;
                     std::mem::swap(&mut cur_tape, &mut probe_tape);
+                    cur_rolled.clear();
+                    cur_rolled.extend_from_slice(&rolled_buf);
                     best_tape = Some(cur_tape.clone());
                     best_rolled = Some(rolled_buf.clone());
                     lambda = (lambda * 0.5).max(1e-3);
@@ -4550,7 +4569,7 @@ pub(crate) fn place_changes(
                             done.moved += 1;
                         }
                     }
-                    let cur_end = kept.as_ref().map_or(plain_end, |r| &r[len - 1]);
+                    let cur_rolled_slice: &[CarState] = kept.as_deref().unwrap_or(plain.as_slice());
                     if let Some((tried, rolled)) = refine_ground_analog(
                         frames,
                         scratch,
@@ -4559,7 +4578,7 @@ pub(crate) fn place_changes(
                         start_seed,
                         &target,
                         &tape,
-                        cur_end,
+                        cur_rolled_slice,
                         flags,
                         check_boost,
                         least,

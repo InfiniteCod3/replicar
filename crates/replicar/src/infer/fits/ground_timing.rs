@@ -10,7 +10,7 @@ use super::{
     FitContext, GroundSchedule, network_controls, prepare_ball_mode, same_car, seed_car, vec3,
 };
 use crate::decode::NetworkCar;
-use crate::fast_air::{ball_can_touch_tight, single_surface_car_tight};
+use crate::fast_air::{BallClearance, ball_can_touch_tight, single_surface_car_tight};
 use crate::fast_plane::{FastPlaneCar, FastPlaneConfig, select_plane_for_pos};
 use crate::infer::FitQuery;
 
@@ -410,13 +410,14 @@ pub(in crate::infer) fn fit_ground_timing(
         || !single_surface_car_tight(state, max_horizon, can_boost, false);
     prepare_ball_mode(scratch, ball_parked, near_ball.then_some(scratch_ball));
     let fast_cfg = FastPlaneConfig::new(*scratch.cars()[0].get_config());
-    let fast_init = (!near_ball && FastPlaneCar::can_start(state))
+    let ball_clr = BallClearance::new(state, &scratch_ball, max_horizon, can_boost, false);
+    let fast_init = (FastPlaneCar::can_start(state) && ball_clr.is_clear_at(state.phys.pos, 0))
         .then(|| select_plane_for_pos(state.phys.pos))
         .flatten()
         .map(|plane| FastPlaneCar::new(*state, &fast_cfg, plane));
     let eval_tape = |scratch: &mut Arena, tape: &[TickCtrl]| -> (f32, f32) {
         let fast_end = fast_init.and_then(|mut fast| {
-            for c in tape {
+            for (k, c) in tape.iter().enumerate() {
                 let ctrl = CarControls {
                     throttle: c.throttle,
                     steer: c.steer,
@@ -424,7 +425,9 @@ pub(in crate::infer) fn fit_ground_timing(
                     boost: c.boost,
                     ..CarControls::default()
                 };
-                if !fast.step_tick(&fast_cfg, ctrl) {
+                if !fast.step_tick(&fast_cfg, ctrl)
+                    || !ball_clr.is_clear_at(fast.state.phys.pos, k + 1)
+                {
                     return None;
                 }
             }
@@ -715,7 +718,7 @@ pub(in crate::infer) fn fit_ground_timing(
     }
     let eval_2_p1 = |scratch: &mut Arena, cand: &[TickCtrl]| -> Eval1 {
         let fast_mid = fast_init.and_then(|mut fast| {
-            for c in cand {
+            for (k, c) in cand.iter().enumerate() {
                 let ctrl = CarControls {
                     throttle: c.throttle,
                     steer: c.steer,
@@ -723,7 +726,9 @@ pub(in crate::infer) fn fit_ground_timing(
                     boost: c.boost,
                     ..CarControls::default()
                 };
-                if !fast.step_tick(&fast_cfg, ctrl) {
+                if !fast.step_tick(&fast_cfg, ctrl)
+                    || !ball_clr.is_clear_at(fast.state.phys.pos, k + 1)
+                {
                     return None;
                 }
             }
@@ -775,7 +780,8 @@ pub(in crate::infer) fn fit_ground_timing(
             };
         };
         let fast_end2 = p1.fast_mid.and_then(|mut fast| {
-            for c in tail {
+            let prefix_len = cand.len();
+            for (k, c) in tail.iter().enumerate() {
                 let ctrl = CarControls {
                     throttle: c.throttle,
                     steer: c.steer,
@@ -783,7 +789,9 @@ pub(in crate::infer) fn fit_ground_timing(
                     boost: c.boost,
                     ..CarControls::default()
                 };
-                if !fast.step_tick(&fast_cfg, ctrl) {
+                if !fast.step_tick(&fast_cfg, ctrl)
+                    || !ball_clr.is_clear_at(fast.state.phys.pos, prefix_len + k + 1)
+                {
                     return None;
                 }
             }

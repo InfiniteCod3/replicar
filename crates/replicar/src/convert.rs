@@ -350,7 +350,10 @@ fn run(
         let mut changes = crate::refine::Changes::default();
         let mut presses = crate::refine::Presses::default();
         let mut refined = crate::refine::Refined::default();
+        let mut converged = false;
         for round in 0..if with_presses { REFINE_ROUNDS } else { 1 } {
+            let gen_before = ws.ver_gen();
+            let mut round_moved = 0usize;
             if with_presses {
                 let placed = crate::refine::place_presses(
                     &mut frames,
@@ -358,6 +361,7 @@ fn run(
                     &mut seen_presses,
                     &mut ws,
                 );
+                round_moved += placed.moved;
                 presses.moved += placed.moved;
                 if round == 0 {
                     presses = placed;
@@ -365,6 +369,7 @@ fn run(
             }
             let placed =
                 crate::refine::place_updates(&mut frames, &hitboxes, &mut seen_updates, &mut ws);
+            round_moved += placed.moved;
             refined.moved += placed.moved;
             if round == 0 {
                 refined = placed;
@@ -376,11 +381,16 @@ fn run(
                     &mut seen_changes,
                     &mut ws,
                 );
+                round_moved += placed.moved;
                 changes.searched = changes.searched.max(placed.searched);
                 changes.moved += placed.moved;
             }
+            if round > 0 && round_moved == 0 && ws.ver_gen() == gen_before {
+                converged = true;
+                break;
+            }
         }
-        if with_presses {
+        if with_presses && !converged {
             presses.moved +=
                 crate::refine::place_presses(&mut frames, &hitboxes, &mut seen_presses, &mut ws)
                     .moved;
