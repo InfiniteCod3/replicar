@@ -2189,127 +2189,20 @@ impl<'a> Simulator<'a, '_> {
                     (kind, timed.unwrap_or(rule))
                 }
             } else {
-                let rose_jump = rose(
-                    &car.inputs.jump_active_raw,
-                    &previous.inputs.jump_active_raw,
-                ) && !dodge_planned
-                    && !dodge_fitted;
-                let pos_fresh = car.body.position.as_ref().filter(|p| p.frame == frame);
-                let is_recent = !rose_jump
-                    && state.is_on_ground()
-                    && !state.has_jumped
-                    && pos_fresh.is_some()
-                    && recent_jump(
-                        frames,
-                        f,
-                        car,
-                        self.cars.get(&car.life).and_then(|t| t.airborne_frame),
-                        if self.leads(car.life) { 80.0 } else { 40.0 },
-                    );
-                let is_soon = !rose_jump
-                    && !is_recent
-                    && state.is_on_ground()
-                    && !state.has_jumped
-                    && pos_fresh.is_some()
-                    && soon_jump(frames, self.options.withheld.as_deref(), f, car, 24.0);
-                if !(rose_jump || is_recent || is_soon) {
+                let Some(chosen_k) = self.plan_ground_jump(
+                    player,
+                    car,
+                    previous,
+                    f,
+                    state,
+                    velocity.value,
+                    update,
+                    start,
+                    dodge_planned || dodge_fitted,
+                    switches,
+                ) else {
                     continue;
-                }
-                // A jump counter that rose in this frame, or a takeoff in this frame's update while the simulated
-                // car is still on the ground (the counters can lead or lag the updates by frames, and an update
-                // showing the car at rest undoes the simulation's own jump): the jump that took off. Also when a
-                // fit plans the car's dodge or the dodge counter rose with it (a jump-and-dodge whose takeoff the
-                // updates show late): the dodge waits for the car to be airborne, and without this press the
-                // takeoff came from the update alone.
-                // The rise along the car's up axis, so that a jump off a wall or the ceiling counts as one off
-                // the floor does: the impulse (291.7 UU/s) and the hold force (1,458.3 UU/s^2) push along it,
-                // gravity's share depends on the surface.
-                let up = state.phys.rot_mat.z_axis;
-                let v_now = glam::Vec3A::from(velocity.value);
-                let rise = v_now.dot(up);
-                if !state.is_on_ground() || rise <= 150.0 {
-                    continue;
-                }
-                // Late-arriving counters (`soon_jump`) must prove the jump against both the end surface
-                // normal and a no-press simulation so curved-wall normal acceleration never fires a
-                // phantom jump.
-                let needs_sim_proof = is_soon;
-                if needs_sim_proof {
-                    let Some(end_up) = car
-                        .body
-                        .rotation
-                        .as_ref()
-                        .filter(|r| r.frame == frame)
-                        .and_then(|r| {
-                            let [x, y, z, w] = r.value;
-                            let q = glam::Quat::from_xyzw(x, y, z, w);
-                            (q.is_finite() && q.length_squared() > 0.5)
-                                .then(|| glam::Mat3A::from_quat(q.normalize()).z_axis)
-                        })
-                    else {
-                        continue;
-                    };
-                    if v_now.dot(end_up) <= 180.0 || (v_now - state.phys.vel).dot(end_up) <= 180.0 {
-                        continue;
-                    }
-                }
-                let accel = (1458.333 - 650.0 * up.z).max(100.0);
-                let since = ((rise - 291.667) / accel * 120.0).round().clamp(1.0, 23.0) as u64;
-                let default_k = update.saturating_sub(since);
-                let slot = player.get();
-                let mut chosen_k = default_k;
-                let mut sim_proven = false;
-                let jump_ground_schedule = self.ground_schedules.iter().any(|(p, s)| {
-                    *p == player
-                        && s.end_tick > start
-                        && (s.jump_only || s.entries.iter().any(|e| e.5.is_some()))
-                });
-                if update >= 2
-                    && !jump_ground_schedule
-                    && !self.pending_dodges.iter().any(|d| d.player == player)
-                    && !self.air_boost.iter().any(|b| b.1 == slot)
-                    && let Some(pos) = pos_fresh
-                {
-                    let mut target = UpdateTarget::new(
-                        update,
-                        glam::Vec3A::from(pos.value),
-                        v_now,
-                        car,
-                        switches,
-                    );
-                    target.leads = self.leads(car.life);
-                    let no_press = |c: &mut CarControls, _step: u64, _k: u64| c.jump = false;
-                    let (_, no_press_cost) =
-                        self.best_by_simulation(slot, &target, 0..1, 0, no_press);
-                    let jump_set = |c: &mut CarControls, step: u64, k: u64| c.jump = step > k;
-                    let (_, default_cost) = self.best_by_simulation(
-                        slot,
-                        &target,
-                        default_k..default_k + 1,
-                        default_k,
-                        jump_set,
-                    );
-                    let (sim_k, sim_cost) =
-                        self.best_by_simulation(slot, &target, 0..update, default_k, jump_set);
-                    if needs_sim_proof {
-                        if sim_cost.is_finite()
-                            && sim_cost < no_press_cost * 0.45
-                            && sim_cost < no_press_cost - 10.0
-                            && sim_cost < 20.0
-                        {
-                            chosen_k = sim_k;
-                            sim_proven = true;
-                        }
-                    } else if sim_cost.is_finite()
-                        && sim_cost < default_cost - 1.0
-                        && sim_cost < no_press_cost - 5.0
-                    {
-                        chosen_k = sim_k;
-                    }
-                }
-                if needs_sim_proof && !sim_proven {
-                    continue;
-                }
+                };
                 (EarlyKind::Jump, chosen_k)
             };
             self.early_presses.push(EarlyPress {
@@ -2322,6 +2215,145 @@ impl<'a> Simulator<'a, '_> {
             });
         }
         self.plan_presses_ahead(cars, f, span, gap, switches);
+    }
+
+    /// Places a ground jump press inside the current interval before an update at `frame_idx`
+    /// (`update` ticks into this interval) that already shows the upward takeoff impulse.
+    #[allow(clippy::too_many_arguments)]
+    fn plan_ground_jump(
+        &self,
+        player: PlayerIndex,
+        car: &'a NetworkCar,
+        previous: &'a NetworkCar,
+        frame_idx: usize,
+        state: &rocketsim::CarState,
+        vel: [f32; 3],
+        update: u64,
+        start: u64,
+        dodge_busy: bool,
+        switches: &[(u64, &'a NetworkCar)],
+    ) -> Option<u64> {
+        let frames = &self.network.frames;
+        let frame = FrameIndex(frame_idx as u32);
+        let rose_jump = car
+            .inputs
+            .jump_active_raw
+            .as_ref()
+            .is_some_and(|v| v.frame == frame && v.value % 2 == 1)
+            && previous
+                .inputs
+                .jump_active_raw
+                .as_ref()
+                .is_none_or(|v| v.value % 2 == 0)
+            && !dodge_busy;
+        let pos_fresh = car.body.position.as_ref().filter(|p| p.frame == frame);
+        let is_recent = !rose_jump
+            && state.is_on_ground()
+            && !state.has_jumped
+            && pos_fresh.is_some()
+            && recent_jump(
+                frames,
+                frame_idx,
+                car,
+                self.cars.get(&car.life).and_then(|t| t.airborne_frame),
+                if self.leads(car.life) { 80.0 } else { 40.0 },
+            );
+        let is_soon = !rose_jump
+            && !is_recent
+            && state.is_on_ground()
+            && !state.has_jumped
+            && pos_fresh.is_some()
+            && soon_jump(
+                frames,
+                self.options.withheld.as_deref(),
+                frame_idx,
+                car,
+                24.0,
+            );
+        if !(rose_jump || is_recent || is_soon) {
+            return None;
+        }
+        // The rise along the car's up axis, so that a jump off a wall or the ceiling counts as one off
+        // the floor does: the impulse (291.7 UU/s) and the hold force (1,458.3 UU/s^2) push along it,
+        // gravity's share depends on the surface.
+        let up = state.phys.rot_mat.z_axis;
+        let v_now = glam::Vec3A::from(vel);
+        let rise = v_now.dot(up);
+        if !state.is_on_ground() || rise <= 150.0 {
+            return None;
+        }
+        // Late-arriving counters (`soon_jump`) must prove the jump against both the end surface
+        // normal and a no-press simulation so curved-wall normal acceleration never fires a
+        // phantom jump.
+        let needs_sim_proof = is_soon;
+        if needs_sim_proof {
+            let end_up = car
+                .body
+                .rotation
+                .as_ref()
+                .filter(|r| r.frame == frame)
+                .and_then(|r| {
+                    let [x, y, z, w] = r.value;
+                    let q = glam::Quat::from_xyzw(x, y, z, w);
+                    (q.is_finite() && q.length_squared() > 0.5)
+                        .then(|| glam::Mat3A::from_quat(q.normalize()).z_axis)
+                })?;
+            if v_now.dot(end_up) <= 180.0 || (v_now - state.phys.vel).dot(end_up) <= 180.0 {
+                return None;
+            }
+        }
+        let accel = (1458.333 - 650.0 * up.z).max(100.0);
+        let since = ((rise - 291.667) / accel * 120.0).round().clamp(1.0, 23.0) as u64;
+        let default_k = update.saturating_sub(since);
+        let slot = player.get();
+        let mut chosen_k = default_k;
+        let mut sim_proven = false;
+        let jump_ground_schedule = self.ground_schedules.iter().any(|(p, s)| {
+            *p == player
+                && s.end_tick > start
+                && (s.jump_only || s.entries.iter().any(|e| e.5.is_some()))
+        });
+        if update >= 2
+            && !jump_ground_schedule
+            && !self.pending_dodges.iter().any(|d| d.player == player)
+            && !self.air_boost.iter().any(|b| b.1 == slot)
+            && let Some(pos) = pos_fresh
+        {
+            let mut target =
+                UpdateTarget::new(update, glam::Vec3A::from(pos.value), v_now, car, switches);
+            target.leads = self.leads(car.life);
+            let no_press = |c: &mut CarControls, _step: u64, _k: u64| c.jump = false;
+            let (_, no_press_cost) = self.best_by_simulation(slot, &target, 0..1, 0, no_press);
+            let jump_set = |c: &mut CarControls, step: u64, k: u64| c.jump = step > k;
+            let (_, default_cost) = self.best_by_simulation(
+                slot,
+                &target,
+                default_k..default_k + 1,
+                default_k,
+                jump_set,
+            );
+            let (sim_k, sim_cost) =
+                self.best_by_simulation(slot, &target, 0..update, default_k, jump_set);
+            if needs_sim_proof {
+                if sim_cost.is_finite()
+                    && sim_cost < no_press_cost * 0.45
+                    && sim_cost < no_press_cost - 10.0
+                    && sim_cost < 20.0
+                {
+                    chosen_k = sim_k;
+                    sim_proven = true;
+                }
+            } else if sim_cost.is_finite()
+                && sim_cost < default_cost - 1.0
+                && sim_cost < no_press_cost - 5.0
+            {
+                chosen_k = sim_k;
+            }
+        }
+        if needs_sim_proof && !sim_proven {
+            return None;
+        }
+        Some(chosen_k)
     }
 
     /// A double jump the next frame's counters show while that frame's car update lies in this interval: the
@@ -2389,8 +2421,36 @@ impl<'a> Simulator<'a, '_> {
             };
             let update = span.saturating_sub(before);
             let state = self.arena.get_car_state(player.get());
+            if update == 0 {
+                continue;
+            }
+            if state.is_on_ground()
+                && !state.has_jumped
+                && let Some(chosen_k) = self.plan_ground_jump(
+                    player,
+                    car,
+                    now,
+                    f + 1,
+                    state,
+                    velocity.value,
+                    update,
+                    start,
+                    self.inference.dodge_handled(car.life, f + 1),
+                    switches,
+                )
+            {
+                self.early_presses.push(EarlyPress {
+                    player,
+                    life: car.life,
+                    kind: EarlyKind::Jump,
+                    tick: start + chosen_k + 1,
+                    update_tick: start + update,
+                    applied: false,
+                });
+                continue;
+            }
             let airborne = !state.is_on_ground() || state.phys.pos.z > 50.0;
-            if update == 0 || !airborne {
+            if !airborne {
                 continue;
             }
             let mut rule = (gap / 2).saturating_sub(2).min(update - 1);
