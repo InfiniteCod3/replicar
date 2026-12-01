@@ -38,9 +38,9 @@ use crate::traj_refine::{
     WindowTarget, apply_params_into, ball_body_error, ball_untouched_ok, body_finite, build_params,
     car_at, car_flags, comp_errors, flags, flip_dir_ok, ground_seq_matches, ground_transitions,
     has_flip_reset, has_own_ball_contact, huber_scale, interval_moved, interval_same_ok,
-    min_ball_dist, no_boost_pickup, orig_rows_transitions, pareto_end0_ok, residual_12,
-    rot_error_rad, rot_mat, soccar_pad_positions, solve_small, span_has_wall, state_error,
-    write_interval_rows,
+    min_ball_dist, no_boost_pickup, orig_rows_transitions, pareto_end0_ok,
+    probe_has_zero_physics_effect, residual_12, rot_error_rad, rot_mat, soccar_pad_positions,
+    solve_small, span_has_wall, state_error, write_interval_rows,
 };
 
 /// Full-scene multi-interval window bounds.
@@ -410,6 +410,43 @@ impl SceneTrajArena {
         other_end0_out: &mut Vec<CarState>,
         other_states_out: &mut Vec<CarState>,
     ) {
+        let _ = self.roll_into_guarded(
+            snap,
+            p,
+            tape_p,
+            l0,
+            other_targets,
+            car_p_out,
+            ball_out,
+            other_end0_out,
+            other_states_out,
+            false,
+            |_, _, _| true,
+        );
+    }
+
+    /// Like [`Self::roll_into`], optionally running an interval-0 guard `check_l0` right after
+    /// `step + 1 == l0` (when `use_guard && l0 < tape_p.len()`) so rejected Stage 1 and Stage 2
+    /// trials abort after `l0` ticks instead of rolling the entire 56-tick preview horizon.
+    #[allow(clippy::too_many_arguments)]
+    fn roll_into_guarded<F>(
+        &mut self,
+        snap: &SceneSnap,
+        p: usize,
+        tape_p: &[Controls],
+        l0: usize,
+        other_targets: &[OtherTarget],
+        car_p_out: &mut Vec<CarState>,
+        ball_out: &mut Vec<BallState>,
+        other_end0_out: &mut Vec<CarState>,
+        other_states_out: &mut Vec<CarState>,
+        use_guard: bool,
+        mut check_l0: F,
+    ) -> bool
+    where
+        F: FnMut(&[CarState], &BallState, &[CarState]) -> bool,
+    {
+        let early_stop = use_guard && l0 > 0 && l0 < tape_p.len();
         let all_mask: u16 = if self.players <= 16 {
             ((1u32 << self.players) - 1) as u16
         } else {
@@ -484,7 +521,8 @@ impl SceneTrajArena {
                     snap.cars[p].0.last_extra_hit_tick,
                 );
                 car_p_out.push(st_p);
-                ball_out.push(*arena.get_ball_state());
+                let bs = *arena.get_ball_state();
+                ball_out.push(bs);
                 if step + 1 == l0 {
                     for pl in 0..self.players {
                         let li = g2l[pl];
@@ -500,6 +538,9 @@ impl SceneTrajArena {
                             );
                             other_end0_out.push(st_pl);
                         }
+                    }
+                    if early_stop && !check_l0(car_p_out, &bs, other_end0_out) {
+                        return false;
                     }
                 }
                 while ot_cursor < other_targets.len() && other_targets[ot_cursor].idx == step {
@@ -518,7 +559,7 @@ impl SceneTrajArena {
                     ot_cursor += 1;
                 }
             }
-            return;
+            return true;
         }
         let (arena, tick) = if snap.use_pads {
             (&mut self.arena, &mut self.tick)
@@ -572,7 +613,8 @@ impl SceneTrajArena {
                 snap.cars[p].0.last_extra_hit_tick,
             );
             car_p_out.push(st_p);
-            ball_out.push(*arena.get_ball_state());
+            let bs = *arena.get_ball_state();
+            ball_out.push(bs);
             if step + 1 == l0 {
                 for pl in 0..self.players {
                     let mut st_pl = *arena.get_car_state(pl);
@@ -583,6 +625,9 @@ impl SceneTrajArena {
                         snap.cars[pl].0.last_extra_hit_tick,
                     );
                     other_end0_out.push(st_pl);
+                }
+                if early_stop && !check_l0(car_p_out, &bs, other_end0_out) {
+                    return false;
                 }
             }
             while ot_cursor < other_targets.len() && other_targets[ot_cursor].idx == step {
@@ -598,6 +643,7 @@ impl SceneTrajArena {
                 ot_cursor += 1;
             }
         }
+        true
     }
 
     /// Full-scene 1-tick post-boundary continuity check at `b -> b+1`: verifies that writing
@@ -1848,7 +1894,7 @@ pub(crate) fn refine_scene_trajectories(
                             if is_boost && !all_boost_checked {
                                 return;
                             }
-                            arena.roll_into(
+                            let completed = arena.roll_into_guarded(
                                 &snap,
                                 p,
                                 &cand,
@@ -1858,7 +1904,36 @@ pub(crate) fn refine_scene_trajectories(
                                 &mut trial_ball_buf,
                                 &mut trial_other_end0,
                                 &mut trial_other_states,
+                                true,
+                                |car0, ball0, other0| {
+                                    let others_ok =
+                                        other0.iter().zip(&base_other_end0_snap).enumerate().all(
+                                            |(pl, (co, bo))| {
+                                                pl == p
+                                                    || allow_bump_other
+                                                        .is_some_and(|(bo_p, _)| pl == bo_p)
+                                                    || car_untouched_ok(co, bo)
+                                            },
+                                        );
+                                    let ball0_ok = allow_in_touch_ball
+                                        || ball_untouched_ok(ball0, &base_ball_rolled[l0 - 1]);
+                                    others_ok
+                                        && ball0_ok
+                                        && ground_transitions(start_gnd, car0) == orig_tr0
+                                        && (!strict_wall_gnd
+                                            || ground_seq_matches(frames, p, a, car0))
+                                        && pareto_end0_ok(
+                                            &car0[l0 - 1],
+                                            &base_end0,
+                                            &target_b,
+                                            d_targets[0].check_boost,
+                                            false,
+                                        )
+                                },
                             );
+                            if !completed {
+                                return;
+                            }
                             if check_scene_guards(
                                 &disc_ctx,
                                 &trial_ball_buf,
@@ -2209,6 +2284,7 @@ pub(crate) fn refine_scene_trajectories(
                 let res_dim = res_buf.len();
                 let orig_loss = res_buf.iter().map(|x| x * x).sum::<f32>();
                 let mut seed_tape = base_tape.to_vec();
+                let mut seed_rolled_opt: Option<Vec<CarState>> = None;
                 let mut best_err = base_err;
                 let mut base_loss_0 = orig_loss;
 
@@ -2286,6 +2362,7 @@ pub(crate) fn refine_scene_trajectories(
                                     base_loss_0 = l_sq;
                                     std::mem::swap(&mut res_buf, &mut trial_res);
                                     seed_tape = cand.clone();
+                                    seed_rolled_opt = Some(trial_p_buf.clone());
                                     cont_tape = Some(cand);
                                     cont_rolled0 = Some(trial_p_buf[..l0].to_vec());
                                     cont_ball0 = Some(trial_ball_buf[l0 - 1]);
@@ -2346,6 +2423,7 @@ pub(crate) fn refine_scene_trajectories(
                                 base_loss_0 = l_sq;
                                 std::mem::swap(&mut res_buf, &mut trial_res);
                                 seed_tape = cand.clone();
+                                seed_rolled_opt = Some(trial_p_buf.clone());
                                 cont_tape = Some(cand);
                                 cont_rolled0 = Some(trial_p_buf[..l0].to_vec());
                                 cont_ball0 = Some(trial_ball_buf[l0 - 1]);
@@ -2368,6 +2446,8 @@ pub(crate) fn refine_scene_trajectories(
                 let mut cur_loss = loss_of(&u, &res_buf);
                 let mut best_loss = cur_loss;
                 let mut cur_tape = seed_tape.clone();
+                let mut cur_rolled_p: Vec<CarState> =
+                    seed_rolled_opt.unwrap_or_else(|| base_rolled.clone());
                 let mut lambda = 1.0f64;
                 let mut w0_scale = 1.0f64;
                 let mut w_ball_scale = 1.0f64;
@@ -2403,7 +2483,17 @@ pub(crate) fn refine_scene_trajectories(
                                 if probe_tape == cur_tape {
                                     continue;
                                 }
-                                arena.roll_into(
+                                if probe_has_zero_physics_effect(
+                                    &snap.cars[p].0,
+                                    &cur_rolled_p,
+                                    &cur_tape,
+                                    &probe_tape,
+                                    pr.lo,
+                                    pr.hi,
+                                ) {
+                                    break;
+                                }
+                                let fd_completed = arena.roll_into_guarded(
                                     &snap,
                                     p,
                                     &probe_tape,
@@ -2413,7 +2503,26 @@ pub(crate) fn refine_scene_trajectories(
                                     &mut trial_ball_buf,
                                     &mut trial_other_end0,
                                     &mut trial_other_states,
+                                    true,
+                                    |_, ball0, other0| {
+                                        let fd_other0_ok = other0
+                                            .iter()
+                                            .zip(&base_other_end0_snap)
+                                            .enumerate()
+                                            .all(|(pl, (co, bo))| {
+                                                pl == p
+                                                    || allow_bump_other
+                                                        .is_some_and(|(bo_p, _)| pl == bo_p)
+                                                    || car_untouched_ok(co, bo)
+                                            });
+                                        let fd_ball0_ok = allow_in_touch_ball
+                                            || ball_untouched_ok(ball0, &base_ball_rolled[l0 - 1]);
+                                        fd_other0_ok && fd_ball0_ok
+                                    },
                                 );
+                                if !fd_completed {
+                                    continue;
+                                }
                                 let fd_other0_ok = trial_other_end0
                                     .iter()
                                     .zip(&base_other_end0_snap)
@@ -2540,7 +2649,10 @@ pub(crate) fn refine_scene_trajectories(
                                 break;
                             }
                             prev_loss = cur_loss;
-                            arena.roll_into(
+                            let mut l0_pareto_fail = false;
+                            let mut l0_other_fail = false;
+                            let mut l0_ball_fail = false;
+                            let ls_completed = arena.roll_into_guarded(
                                 &snap,
                                 p,
                                 &probe_tape,
@@ -2550,7 +2662,65 @@ pub(crate) fn refine_scene_trajectories(
                                 &mut trial_ball_buf,
                                 &mut trial_other_end0,
                                 &mut trial_other_states,
+                                true,
+                                |car0, ball0, other0| {
+                                    if !pareto_end0_ok(
+                                        &car0[l0 - 1],
+                                        &orig_end0,
+                                        &target_b,
+                                        false,
+                                        true,
+                                    ) {
+                                        l0_pareto_fail = true;
+                                        return false;
+                                    }
+                                    let others_ok =
+                                        other0.iter().zip(&base_other_end0_snap).enumerate().all(
+                                            |(pl, (co, bo))| {
+                                                pl == p
+                                                    || allow_bump_other
+                                                        .is_some_and(|(bo_p, _)| pl == bo_p)
+                                                    || car_untouched_ok(co, bo)
+                                            },
+                                        );
+                                    if !others_ok {
+                                        l0_other_fail = true;
+                                        return false;
+                                    }
+                                    if !allow_in_touch_ball
+                                        && !ball_untouched_ok(ball0, &base_ball_rolled[l0 - 1])
+                                    {
+                                        l0_ball_fail = true;
+                                        return false;
+                                    }
+                                    ground_transitions(start_gnd, car0) == orig_tr0
+                                        && (!strict_wall_gnd
+                                            || ground_seq_matches(frames, p, a, car0))
+                                },
                             );
+                            if !ls_completed {
+                                if l0_pareto_fail {
+                                    hit_pareto_fail = true;
+                                    if !last_proj {
+                                        break;
+                                    }
+                                } else if l0_other_fail {
+                                    hit_other_fail = true;
+                                    if other_res_hi > other_res_lo
+                                        && w_other_scale < 8.0
+                                        && !last_proj
+                                    {
+                                        break;
+                                    }
+                                } else if l0_ball_fail {
+                                    hit_ball_fail = true;
+                                    if ball_res_hi > ball_res_lo && w_ball_scale < 8.0 && !last_proj
+                                    {
+                                        break;
+                                    }
+                                }
+                                continue;
+                            }
                             let pareto_ok = pareto_end0_ok(
                                 &trial_p_buf[l0 - 1],
                                 &orig_end0,
@@ -2610,6 +2780,8 @@ pub(crate) fn refine_scene_trajectories(
                                     std::mem::swap(&mut res_buf, &mut trial_res);
                                     cur_loss = new_loss;
                                     std::mem::swap(&mut cur_tape, &mut probe_tape);
+                                    cur_rolled_p.clear();
+                                    cur_rolled_p.extend_from_slice(&trial_p_buf);
                                     if cur_loss < best_loss && new_err < best_err {
                                         best_loss = cur_loss;
                                         best_err = new_err;
