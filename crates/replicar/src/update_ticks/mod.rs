@@ -258,6 +258,11 @@ pub(crate) fn infer_with_bridges(
     let mut chains: BTreeMap<CarLife, Vec<ChainPacket>> = BTreeMap::new();
     let mut dodging: BTreeMap<CarLife, Vec<usize>> = BTreeMap::new();
     let mut samples: BTreeMap<(CarLife, usize), CarSample> = BTreeMap::new();
+    let flat_poses = if loadout_hitboxes {
+        crate::hitbox::flat_floor_poses(network, withheld)
+    } else {
+        std::collections::HashMap::new()
+    };
     let mut hitboxes: BTreeMap<CarLife, CarBodyConfig> = BTreeMap::new();
     for frame in frames {
         let f = frame.index;
@@ -274,12 +279,21 @@ pub(crate) fn infer_with_bridges(
                 continue;
             };
             hitboxes.entry(car.life).or_insert_with(|| {
-                car.body_product_id
-                    .as_ref()
-                    .filter(|_| loadout_hitboxes)
-                    .and_then(|body| Hitbox::of_body(body.value))
-                    .unwrap_or_default()
-                    .config()
+                if loadout_hitboxes {
+                    let table = car
+                        .body_product_id
+                        .as_ref()
+                        .and_then(|body| Hitbox::of_body(body.value));
+                    let pose = car
+                        .player
+                        .as_ref()
+                        .and_then(|pk| flat_poses.get(pk).copied());
+                    Hitbox::resolve_with_pose(table, pose)
+                        .unwrap_or_default()
+                        .config()
+                } else {
+                    Hitbox::default().config()
+                }
             });
             if let Some(rot) = car.body.rotation.as_ref().and_then(|r| quaternion(r.value)) {
                 let ang = car

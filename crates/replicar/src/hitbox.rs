@@ -1,9 +1,14 @@
 //! Hitboxes: RocketSim's car body configurations, and which one a car body uses (docs/glossary.md,
 //! "Hitbox", "Car body").
 
+use std::collections::HashMap;
 use std::sync::OnceLock;
 
+use glam::Vec3A;
 use rocketsim::CarBodyConfig;
+
+use crate::decode::{CarLife, GameState, NetworkReplay, PlayerKey};
+use crate::update_ticks::{Withheld, quaternion};
 
 /// One of RocketSim's car body configurations.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -74,6 +79,185 @@ impl Hitbox {
             .ok()?;
         Some(table[index].1)
     }
+
+    /// Steady flat-floor driving `(pos.z, (rot * X).z)` equilibrium in RocketSim 0.3.7.
+    /// `Hybrid` shares `Octane`'s exact wheel and suspension geometry.
+    fn flat_floor_profile(self) -> (f32, f32) {
+        match self {
+            Self::Octane | Self::Hybrid => (17.0123, -0.00958),
+            Self::Dominus => (17.0527, -0.01676),
+            Self::Psyclops => (17.6623, -0.00845),
+            Self::Breakout => (18.3424, -0.01705),
+            Self::Plank => (18.6523, -0.00591),
+            Self::Merc => (18.7919, 0.00479),
+        }
+    }
+
+    fn flat_floor_distance(self, z: f32, fwd_z: f32) -> f32 {
+        const Z_SCALE: f32 = 0.15;
+        const FZ_SCALE: f32 = 0.0020;
+        let (ref_z, ref_fz) = self.flat_floor_profile();
+        ((z - ref_z) / Z_SCALE).hypot((fwd_z - ref_fz) / FZ_SCALE)
+    }
+
+    /// Infers a car's hitbox from its steady flat-floor driving height `z` (UU) and forward pitch `fwd.z`
+    /// (`(rot * X).z`). Every wheel/suspension preset in RocketSim has a distinct `(z, fwd.z)` equilibrium
+    /// on flat ground (`Octane` and `Hybrid` share identical wheel geometry and map to `Octane`).
+    #[must_use]
+    pub fn from_flat_floor_pose(z: f32, fwd_z: f32) -> Option<Self> {
+        const CANDIDATES: [Hitbox; 6] = [
+            Hitbox::Octane,
+            Hitbox::Dominus,
+            Hitbox::Psyclops,
+            Hitbox::Breakout,
+            Hitbox::Plank,
+            Hitbox::Merc,
+        ];
+        const MAX_DIST: f32 = 1.2;
+        const MIN_MARGIN: f32 = 1.0;
+
+        if !z.is_finite() || !fwd_z.is_finite() {
+            return None;
+        }
+        let mut best: Option<(Hitbox, f32)> = None;
+        let mut second = f32::INFINITY;
+        for hitbox in CANDIDATES {
+            let d = hitbox.flat_floor_distance(z, fwd_z);
+            match best {
+                None => best = Some((hitbox, d)),
+                Some((_, bd)) if d < bd => {
+                    second = second.min(bd);
+                    best = Some((hitbox, d));
+                }
+                Some(_) => {
+                    second = second.min(d);
+                }
+            }
+        }
+        let (hitbox, d) = best?;
+        (d <= MAX_DIST && second >= d + MIN_MARGIN).then_some(hitbox)
+    }
+
+    /// Resolves a player's hitbox from an optional catalog lookup `table` and optional flat-floor driving
+    /// median `(z, fwd_z, n_samples)`. Uses physics when the catalog has no mapping (`n >= 10`), and overrides
+    /// a catalog entry only when `n >= 30` flat-floor samples strongly match another suspension preset
+    /// (`d <= 0.6`) while contradicting the catalog preset (`table_d >= 2.5`).
+    #[must_use]
+    pub fn resolve_with_pose(table: Option<Self>, pose: Option<(f32, f32, usize)>) -> Option<Self> {
+        const MIN_FALLBACK_SAMPLES: usize = 10;
+        const MIN_OVERRIDE_SAMPLES: usize = 30;
+        const MAX_OVERRIDE_DIST: f32 = 0.6;
+        const MIN_CONTRADICTION_DIST: f32 = 2.5;
+
+        let Some((z, fz, n)) = pose else {
+            return table;
+        };
+        match table {
+            None => (n >= MIN_FALLBACK_SAMPLES)
+                .then(|| Self::from_flat_floor_pose(z, fz))
+                .flatten(),
+            Some(catalog) => {
+                if n >= MIN_OVERRIDE_SAMPLES
+                    && catalog.flat_floor_distance(z, fz) >= MIN_CONTRADICTION_DIST
+                    && let Some(phys) = Self::from_flat_floor_pose(z, fz)
+                    && phys.flat_floor_distance(z, fz) <= MAX_OVERRIDE_DIST
+                {
+                    return Some(phys);
+                }
+                Some(catalog)
+            }
+        }
+    }
+}
+
+/// Collects each player's steady flat-floor driving `(z_median, fwd_z_median, n_samples)` across non-withheld
+/// active frames, for fallback hitbox inference and verification against `data/body_hitboxes.tsv`.
+#[must_use]
+pub(crate) fn flat_floor_poses(
+    network: &NetworkReplay,
+    withheld: Withheld,
+) -> HashMap<PlayerKey, (f32, f32, usize)> {
+    let mut life_to_player: HashMap<CarLife, PlayerKey> = HashMap::new();
+    for frame in &network.frames {
+        if withheld.contains(frame.index.get()) {
+            continue;
+        }
+        for car in &frame.cars {
+            if let Some(player) = &car.player {
+                life_to_player
+                    .entry(car.life)
+                    .or_insert_with(|| player.clone());
+            }
+        }
+    }
+
+    let mut samples: HashMap<PlayerKey, (Vec<f32>, Vec<f32>)> = HashMap::new();
+    for frame in &network.frames {
+        if withheld.contains(frame.index.get())
+            || !frame
+                .game_state
+                .as_ref()
+                .is_some_and(|s| s.value == GameState::Active)
+        {
+            continue;
+        }
+        for car in &frame.cars {
+            let Some(player) = car
+                .player
+                .as_ref()
+                .or_else(|| life_to_player.get(&car.life))
+            else {
+                continue;
+            };
+            let (Some(pos), Some(vel), Some(rot)) = (
+                car.body
+                    .position
+                    .as_ref()
+                    .filter(|v| v.frame == frame.index),
+                car.body
+                    .linear_velocity
+                    .as_ref()
+                    .filter(|v| v.frame == frame.index),
+                car.body
+                    .rotation
+                    .as_ref()
+                    .filter(|v| v.frame == frame.index)
+                    .and_then(|r| quaternion(r.value)),
+            ) else {
+                continue;
+            };
+            let [x, y, z] = pos.value;
+            let [vx, vy, vz] = vel.value;
+            if x.abs() >= 3500.0
+                || y.abs() >= 4600.0
+                || !(15.5..=20.5).contains(&z)
+                || vz.abs() >= 5.0
+                || vx * vx + vy * vy <= 100.0 * 100.0
+            {
+                continue;
+            }
+            let up = rot * Vec3A::Z;
+            if up.z <= 0.999 {
+                continue;
+            }
+            let fwd = rot * Vec3A::X;
+            let entry = samples.entry(player.clone()).or_default();
+            entry.0.push(z);
+            entry.1.push(fwd.z);
+        }
+    }
+
+    let mut out = HashMap::new();
+    for (player, (mut zs, mut fzs)) in samples {
+        let n = zs.len();
+        if n == 0 {
+            continue;
+        }
+        zs.sort_by(f32::total_cmp);
+        fzs.sort_by(f32::total_cmp);
+        out.insert(player, (zs[n / 2], fzs[n / 2], n));
+    }
+    out
 }
 
 /// The rows of the body table with a hitbox, sorted by product id. A malformed row is skipped; the test
@@ -130,5 +314,55 @@ mod tests {
         ] {
             assert_eq!(Hitbox::from_name(hitbox.name()), Some(hitbox));
         }
+    }
+
+    #[test]
+    fn flat_floor_pose_identifies_every_distinct_suspension_profile() {
+        let cases = [
+            (Hitbox::Octane, 17.010, -0.00958),
+            (Hitbox::Dominus, 17.055, -0.01677),
+            (Hitbox::Psyclops, 17.662, -0.00845),
+            (Hitbox::Breakout, 18.342, -0.01705),
+            (Hitbox::Plank, 18.652, -0.00591),
+            (Hitbox::Merc, 18.792, 0.00479),
+        ];
+        for (expected, z, fz) in cases {
+            assert_eq!(Hitbox::from_flat_floor_pose(z, fz), Some(expected));
+            // Small replay quantization noise still resolves cleanly.
+            assert_eq!(
+                Hitbox::from_flat_floor_pose(z + 0.02, fz - 0.0002),
+                Some(expected)
+            );
+        }
+        assert_eq!(Hitbox::from_flat_floor_pose(22.0, 0.0), None);
+        assert_eq!(Hitbox::from_flat_floor_pose(f32::NAN, 0.0), None);
+    }
+
+    #[test]
+    fn resolve_with_pose_preserves_hybrid_and_overrides_contradicted_catalog() {
+        // Hybrid shares Octane's suspension equilibrium and must never be overwritten.
+        assert_eq!(
+            Hitbox::resolve_with_pose(Some(Hitbox::Hybrid), Some((17.010, -0.00958, 500))),
+            Some(Hitbox::Hybrid)
+        );
+        // Unmapped body falls back to physics once enough flat-floor samples exist.
+        assert_eq!(
+            Hitbox::resolve_with_pose(None, Some((18.652, -0.00591, 20))),
+            Some(Hitbox::Plank)
+        );
+        assert_eq!(
+            Hitbox::resolve_with_pose(None, Some((18.652, -0.00591, 5))),
+            None
+        );
+        // Catalog entry strongly contradicted by flat-floor physics is corrected.
+        assert_eq!(
+            Hitbox::resolve_with_pose(Some(Hitbox::Octane), Some((18.792, 0.00479, 100))),
+            Some(Hitbox::Merc)
+        );
+        // Too few samples do not override a catalog entry.
+        assert_eq!(
+            Hitbox::resolve_with_pose(Some(Hitbox::Octane), Some((18.792, 0.00479, 15))),
+            Some(Hitbox::Octane)
+        );
     }
 }

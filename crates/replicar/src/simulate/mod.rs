@@ -666,13 +666,21 @@ pub fn simulate(
     }
     let arena = Arena::new_with_config(config);
     let pads = Pads::new(&arena, &network.frames);
+    let players = if options.loadout_hitboxes {
+        Players::with_poses(crate::hitbox::flat_floor_poses(
+            network,
+            crate::update_ticks::Withheld(options.withheld.as_deref()),
+        ))
+    } else {
+        Players::default()
+    };
     let mut simulator = Simulator {
         network,
         inference,
         ticks,
         options,
         arena,
-        players: Players::default(),
+        players,
         cars: HashMap::new(),
         holds: Holds::default(),
         air_schedules: Vec::new(),

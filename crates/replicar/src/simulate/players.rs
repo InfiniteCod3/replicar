@@ -28,6 +28,8 @@ pub(super) struct Players {
     pub(super) by_actor: HashMap<ActorId, (PlayerIndex, FrameIndex)>,
     /// Loadout changes already counted: (player, team, body).
     changes_seen: BTreeSet<(PlayerIndex, Option<Team>, Option<u32>)>,
+    /// Steady flat-floor driving `(z_median, fwd_z_median, n_samples)` per player for fallback/verification.
+    flat_floor_poses: HashMap<PlayerKey, (f32, f32, usize)>,
 }
 
 /// How a car was resolved to a player.
@@ -38,6 +40,13 @@ pub(super) struct Resolved {
 }
 
 impl Players {
+    pub(super) fn with_poses(flat_floor_poses: HashMap<PlayerKey, (f32, f32, usize)>) -> Self {
+        Self {
+            flat_floor_poses,
+            ..Self::default()
+        }
+    }
+
     pub(super) fn index_of(&self, key: &PlayerKey) -> Option<PlayerIndex> {
         self.by_key.get(key).copied()
     }
@@ -87,9 +96,14 @@ impl Players {
             });
         }
         let team = car.team?;
-        let known = body_now
-            .filter(|_| loadout_hitboxes)
-            .and_then(Hitbox::of_body);
+        let known = if loadout_hitboxes {
+            Hitbox::resolve_with_pose(
+                body_now.and_then(Hitbox::of_body),
+                self.flat_floor_poses.get(key).copied(),
+            )
+        } else {
+            None
+        };
         let hitbox = known.unwrap_or_default();
         let rocketsim_team = match team {
             Team::Blue => rocketsim::Team::Blue,
