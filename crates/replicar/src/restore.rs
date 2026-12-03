@@ -7,7 +7,7 @@
 //! Put a restored state into an arena with [`set_arena_state`]. It drops the contact state the arena's own past
 //! left behind, places every body, and then refreshes each car's sticky gate. RocketSim keeps that gate from the
 //! previous tick on the car, outside `CarState`: `Arena::reset_car_transient_contacts` clears it and
-//! `Arena::set_car_state_full` cannot set it, so without the refresh a grounded car gets no sticky force on its
+//! `Arena::seed_car_state` cannot set it, so without the refresh a grounded car gets no sticky force on its
 //! first tick and keeps the lost velocity (0.5 * g * dt, 2.7 UU/s on the floor) through the whole rollout.
 
 use glam::{Mat3A, Quat, Vec3A};
@@ -73,8 +73,7 @@ pub(crate) fn controls(c: &Controls) -> CarControls {
 
 /// A car's state from its row. RocketSim keeps the contact cache private: the ground flag and the touching
 /// wheels go in through `set_contact_flags` (a touching wheel gets placeholder ray-hit fields), the previous
-/// controls through `set_prev_controls`, and the world-contact normal, which has no setter, through the state's
-/// serde form (ROCKETSIM_NOTES.md, "The car's contact cache has no full setter").
+/// controls through `set_prev_controls`, and the world-contact normal through `set_world_contact_normal`.
 pub(crate) fn car_state(car: &Car) -> Result<CarState, Error> {
     let i = &car.internals;
     // Fields the file does not store (`jump_hold_broken`, `bump_cooldown_victim`, and any a later RocketSim
@@ -108,24 +107,8 @@ pub(crate) fn car_state(car: &Car) -> Result<CarState, Error> {
     state.demo_respawn_timer = i.demo_respawn_timer;
     state.set_contact_flags(i.is_on_ground, i.wheels_with_contact);
     state.set_prev_controls(controls(&car.previous_controls));
-    match i.world_contact_normal {
-        None => Ok(state),
-        Some(normal) => with_world_contact_normal(state, Vec3A::from(normal)),
-    }
-}
-
-/// `state` with the world-contact normal set, through serde (the only way in while the contact cache is private).
-fn with_world_contact_normal(state: CarState, normal: Vec3A) -> Result<CarState, Error> {
-    let fail = |e: serde_json::Error| invalid(format!("world contact normal: {e}"));
-    let mut value = serde_json::to_value(state).map_err(fail)?;
-    let cache = value
-        .get_mut("cache")
-        .and_then(|c| c.get_mut("world_contact_normal"))
-        .ok_or_else(|| {
-            invalid("RocketSim's car state has no cache.world_contact_normal".to_owned())
-        })?;
-    *cache = serde_json::to_value(Some(normal)).map_err(fail)?;
-    serde_json::from_value(value).map_err(fail)
+    state.set_world_contact_normal(i.world_contact_normal.map(Vec3A::from));
+    Ok(state)
 }
 
 /// The state of one row: its sim tick, the ball, every player with a car (absent players are left out), and
@@ -202,7 +185,7 @@ pub fn set_arena_state(arena: &mut Arena, state: &ArenaState) -> Result<(), Erro
             .last_extra_hit_tick
             .and_then(|t| now.checked_sub(state.tick_count.checked_sub(t)?));
         arena.reset_car_transient_contacts(info.idx);
-        arena.set_car_state_full(info.idx, car);
+        arena.seed_car_state(info.idx, car);
     }
     arena.set_ball_state(state.ball);
     for (p, (_, pad)) in state.boost_pads.iter().enumerate() {

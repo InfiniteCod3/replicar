@@ -88,9 +88,9 @@ impl Simulator<'_, '_> {
         let pre_up = state.phys.rot_mat.z_axis;
         let applied =
             !self.released_early && apply_update(&mut state.phys, &car.body, frame, new_life);
-        let mut dirty = new_life || applied;
-        dirty |= self.spawn(car, player, &mut state);
-        dirty |= self.wreck(ctx, car, player, &mut state);
+        let spawn_dirty = self.spawn(car, player, &mut state);
+        let wreck_dirty = self.wreck(ctx, car, player, &mut state);
+        let pose_dirty = applied || spawn_dirty || wreck_dirty;
         let shift_boost = ctx.simulated
             && !ctx.withheld
             && !new_life
@@ -99,6 +99,7 @@ impl Simulator<'_, '_> {
                 .last_control_shift
                 .get(&car.life)
                 .is_some_and(|&s| s >= super::LEAD_MIN_SHIFT);
+        let mut boost_dirty = false;
         if let Some(boost) = &car.boost {
             // Boost pad pickups are triggered by the car's server-side RBState position (unshifted),
             // whereas boost consumption on leading cars arrives with `bActive` (`+shift` ahead).
@@ -120,18 +121,35 @@ impl Simulator<'_, '_> {
                 || (boost.frame == frame && (!shift_boost || pickup))
                 || (!shift_boost && deferred_catchup)
             {
-                state.boost = boost.value;
-                dirty = true;
+                state.boost = boost.value.clamp(0.0, rocketsim::consts::car::boost::MAX);
+                boost_dirty = true;
                 self.cars.entry(car.life).or_default().last_boost_frame = Some(boost.frame);
             }
         }
-        let (press, changed) =
+        let was_has_flipped = state.has_flipped;
+        let was_is_flipping = state.is_flipping;
+        let (press, action_dirty) =
             self.actions(ctx, car, &mut state, new_life, player, pre_vel, pre_up);
-        dirty |= changed;
-        if dirty {
-            self.arena.set_car_state_full(slot, state);
+        let flip_started =
+            (!was_has_flipped && state.has_flipped) || (!was_is_flipping && state.is_flipping);
+        if new_life {
+            self.arena.seed_car_state(slot, state);
             // RocketSim asks for this after teleporting a car mid-drive.
             self.arena.refresh_car_sticky_gate(slot);
+        } else if flip_started {
+            // A newly started flip not stepped by RocketSim needs `seed_car_state` to set `flip_clock_started`.
+            self.arena.seed_car_state(slot, state);
+            if pose_dirty {
+                self.arena.refresh_car_sticky_gate(slot);
+            }
+        } else if pose_dirty || action_dirty {
+            self.arena.edit_car_state(slot, |s| *s = state);
+            if pose_dirty {
+                // RocketSim asks for this after teleporting a car mid-drive.
+                self.arena.refresh_car_sticky_gate(slot);
+            }
+        } else if boost_dirty {
+            self.arena.set_car_boost(slot, state.boost);
         }
         let (controls, airborne) = self.controls(ctx, car, &state, new_life, &press, player);
         if (airborne || state.is_jumping)
@@ -333,9 +351,9 @@ impl Simulator<'_, '_> {
                             .filter(|&clamped| clamped > now);
                     }
                 } else if state.is_flipping {
-                    let mut adjusted = state;
-                    adjusted.flip_time = (adjusted.flip_time + shift as f32 / 120.0).max(0.0);
-                    self.arena.set_car_state_full(player.get(), adjusted);
+                    self.arena.edit_car_state(player.get(), |s| {
+                        s.flip_time = (s.flip_time + shift as f32 / 120.0).max(0.0);
+                    });
                 }
             }
             ctx.fitted.push((

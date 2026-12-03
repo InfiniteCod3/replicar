@@ -476,11 +476,20 @@ fn interval_eligible(frames: &[Frame], p: usize, a: usize, b: usize) -> bool {
 /// Maximum number of Soccar boost pads.
 pub(crate) const MAX_PADS: usize = 34;
 
-/// Cached Soccar boost pad positions (initialized once per process from a Light Soccar arena).
-/// Cached Soccar boost pad `(pos, cyl_rad_sq)` with +1 UU margin over RocketSim's trigger cylinder.
-pub(crate) fn soccar_pad_specs() -> &'static [(Vec3A, f32)] {
-    static SPECS: OnceLock<Vec<(Vec3A, f32)>> = OnceLock::new();
+/// Cached Soccar boost pad geometry for conservative swept-cylinder checks in `FreeAirCar` / `FastPlaneCar`.
+#[derive(Clone, Copy)]
+pub(crate) struct PadSpec {
+    pub(crate) pos: Vec3A,
+    sweep_z: f32,
+    rad_sq: f32,
+}
+
+/// Cached Soccar boost pad specs with +2 UU radius margin over RocketSim 0.4.0's sweep trigger cylinder.
+pub(crate) fn soccar_pad_specs() -> &'static [PadSpec] {
+    static SPECS: OnceLock<Vec<PadSpec>> = OnceLock::new();
     SPECS.get_or_init(|| {
+        const SWEEP_OFFSET_BIG: f32 = 1.0;
+        const SWEEP_OFFSET_SMALL: f32 = 5.92;
         let mut cfg = ArenaConfig::new(GameMode::Soccar);
         cfg.mem_weight_mode = ArenaMemWeightMode::Light;
         cfg.mutators.demo_mode = DemoMode::Disabled;
@@ -488,12 +497,22 @@ pub(crate) fn soccar_pad_specs() -> &'static [(Vec3A, f32)] {
         (0..arena.num_boost_pads())
             .map(|i| {
                 let pc = arena.get_boost_pad_config(i);
-                let r = if pc.is_big {
-                    rocketsim::consts::boost_pads::CYL_RAD_BIG + 1.0
+                let (r, sweep_offset) = if pc.is_big {
+                    (
+                        rocketsim::consts::boost_pads::CYL_RAD_BIG + 2.0,
+                        SWEEP_OFFSET_BIG,
+                    )
                 } else {
-                    rocketsim::consts::boost_pads::CYL_RAD_SMALL + 1.0
+                    (
+                        rocketsim::consts::boost_pads::CYL_RAD_SMALL + 2.0,
+                        SWEEP_OFFSET_SMALL,
+                    )
                 };
-                (pc.pos, r * r)
+                PadSpec {
+                    pos: pc.pos,
+                    sweep_z: pc.pos.z - sweep_offset,
+                    rad_sq: r * r,
+                }
             })
             .collect()
     })
@@ -502,7 +521,7 @@ pub(crate) fn soccar_pad_specs() -> &'static [(Vec3A, f32)] {
 /// Cached Soccar boost pad positions (initialized once per process from a Light Soccar arena).
 pub(crate) fn soccar_pad_positions() -> &'static [Vec3A] {
     static PADS: OnceLock<Vec<Vec3A>> = OnceLock::new();
-    PADS.get_or_init(|| soccar_pad_specs().iter().map(|&(p, _)| p).collect())
+    PADS.get_or_init(|| soccar_pad_specs().iter().map(|s| s.pos).collect())
 }
 
 #[inline]
@@ -512,28 +531,57 @@ fn parked_ball() -> BallState {
     b
 }
 
-/// Exact RocketSim boost-pad discovery check for `FreeAirCar` / `FastPlaneCar`.
+/// Computes RocketSim 0.4.0's swept boost-pad render-frame segment `(from_uu, frame_uu)` for one tick.
+#[inline]
+fn next_pad_sweep(prev_pos: Vec3A, pos: Vec3A, prev_frame: Option<Vec3A>) -> (Vec3A, Vec3A) {
+    const MAX_SWEEP_TRAVEL_SQ: f32 = 240.0 * 240.0;
+    let delta = pos - prev_pos;
+    let frame = prev_pos + delta * 0.5;
+    let from = match prev_frame {
+        Some(pf) if (frame - pf).length_squared() <= MAX_SWEEP_TRAVEL_SQ => pf,
+        _ => frame - delta,
+    };
+    (from, frame)
+}
+
+/// Conservative RocketSim 0.4.0 swept boost-pad discovery check for `FreeAirCar` / `FastPlaneCar`.
 /// Because `FrameSnap` arenas start with empty pad membership, a car can only pick up a pad
-/// if `pos.z <= max_pad_z` (`168 UU`, +4 UU margin) and its mid-tick probe enters the pad's
-/// trigger cylinder (`overlaps_values`) for an active pad in `mask`.
+/// if `end_z <= max_pad_z` (`168 UU`, +4 UU margin) and its swept render-frame segment
+/// `[from_uu, to_uu]` intersects the pad's sweep cylinder (`SWEEP_HALF_HEIGHT = 96 UU`, +2 UU margin).
 #[inline]
 fn state_touches_active_pad(
-    pad_specs: &[(Vec3A, f32)],
+    pad_specs: &[PadSpec],
     mut mask: u64,
-    pos: Vec3A,
-    vel: Vec3A,
+    from_uu: Vec3A,
+    to_uu: Vec3A,
+    end_z: f32,
 ) -> bool {
-    if pos.z > 172.0 || mask == 0 {
+    const HALF_Z_MARGIN: f32 = 98.0;
+    if end_z > 172.0 || mask == 0 {
         return false;
     }
-    let probe = pos - vel * (0.5 / 120.0);
+    let seg_x = to_uu.x - from_uu.x;
+    let seg_y = to_uu.y - from_uu.y;
+    let seg_len_sq = seg_x * seg_x + seg_y * seg_y;
+    let z_lo = from_uu.z.min(to_uu.z) - HALF_Z_MARGIN;
+    let z_hi = from_uu.z.max(to_uu.z) + HALF_Z_MARGIN;
     while mask != 0 {
         let idx = mask.trailing_zeros() as usize;
         mask &= mask - 1;
-        let (ppos, rad_sq) = pad_specs[idx];
-        let dx = probe.x - ppos.x;
-        let dy = probe.y - ppos.y;
-        if dx * dx + dy * dy < rad_sq && (probe.z - ppos.z).abs() <= 96.0 {
+        let spec = pad_specs[idx];
+        if spec.sweep_z < z_lo || spec.sweep_z > z_hi {
+            continue;
+        }
+        let ax = spec.pos.x - from_uu.x;
+        let ay = spec.pos.y - from_uu.y;
+        let t = if seg_len_sq > 1e-12 {
+            ((ax * seg_x + ay * seg_y) / seg_len_sq).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let dx = from_uu.x + seg_x * t - spec.pos.x;
+        let dy = from_uu.y + seg_y * t - spec.pos.y;
+        if dx * dx + dy * dy < spec.rad_sq {
             return true;
         }
     }
@@ -572,7 +620,23 @@ pub(crate) fn probe_has_zero_physics_effect(
     if lo >= hi {
         return true;
     }
+    let mut flip_clock_started =
+        start_car.flip_time > 0.0 || start_car.is_flipping || start_car.has_flipped;
+    if !flip_clock_started {
+        for prev in &cur_rolled[..lo] {
+            if prev.is_flipping || prev.has_flipped {
+                flip_clock_started = true;
+                break;
+            }
+        }
+    }
     for t in lo..hi {
+        let st = if t == 0 {
+            start_car
+        } else {
+            &cur_rolled[t - 1]
+        };
+        flip_clock_started |= st.is_flipping || st.has_flipped;
         let a = &cur_tape[t];
         let b = &probe_tape[t];
         if a == b {
@@ -599,11 +663,6 @@ pub(crate) fn probe_has_zero_physics_effect(
         if !(d_thr || d_str || d_pit || d_yaw || d_rol) {
             continue;
         }
-        let st = if t == 0 {
-            start_car
-        } else {
-            &cur_rolled[t - 1]
-        };
         let post = &cur_rolled[t];
         let no_wheels_both = st.wheels_with_contact().iter().all(Option::is_none)
             && post.wheels_with_contact().iter().all(Option::is_none);
@@ -629,6 +688,7 @@ pub(crate) fn probe_has_zero_physics_effect(
             let gnd_dead = st.is_on_ground() && !a.jump;
             let pitchlock_dead = !st.is_on_ground()
                 && !st.is_flipping
+                && (st.has_flipped || flip_clock_started)
                 && st.flip_time < rocketsim::consts::car::flip::PITCHLOCK_EXTRA_TIME - 0.01
                 && !a.jump;
             if !gnd_dead && !pitchlock_dead {
@@ -640,6 +700,28 @@ pub(crate) fn probe_has_zero_physics_effect(
         }
     }
     true
+}
+
+/// Per-tick fast-stepper snapshots recorded during a rollout so Stage 2 LM preview FD columns
+/// (`pr.lo > 0`) can skip the unchanged prefix bit-exactly without losing hidden RocketSim 0.4.0
+/// state (`flip_clock_started`, `boost_amount`, Bullet-meter rounding, or wheel/jump timers).
+struct FastRollSnaps {
+    air: Vec<FreeAirCar>,
+    plane: Vec<FastPlaneCar>,
+}
+
+impl FastRollSnaps {
+    fn with_capacity(cap: usize) -> Self {
+        Self {
+            air: Vec::with_capacity(cap),
+            plane: Vec::with_capacity(cap),
+        }
+    }
+
+    fn clear(&mut self) {
+        self.air.clear();
+        self.plane.clear();
+    }
 }
 
 /// Cached arena snapshot for a window anchor `a` to avoid repeated `restore::car_state` (`serde_json`) and `Arena::clone`.
@@ -668,7 +750,7 @@ struct TrajArena {
     tick_nopads: u64,
     pads_ball_parked: bool,
     nopads_ball_parked: bool,
-    pad_specs: &'static [(Vec3A, f32)],
+    pad_specs: &'static [PadSpec],
     n_pads: usize,
 }
 
@@ -766,7 +848,7 @@ impl TrajArena {
                     while m != 0 {
                         let idx = m.trailing_zeros() as usize;
                         m &= m - 1;
-                        let d2 = pos.distance_squared(self.pad_specs[idx].0);
+                        let d2 = pos.distance_squared(self.pad_specs[idx].pos);
                         if d2 < CHECK_PAD_DIST_SQ {
                             check_pad_mask |= 1u64 << idx;
                             if d2 < PAD_SKIP_DIST_SQ {
@@ -818,9 +900,9 @@ impl TrajArena {
         self.roll_into_opt_snaps(snap, tape, need_ball, car_out, ball_out, None)
     }
 
-    /// Like [`Self::roll_into_opt`], additionally recording per-tick `FastPlaneCar` snapshots into
-    /// `plane_snaps` (when `Some`) so Stage 2 LM preview FD columns (`pr.lo > 0`) can skip the
-    /// unchanged prefix bit-exactly on grounded flat-plane rollouts as well as free air.
+    /// Like [`Self::roll_into_opt`], additionally recording per-tick `FreeAirCar` / `FastPlaneCar` snapshots
+    /// into `fast_snaps` (when `Some`) so Stage 2 LM preview FD columns (`pr.lo > 0`) can skip the unchanged
+    /// prefix bit-exactly on both free-air and grounded flat-plane rollouts.
     fn roll_into_opt_snaps(
         &mut self,
         snap: &FrameSnap,
@@ -828,7 +910,7 @@ impl TrajArena {
         need_ball: bool,
         car_out: &mut Vec<CarState>,
         ball_out: Option<&mut Vec<BallState>>,
-        plane_snaps: Option<&mut Vec<FastPlaneCar>>,
+        fast_snaps: Option<&mut FastRollSnaps>,
     ) -> (BallState, bool) {
         let (ball_end, used_free_air, _) = self.roll_into_guarded(
             snap,
@@ -836,7 +918,7 @@ impl TrajArena {
             need_ball,
             car_out,
             ball_out,
-            plane_snaps,
+            fast_snaps,
             None,
             |_, _| true,
         );
@@ -855,15 +937,15 @@ impl TrajArena {
         need_ball: bool,
         car_out: &mut Vec<CarState>,
         ball_out: Option<&mut Vec<BallState>>,
-        mut plane_snaps: Option<&mut Vec<FastPlaneCar>>,
+        mut fast_snaps: Option<&mut FastRollSnaps>,
         guard_l0: Option<usize>,
         mut check_l0: F,
     ) -> (BallState, bool, bool)
     where
         F: FnMut(&[CarState], Option<&BallState>) -> bool,
     {
-        if let Some(ps) = plane_snaps.as_deref_mut() {
-            ps.clear();
+        if let Some(fs) = fast_snaps.as_deref_mut() {
+            fs.clear();
         }
         let need_ball = need_ball || ball_out.is_some();
         let steps = tape.len();
@@ -882,32 +964,54 @@ impl TrajArena {
             let ball_clr = BallClearance::new(&snap.car, &snap.ball, steps, can_boost, can_jump);
             if ball_clr.is_clear_at(snap.car.phys.pos, 0) {
                 let mut fast = FreeAirCar::new(snap.car, self.hitbox_config);
+                let mut prev_pad_frame: Option<Vec3A> = None;
                 car_out.clear();
                 car_out.reserve(steps);
+                if let Some(fs) = fast_snaps.as_deref_mut() {
+                    fs.air.clear();
+                    fs.air.reserve(steps);
+                }
                 let mut ok = true;
                 for (step, c) in tape.iter().enumerate() {
+                    let prev_p = fast.state.phys.pos;
                     fast.step_tick(restore::controls(c));
                     let p = fast.state.phys.pos;
+                    let pad_hit = if need_pads {
+                        let (from_uu, to_uu) = next_pad_sweep(prev_p, p, prev_pad_frame);
+                        prev_pad_frame = Some(to_uu);
+                        state_touches_active_pad(
+                            self.pad_specs,
+                            snap.check_pad_mask,
+                            from_uu,
+                            to_uu,
+                            p.z,
+                        )
+                    } else {
+                        false
+                    };
                     if !in_free_air_oriented(p, fast.state.phys.rot_mat, &self.hitbox_config)
-                        || (need_pads
-                            && state_touches_active_pad(
-                                self.pad_specs,
-                                snap.check_pad_mask,
-                                p,
-                                fast.state.phys.vel,
-                            ))
+                        || pad_hit
                         || !ball_clr.is_clear_at(p, step + 1)
                     {
                         ok = false;
                         break;
                     }
                     car_out.push(fast.state);
+                    if let Some(fs) = fast_snaps.as_deref_mut() {
+                        fs.air.push(fast);
+                    }
                     if l0_stop == Some(step + 1) && !check_l0(car_out, None) {
+                        if let Some(fs) = fast_snaps {
+                            fs.clear();
+                        }
                         return (snap.ball, false, false);
                     }
                 }
                 if ok {
                     return (snap.ball, true, true);
+                }
+                if let Some(fs) = fast_snaps.as_deref_mut() {
+                    fs.air.clear();
                 }
             }
         }
@@ -915,38 +1019,45 @@ impl TrajArena {
         if !need_ball && let Some(mut fast) = snap.fast_plane_init {
             let ball_clr = BallClearance::new(&snap.car, &snap.ball, steps, can_boost, can_jump);
             if ball_clr.is_clear_at(snap.car.phys.pos, 0) {
+                let mut prev_pad_frame: Option<Vec3A> = None;
                 car_out.clear();
                 car_out.reserve(steps);
-                if let Some(ps) = plane_snaps.as_deref_mut() {
-                    ps.clear();
-                    ps.reserve(steps);
+                if let Some(fs) = fast_snaps.as_deref_mut() {
+                    fs.plane.clear();
+                    fs.plane.reserve(steps);
                 }
                 let mut ok = true;
                 for (step, c) in tape.iter().enumerate() {
+                    let prev_p = fast.state.phys.pos;
                     if !fast.step_tick(&self.fast_plane_cfg, restore::controls(c)) {
                         ok = false;
                         break;
                     }
                     let p = fast.state.phys.pos;
-                    if (need_pads
-                        && state_touches_active_pad(
+                    let pad_hit = if need_pads {
+                        let (from_uu, to_uu) = next_pad_sweep(prev_p, p, prev_pad_frame);
+                        prev_pad_frame = Some(to_uu);
+                        state_touches_active_pad(
                             self.pad_specs,
                             snap.check_pad_mask,
-                            p,
-                            fast.state.phys.vel,
-                        ))
-                        || !ball_clr.is_clear_at(p, step + 1)
-                    {
+                            from_uu,
+                            to_uu,
+                            p.z,
+                        )
+                    } else {
+                        false
+                    };
+                    if pad_hit || !ball_clr.is_clear_at(p, step + 1) {
                         ok = false;
                         break;
                     }
                     car_out.push(fast.state);
-                    if let Some(ps) = plane_snaps.as_deref_mut() {
-                        ps.push(fast);
+                    if let Some(fs) = fast_snaps.as_deref_mut() {
+                        fs.plane.push(fast);
                     }
                     if l0_stop == Some(step + 1) && !check_l0(car_out, None) {
-                        if let Some(ps) = plane_snaps {
-                            ps.clear();
+                        if let Some(fs) = fast_snaps {
+                            fs.clear();
                         }
                         return (snap.ball, false, false);
                     }
@@ -954,8 +1065,8 @@ impl TrajArena {
                 if ok {
                     return (snap.ball, false, true);
                 }
-                if let Some(ps) = plane_snaps {
-                    ps.clear();
+                if let Some(fs) = fast_snaps {
+                    fs.plane.clear();
                 }
             }
         }
@@ -970,6 +1081,14 @@ impl TrajArena {
             state.last_extra_hit_tick = snap
                 .extra_hit_age
                 .and_then(|age| self.tick.checked_sub(age));
+            if (arena.get_car_state(0).phys.pos - state.phys.pos).length_squared() <= 1e-4 {
+                // `Arena::boost_pad_grid` is private in RocketSim 0.4.0; `reset_to_random_kickoff`
+                // clears `boost_pad_grid.car_samples` without advancing `tick_count` or touching
+                // `arena.rng`, preventing a stale `continued` pad sweep when the reused arena's
+                // previous end position matches the new rollout start.
+                arena.reset_to_random_kickoff(Some(0));
+                self.pads_ball_parked = false;
+            }
             arena.clear_persistent_manifolds();
             arena.reset_car_transient_contacts(0);
             if park_ball {
@@ -978,14 +1097,14 @@ impl TrajArena {
                     arena.sleep_ball();
                     self.pads_ball_parked = true;
                 }
-                arena.set_car_state_full(0, state);
+                arena.seed_car_state(0, state);
             } else {
                 arena.set_ball_state(snap.ball);
                 if self.pads_ball_parked {
                     self.pads_ball_parked = false;
                     arena.refresh_car_contact_state(0);
                 }
-                arena.set_car_state_full(0, state);
+                arena.seed_car_state(0, state);
             }
             arena.refresh_car_sticky_gate(0);
             for (idx, &cd) in snap.pads[..snap.n_pads].iter().enumerate() {
@@ -1052,14 +1171,14 @@ impl TrajArena {
                     arena.sleep_ball();
                     self.nopads_ball_parked = true;
                 }
-                arena.set_car_state_full(0, state);
+                arena.seed_car_state(0, state);
             } else {
                 arena.set_ball_state(snap.ball);
                 if self.nopads_ball_parked {
                     self.nopads_ball_parked = false;
                     arena.refresh_car_contact_state(0);
                 }
-                arena.set_car_state_full(0, state);
+                arena.seed_car_state(0, state);
             }
             arena.refresh_car_sticky_gate(0);
             car_out.clear();
@@ -1107,46 +1226,61 @@ impl TrajArena {
     }
 
     /// Prefix-skipping pure-Rust `FreeAirCar` rollout for Stage 2 LM FD columns whose parameter starts at
-    /// `from_step > 0`, reusing the already-verified free-air prefix `cur_rolled[..from_step]`.
+    /// `from_step > 0`, reusing the already-verified free-air snapshot `air_snaps[from_step - 1]` and
+    /// prefix `cur_rolled[..from_step]`.
     /// Returns `true` if the perturbed suffix also stayed strictly in free air (bit-exact to full rollout).
     fn try_roll_free_air_from(
         &self,
         snap: &FrameSnap,
         cur_rolled: &[CarState],
+        air_snaps: &[FreeAirCar],
         tape: &[Controls],
         from_step: usize,
         car_out: &mut Vec<CarState>,
     ) -> bool {
         let steps = tape.len();
-        if from_step == 0 || from_step > cur_rolled.len() || steps > cur_rolled.len() {
+        if from_step == 0
+            || from_step > cur_rolled.len()
+            || from_step > air_snaps.len()
+            || steps > cur_rolled.len()
+        {
             return false;
         }
-        let start_car = cur_rolled[from_step - 1];
-        if !FreeAirCar::can_start(&start_car) {
-            return false;
-        }
+        let mut fast = air_snaps[from_step - 1];
         let (can_boost, can_jump) = tape_action_flags(tape);
         let ball_clr = BallClearance::new(&snap.car, &snap.ball, steps, can_boost, can_jump);
-        if !ball_clr.is_clear_at(start_car.phys.pos, from_step) {
+        if !ball_clr.is_clear_at(fast.state.phys.pos, from_step) {
             return false;
         }
         let need_pads =
             snap.use_pads && (can_boost || snap.car.is_boosting || snap.car.boost < 100.0);
-        let mut fast = FreeAirCar::new(start_car, self.hitbox_config);
+        let mut prev_pad_frame = if need_pads {
+            let prev_start = if from_step == 1 {
+                snap.car.phys.pos
+            } else {
+                cur_rolled[from_step - 2].phys.pos
+            };
+            let prev_end = cur_rolled[from_step - 1].phys.pos;
+            Some(prev_start + (prev_end - prev_start) * 0.5)
+        } else {
+            None
+        };
         car_out.clear();
         car_out.reserve(steps);
         car_out.extend_from_slice(&cur_rolled[..from_step]);
         for (off, c) in tape[from_step..].iter().enumerate() {
+            let prev_p = fast.state.phys.pos;
             fast.step_tick(restore::controls(c));
             let p = fast.state.phys.pos;
+            let pad_hit = if need_pads {
+                let (from_uu, to_uu) = next_pad_sweep(prev_p, p, prev_pad_frame);
+                prev_pad_frame = Some(to_uu);
+                state_touches_active_pad(self.pad_specs, snap.check_pad_mask, from_uu, to_uu, p.z)
+            } else {
+                false
+            };
             if !in_free_air_oriented(p, fast.state.phys.rot_mat, &self.hitbox_config)
-                || (need_pads
-                    && state_touches_active_pad(
-                        self.pad_specs,
-                        snap.check_pad_mask,
-                        p,
-                        fast.state.phys.vel,
-                    ))
+                || pad_hit
                 || !ball_clr.is_clear_at(p, from_step + off + 1)
             {
                 return false;
@@ -1183,23 +1317,34 @@ impl TrajArena {
         }
         let need_pads =
             snap.use_pads && (can_boost || snap.car.is_boosting || snap.car.boost < 100.0);
+        let mut prev_pad_frame = if need_pads {
+            let prev_start = if from_step == 1 {
+                snap.car.phys.pos
+            } else {
+                cur_rolled[from_step - 2].phys.pos
+            };
+            let prev_end = cur_rolled[from_step - 1].phys.pos;
+            Some(prev_start + (prev_end - prev_start) * 0.5)
+        } else {
+            None
+        };
         car_out.clear();
         car_out.reserve(steps);
         car_out.extend_from_slice(&cur_rolled[..from_step]);
         for (off, c) in tape[from_step..].iter().enumerate() {
+            let prev_p = fast.state.phys.pos;
             if !fast.step_tick(&self.fast_plane_cfg, restore::controls(c)) {
                 return false;
             }
             let p = fast.state.phys.pos;
-            if (need_pads
-                && state_touches_active_pad(
-                    self.pad_specs,
-                    snap.check_pad_mask,
-                    p,
-                    fast.state.phys.vel,
-                ))
-                || !ball_clr.is_clear_at(p, from_step + off + 1)
-            {
+            let pad_hit = if need_pads {
+                let (from_uu, to_uu) = next_pad_sweep(prev_p, p, prev_pad_frame);
+                prev_pad_frame = Some(to_uu);
+                state_touches_active_pad(self.pad_specs, snap.check_pad_mask, from_uu, to_uu, p.z)
+            } else {
+                false
+            };
+            if pad_hit || !ball_clr.is_clear_at(p, from_step + off + 1) {
                 return false;
             }
             car_out.push(fast.state);
@@ -1262,7 +1407,7 @@ impl TrajArena {
                 self.nopads_ball_parked = false;
                 self.arena_nopads.refresh_car_contact_state(0);
             }
-            self.arena_nopads.set_car_state_full(0, state);
+            self.arena_nopads.seed_car_state(0, state);
             self.arena_nopads.refresh_car_sticky_gate(0);
             self.arena_nopads
                 .set_car_controls(0, restore::controls(&mod_b.controls));
@@ -2105,9 +2250,9 @@ pub(crate) fn refine_trajectories(
     let mut trial_buf: Vec<CarState> = Vec::with_capacity(CONT_MAX_TICKS);
     let mut trial_ball_buf: Vec<BallState> = Vec::with_capacity(CONT_MAX_TICKS);
     let mut cur_rolled_buf: Vec<CarState> = Vec::with_capacity(CONT_MAX_TICKS);
-    let mut base_plane_snaps: Vec<FastPlaneCar> = Vec::with_capacity(CONT_MAX_TICKS);
-    let mut cur_plane_snaps: Vec<FastPlaneCar> = Vec::with_capacity(CONT_MAX_TICKS);
-    let mut trial_plane_snaps: Vec<FastPlaneCar> = Vec::with_capacity(CONT_MAX_TICKS);
+    let mut base_fast_snaps = FastRollSnaps::with_capacity(CONT_MAX_TICKS);
+    let mut cur_fast_snaps = FastRollSnaps::with_capacity(CONT_MAX_TICKS);
+    let mut trial_fast_snaps = FastRollSnaps::with_capacity(CONT_MAX_TICKS);
     let mut probe_tape: Vec<Controls> = Vec::with_capacity(CONT_MAX_TICKS);
     let mut jac_buf: Vec<f32> = Vec::with_capacity(MAX_DIM * (12 * CONT_MAX_UPDATES + 18));
     let mut res_buf: Vec<f32> = Vec::with_capacity(12 * CONT_MAX_UPDATES + 18);
@@ -2185,7 +2330,7 @@ pub(crate) fn refine_trajectories(
                             check_ball_max,
                             &mut base_buf,
                             check_ball_max.then_some(&mut base_ball_buf),
-                            (!check_ball_max).then_some(&mut base_plane_snaps),
+                            (!check_ball_max).then_some(&mut base_fast_snaps),
                         );
 
                         let mut w_valid = 0usize;
@@ -2612,7 +2757,7 @@ pub(crate) fn refine_trajectories(
                                                 check_ball,
                                                 &mut base_buf,
                                                 check_ball.then_some(&mut base_ball_buf),
-                                                (!check_ball).then_some(&mut base_plane_snaps),
+                                                (!check_ball).then_some(&mut base_fast_snaps),
                                             )
                                             .1;
                                         base_rolled = base_buf[..total].to_vec();
@@ -2950,7 +3095,7 @@ pub(crate) fn refine_trajectories(
                                                         cont_rolled0 =
                                                             Some(trial_buf[..l0].to_vec());
                                                         base_free_air = false;
-                                                        base_plane_snaps.clear();
+                                                        base_fast_snaps.clear();
                                                     }
                                                 }
                                             }
@@ -2958,13 +3103,19 @@ pub(crate) fn refine_trajectories(
                                     }
 
                                     let mut cur_free_air = !check_ball && base_free_air;
-                                    cur_plane_snaps.clear();
-                                    if !check_ball
-                                        && !cur_free_air
-                                        && base_plane_snaps.len() >= total_lm
-                                    {
-                                        cur_plane_snaps
-                                            .extend_from_slice(&base_plane_snaps[..total_lm]);
+                                    cur_fast_snaps.clear();
+                                    if !check_ball {
+                                        if cur_free_air && base_fast_snaps.air.len() >= total_lm {
+                                            cur_fast_snaps.air.extend_from_slice(
+                                                &base_fast_snaps.air[..total_lm],
+                                            );
+                                        } else if !cur_free_air
+                                            && base_fast_snaps.plane.len() >= total_lm
+                                        {
+                                            cur_fast_snaps.plane.extend_from_slice(
+                                                &base_fast_snaps.plane[..total_lm],
+                                            );
+                                        }
                                     }
                                     cur_rolled_buf.clear();
                                     if let Some(sr) = seed_rolled_opt {
@@ -3021,21 +3172,25 @@ pub(crate) fn refine_trajectories(
                                                     ) {
                                                         break;
                                                     }
-                                                    let prefix_hit = if cur_free_air && pr.lo > 0 {
+                                                    let prefix_hit = if cur_free_air
+                                                        && !cur_fast_snaps.air.is_empty()
+                                                        && pr.lo > 0
+                                                    {
                                                         arena.try_roll_free_air_from(
                                                             &snap,
                                                             &cur_rolled_buf,
+                                                            &cur_fast_snaps.air,
                                                             &probe_tape,
                                                             pr.lo,
                                                             &mut trial_buf,
                                                         )
-                                                    } else if !cur_plane_snaps.is_empty()
+                                                    } else if !cur_fast_snaps.plane.is_empty()
                                                         && pr.lo > 0
                                                     {
                                                         arena.try_roll_fast_plane_from(
                                                             &snap,
                                                             &cur_rolled_buf,
-                                                            &cur_plane_snaps,
+                                                            &cur_fast_snaps.plane,
                                                             &probe_tape,
                                                             pr.lo,
                                                             &mut trial_buf,
@@ -3190,7 +3345,7 @@ pub(crate) fn refine_trajectories(
                                                         &mut trial_buf,
                                                         check_ball.then_some(&mut trial_ball_buf),
                                                         (!check_ball)
-                                                            .then_some(&mut trial_plane_snaps),
+                                                            .then_some(&mut trial_fast_snaps),
                                                         Some(l0),
                                                         |car0, ball0| {
                                                             if !pareto_end0_ok(
@@ -3277,13 +3432,13 @@ pub(crate) fn refine_trajectories(
                                                             &mut probe_tape,
                                                         );
                                                         cur_free_air = !check_ball && step_free_air;
-                                                        if !check_ball && !cur_free_air {
+                                                        if !check_ball {
                                                             std::mem::swap(
-                                                                &mut cur_plane_snaps,
-                                                                &mut trial_plane_snaps,
+                                                                &mut cur_fast_snaps,
+                                                                &mut trial_fast_snaps,
                                                             );
                                                         } else {
-                                                            cur_plane_snaps.clear();
+                                                            cur_fast_snaps.clear();
                                                         }
                                                         cur_rolled_buf.clear();
                                                         cur_rolled_buf
@@ -3925,5 +4080,121 @@ mod tests {
             0,
             4
         ));
+        // RocketSim 0.4.0: a zero `flip_time` with no prior flip never started the flip clock, so pitch
+        // stays live even on later ticks once `flip_time` ticks above 0.
+        let mut air_unstarted = air;
+        air_unstarted.flip_time = 0.0;
+        air_unstarted.is_flipping = false;
+        air_unstarted.has_flipped = false;
+        let mut air_unstarted_rolled = vec![air_unstarted; 4];
+        for (k, st) in air_unstarted_rolled.iter_mut().enumerate() {
+            st.flip_time = (k + 1) as f32 * rocketsim::consts::TICK_TIME;
+        }
+        assert!(!probe_has_zero_physics_effect(
+            &air_unstarted,
+            &air_unstarted_rolled,
+            &air_base,
+            &air_thr,
+            1,
+            4
+        ));
+    }
+
+    #[test]
+    fn free_air_prefix_skip_preserves_unstarted_flip_clock_and_boost_bits() {
+        let hitbox = Hitbox::Octane;
+        let mut cfg = ArenaConfig::new(GameMode::TheVoid);
+        cfg.mutators.demo_mode = DemoMode::Disabled;
+        let mut arena_nopads = Arena::new_with_config(cfg);
+        arena_nopads.add_car(rocketsim::Team::Blue, hitbox.config());
+        let mut traj = TrajArena {
+            arena: None,
+            arena_nopads,
+            hitbox_config: hitbox.config(),
+            fast_plane_cfg: FastPlaneConfig::new(hitbox.config()),
+            rs_team: rocketsim::Team::Blue,
+            tick: 0,
+            tick_nopads: 0,
+            pads_ball_parked: false,
+            nopads_ball_parked: false,
+            pad_specs: &[],
+            n_pads: 0,
+        };
+        let mut car = CarState::DEFAULT;
+        car.phys.pos = Vec3A::new(0.0, 0.0, 900.0);
+        car.phys.vel = Vec3A::new(400.0, 0.0, 200.0);
+        car.set_contact_flags(false, [false; 4]);
+        car.flip_time = 0.0;
+        car.is_flipping = false;
+        car.has_flipped = false;
+        car.boost = 47.3;
+        let snap = FrameSnap {
+            car,
+            sim_tick: 0,
+            extra_hit_age: None,
+            ball: parked_ball(),
+            pads: [0.0; MAX_PADS],
+            n_pads: 0,
+            use_pads: false,
+            check_pad_mask: 0,
+            fast_plane_init: None,
+        };
+        let base_tape = vec![
+            Controls {
+                boost: true,
+                ..Controls::default()
+            };
+            12
+        ];
+        let mut base_out = Vec::new();
+        let mut snaps = FastRollSnaps::with_capacity(12);
+        let (_, used_air) = traj.roll_into_opt_snaps(
+            &snap,
+            &base_tape,
+            false,
+            &mut base_out,
+            None,
+            Some(&mut snaps),
+        );
+        assert!(used_air);
+        assert_eq!(snaps.air.len(), 12);
+
+        let mut probe_tape = base_tape.clone();
+        for c in &mut probe_tape[4..] {
+            c.pitch = 0.8;
+        }
+        let mut prefix_out = Vec::new();
+        assert!(traj.try_roll_free_air_from(
+            &snap,
+            &base_out,
+            &snaps.air,
+            &probe_tape,
+            4,
+            &mut prefix_out,
+        ));
+        let mut full_out = Vec::new();
+        let (_, full_air) = traj.roll_into_opt(&snap, &probe_tape, false, &mut full_out, None);
+        assert!(full_air);
+        assert_eq!(prefix_out.len(), full_out.len());
+        // Pitch must actually move angular velocity (unstarted flip clock is NOT pitch-locked).
+        assert!((full_out[11].phys.ang_vel - base_out[11].phys.ang_vel).length() > 0.5);
+        for (k, (a, b)) in prefix_out.iter().zip(&full_out).enumerate() {
+            assert_eq!(
+                a.phys.pos.to_array().map(f32::to_bits),
+                b.phys.pos.to_array().map(f32::to_bits),
+                "pos tick {k}"
+            );
+            assert_eq!(
+                a.phys.vel.to_array().map(f32::to_bits),
+                b.phys.vel.to_array().map(f32::to_bits),
+                "vel tick {k}"
+            );
+            assert_eq!(
+                a.phys.ang_vel.to_array().map(f32::to_bits),
+                b.phys.ang_vel.to_array().map(f32::to_bits),
+                "ang_vel tick {k}"
+            );
+            assert_eq!(a.boost.to_bits(), b.boost.to_bits(), "boost tick {k}");
+        }
     }
 }

@@ -518,6 +518,18 @@ impl SceneTrajArena {
                     &mut sub.nopads_ball_parked,
                 )
             };
+            if snap.use_pads
+                && l2g.iter().enumerate().any(|(local_i, &pl)| {
+                    (arena.get_car_state(local_i).phys.pos - snap.cars[pl].0.phys.pos)
+                        .length_squared()
+                        <= 1e-4
+                })
+            {
+                // Clear RocketSim 0.4.0's private `boost_pad_grid.car_samples` when any car's new
+                // start pose matches the reused arena's prior end pose (avoids a stale `continued` sweep).
+                arena.reset_to_random_kickoff(Some(0));
+                *ball_parked = false;
+            }
             arena.clear_persistent_manifolds();
             if snap.ball_parkable {
                 if !*ball_parked {
@@ -538,7 +550,7 @@ impl SceneTrajArena {
                 let (mut state, age) = snap.cars[pl];
                 state.last_extra_hit_tick = age.and_then(|a| tick.checked_sub(a));
                 arena.reset_car_transient_contacts(local_i);
-                arena.set_car_state_full(local_i, state);
+                arena.seed_car_state(local_i, state);
             }
             for local_i in 0..l2g.len() {
                 arena.refresh_car_sticky_gate(local_i);
@@ -625,11 +637,18 @@ impl SceneTrajArena {
         } else {
             (&mut self.arena_nopads, &mut self.tick_nopads)
         };
+        if snap.use_pads
+            && snap.cars.iter().enumerate().any(|(pl, &(state, _))| {
+                (arena.get_car_state(pl).phys.pos - state.phys.pos).length_squared() <= 1e-4
+            })
+        {
+            arena.reset_to_random_kickoff(Some(0));
+        }
         arena.clear_persistent_manifolds();
         for (pl, &(mut state, age)) in snap.cars.iter().enumerate() {
             state.last_extra_hit_tick = age.and_then(|a| tick.checked_sub(a));
             arena.reset_car_transient_contacts(pl);
-            arena.set_car_state_full(pl, state);
+            arena.seed_car_state(pl, state);
         }
         arena.set_ball_state(snap.ball);
         for pl in 0..snap.cars.len() {
@@ -739,7 +758,8 @@ impl SceneTrajArena {
             return true;
         };
         let mut step_once = |override_p: Option<&CarState>| -> Option<(CarState, BallState)> {
-            self.arena.clear_persistent_manifolds();
+            let mut states = Vec::with_capacity(self.players);
+            let mut ctrls = Vec::with_capacity(self.players);
             for pl in 0..self.players {
                 let car_row = car_at(frames, b, pl)?;
                 let mut row_copy = *car_row;
@@ -752,10 +772,19 @@ impl SceneTrajArena {
                 state.last_extra_hit_tick = state
                     .last_extra_hit_tick
                     .and_then(|t| self.tick.checked_sub(fr_b.sim_tick.checked_sub(t)?));
+                states.push(state);
+                ctrls.push(restore::controls(&row_copy.controls));
+            }
+            if states.iter().enumerate().any(|(pl, state)| {
+                (self.arena.get_car_state(pl).phys.pos - state.phys.pos).length_squared() <= 1e-4
+            }) {
+                self.arena.reset_to_random_kickoff(Some(0));
+            }
+            self.arena.clear_persistent_manifolds();
+            for (pl, (state, ctrl)) in states.into_iter().zip(ctrls).enumerate() {
                 self.arena.reset_car_transient_contacts(pl);
-                self.arena.set_car_state_full(pl, state);
-                self.arena
-                    .set_car_controls(pl, restore::controls(&row_copy.controls));
+                self.arena.seed_car_state(pl, state);
+                self.arena.set_car_controls(pl, ctrl);
             }
             let ball = BallState {
                 phys: restore::phys(&fr_b.state.ball.body),
@@ -821,7 +850,7 @@ impl SceneTrajArena {
         }
         let fr0 = &frames[a];
         let mut orig_hits = Vec::with_capacity(self.players);
-        self.arena.clear_persistent_manifolds();
+        let mut start_states = Vec::with_capacity(self.players);
         for pl in 0..self.players {
             let car_row = car_at(frames, a, pl)?;
             let mut state = restore::car_state(car_row).ok()?;
@@ -829,8 +858,17 @@ impl SceneTrajArena {
             state.last_extra_hit_tick = state
                 .last_extra_hit_tick
                 .and_then(|t| self.tick.checked_sub(fr0.sim_tick.checked_sub(t)?));
+            start_states.push(state);
+        }
+        if start_states.iter().enumerate().any(|(pl, state)| {
+            (self.arena.get_car_state(pl).phys.pos - state.phys.pos).length_squared() <= 1e-4
+        }) {
+            self.arena.reset_to_random_kickoff(Some(0));
+        }
+        self.arena.clear_persistent_manifolds();
+        for (pl, state) in start_states.into_iter().enumerate() {
             self.arena.reset_car_transient_contacts(pl);
-            self.arena.set_car_state_full(pl, state);
+            self.arena.seed_car_state(pl, state);
         }
         let ball = BallState {
             phys: restore::phys(&fr0.state.ball.body),
@@ -910,7 +948,7 @@ impl SceneTrajArena {
                                 self.tick.checked_sub(frames[b].sim_tick.checked_sub(t)?)
                             });
                             self.arena.reset_car_transient_contacts(p);
-                            self.arena.set_car_state_full(p, st_b);
+                            self.arena.seed_car_state(p, st_b);
                             snapped_mask |= 1u64 << pl;
                         }
                     } else if frames[next_row].updates.car_updated.get(pl) == Some(&Some(true))
@@ -923,7 +961,7 @@ impl SceneTrajArena {
                                 .checked_sub(frames[next_row].sim_tick.checked_sub(t)?)
                         });
                         self.arena.reset_car_transient_contacts(pl);
-                        self.arena.set_car_state_full(pl, st_o);
+                        self.arena.seed_car_state(pl, st_o);
                         snapped_mask |= 1u64 << pl;
                     }
                 }

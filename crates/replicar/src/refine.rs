@@ -795,7 +795,11 @@ fn re_solve_air_player(
             }
             continue;
         }
-        let lock = air::pitch_lock_ticks(start.internals.flip_time);
+        let lock = air::state_pitch_lock_ticks(
+            start.internals.flip_time,
+            start.internals.is_flipping,
+            start.internals.has_flipped,
+        );
         let cur_segs: Vec<(AirControls, u32)> = (a..b)
             .filter_map(|r| {
                 let c = car_at(frames, r, p)?.controls;
@@ -1254,7 +1258,7 @@ impl Scratch {
                 park_sleeping_ball(&mut self.arena);
                 self.ball_parked = true;
             }
-            self.arena.set_car_state_full(0, car);
+            self.arena.seed_car_state(0, car);
         } else {
             self.arena.set_ball_state(seed.ball);
             if self.ball_parked {
@@ -1262,7 +1266,7 @@ impl Scratch {
                 // Refresh ball broadphase AABB immediately after unparking so tick-0 wheel rays see it.
                 self.arena.refresh_car_contact_state(0);
             }
-            self.arena.set_car_state_full(0, car);
+            self.arena.seed_car_state(0, car);
         }
         self.arena.refresh_car_sticky_gate(0);
         &mut self.arena

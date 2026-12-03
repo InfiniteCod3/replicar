@@ -1,4 +1,4 @@
-//! Pure-Rust bit-exact free-air physics stepper and tight directional arena bounds matching RocketSim 0.3.7.
+//! Pure-Rust bit-exact free-air physics stepper and tight directional arena bounds matching RocketSim 0.4.0.
 //!
 //! When an airborne car has no wheel contacts, no world contact normal, stays strictly inside the Soccar
 //! interior (away from all walls, floor, ceiling, and triangle-mesh AABBs), and cannot reach the ball,
@@ -6,15 +6,312 @@
 //! with [`FreeAirCar`] reproduces `Arena::step_tick()` bit-for-bit without Bullet broadphase, raycast, or
 //! solver overhead.
 
-use std::f32::consts::FRAC_PI_4;
+#[cfg(target_arch = "x86_64")]
+use std::arch::is_x86_feature_detected;
+use std::f32::consts::{FRAC_PI_4, PI, SQRT_2};
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+use std::{
+    arch::x86_64::{__m128, _mm_cvtepi32_ps, _mm_cvttps_epi32},
+    mem::transmute,
+};
 
-use glam::{IVec3, Mat3A, Quat, Vec3A};
+use glam::{IVec3, Mat3A, Quat, Vec3A, Vec3Swizzles, Vec4, Vec4Swizzles};
 use rocketsim::consts::{BT_TO_UU, GRAVITY_Z, TICK_TIME, UU_TO_BT, car as car_consts, quantize};
-use rocketsim::{BallState, CarBodyConfig, CarControls, CarState};
+use rocketsim::{BallState, CarBodyConfig, CarBodyPreset, CarControls, CarState};
 
 const MAGIC_ROUND: f32 = 8_388_608.0;
 const ANGULAR_MOTION_THRESHOLD: f32 = FRAC_PI_4;
-const GRAVITY_BT: Vec3A = Vec3A::new(0.0, 0.0, GRAVITY_Z * UU_TO_BT);
+const CONVEX_DISTANCE_MARGIN: f32 = 0.04;
+const QUARTER_TURN: i32 = 0x4000;
+const ROTATOR_TO_RAD: f32 = 2.0 * PI / 65_536.0;
+const TORQUE_UNIT_SCALE: f32 = 1000.0;
+const AIR_TORQUE_GATE: f32 = 1.0e-4;
+
+const HITBOX_PADDING_UU: f32 = 2.5;
+const HITBOX_UNPADDED_SIZES_UU: [Vec3A; 7] = [
+    Vec3A::new(118.007_38, 84.199_41, 36.159_073),
+    Vec3A::new(127.926_78, 83.279_95, 31.3),
+    Vec3A::new(128.819_78, 84.670_364, 29.394_402),
+    Vec3A::new(131.492_36, 80.521, 30.3),
+    Vec3A::new(127.019_19, 82.187_87, 34.159_073),
+    Vec3A::new(120.720_23, 76.710_31, 41.659_073),
+    Vec3A::new(118.007_38, 84.199_41, 36.159_073),
+];
+
+const THREE_WHEEL_SEED_SCALE: f32 = 100.0;
+const THREE_WHEEL_SEED_INV_SCALE: f32 = 1.0 / THREE_WHEEL_SEED_SCALE;
+const THREE_WHEEL_MIN_TORQUE: f32 = 1.0e-4;
+const THREE_WHEEL_JUMP_TORQUE: [(f32, f32); 3] = [(1.0, 1.0); 3];
+const THREE_WHEEL_BOOST_AIR_TORQUE: [(f32, f32); 3] = [(1.0e-4, 1.0), (2.0e-4, 1.0), (3.0e-4, 2.0)];
+
+const ONE_SIXTH: f64 = f64::from_bits(0x3fc5555555555555);
+const UCRT_SINF_LIMIT: u32 = 0x4b80_0456;
+const UCRT_COSF_LIMIT: u32 = 0x4f49_0fdb;
+const SIN_C1: f64 = f64::from_bits(0x3ec71de3a556c734);
+const SIN_C2: f64 = f64::from_bits(0xbf2a01a01a01a01a);
+const SIN_C3: f64 = f64::from_bits(0x3f81111111111111);
+const SIN_C4: f64 = f64::from_bits(0xbfc5555555555555);
+const COS_C1: f64 = f64::from_bits(0xbe927e4fb7789f5c);
+const COS_C2: f64 = f64::from_bits(0x3efa01a01a01a019);
+const COS_C3: f64 = f64::from_bits(0xbf56c16c16c16c16);
+const COS_C4: f64 = f64::from_bits(0x3fa5555555555555);
+const INV_PIO2: f64 = f64::from_bits(0x3fe45f306dc9c883);
+const PIO2_HI: f64 = f64::from_bits(0x3ff921fb54400000);
+const PIO2_LO: f64 = f64::from_bits(0x3dd0b4611a626331);
+
+#[inline]
+#[must_use]
+fn abs_bits(x: f32) -> u32 {
+    x.to_bits() & 0x7fff_ffff
+}
+
+#[inline(always)]
+fn sin_poly(r: f64) -> f64 {
+    sin_poly_squared(r, r * r)
+}
+
+#[inline(always)]
+fn sin_poly_squared(r: f64, r2: f64) -> f64 {
+    let p = r2.mul_add(SIN_C1, SIN_C2);
+    let p = p.mul_add(r2, SIN_C3);
+    let p = p.mul_add(r2, SIN_C4);
+    p.mul_add(r * r2, r)
+}
+
+#[inline(always)]
+fn cos_poly(r: f64) -> f64 {
+    cos_poly_squared(r * r)
+}
+
+#[inline(always)]
+fn cos_poly_squared(r2: f64) -> f64 {
+    let base = 1.0 - r2 * 0.5;
+    let p = r2.mul_add(COS_C1, COS_C2);
+    let p = p.mul_add(r2, COS_C3);
+    let p = p.mul_add(r2, COS_C4);
+    p.mul_add(r2 * r2, base)
+}
+
+#[inline(always)]
+pub(crate) fn reduced_sin_cosf(x: f32) -> (f32, f32) {
+    let ax = abs_bits(x);
+    if ax < 0x3900_0000 {
+        return (x, 1.0);
+    }
+    let d = f64::from(x);
+    let squared = d * d;
+    if ax < 0x3c00_0000 {
+        let sin = (-(squared * d)).mul_add(ONE_SIXTH, d);
+        let cos = 1.0 - squared * 0.5;
+        (sin as f32, cos as f32)
+    } else {
+        (
+            sin_poly_squared(d, squared) as f32,
+            cos_poly_squared(squared) as f32,
+        )
+    }
+}
+
+#[inline(always)]
+fn reduce_pio2(a: f64, quadrant: &mut i32) -> f64 {
+    let n = a.mul_add(INV_PIO2, 0.5) as i32;
+    let nd = f64::from(n);
+    let r1 = (-nd).mul_add(PIO2_HI, a);
+    *quadrant = n & 3;
+    r1 - nd * PIO2_LO
+}
+
+#[inline(always)]
+#[must_use]
+fn ucrt_sinf(x: f32) -> f32 {
+    let ax = abs_bits(x);
+    if ax < 0x3900_0000 {
+        return x;
+    }
+    let d = f64::from(x);
+    if ax <= 0x3f49_0fdb {
+        if ax < 0x3c00_0000 {
+            return (-((d * d) * d)).mul_add(ONE_SIXTH, d) as f32;
+        }
+        return sin_poly(d) as f32;
+    }
+    let mut q = 0;
+    let r = reduce_pio2(d.abs(), &mut q);
+    let y = if q & 1 != 0 { cos_poly(r) } else { sin_poly(r) };
+    if (q >= 2) != (x < 0.0) {
+        (-y) as f32
+    } else {
+        y as f32
+    }
+}
+
+#[inline(always)]
+#[must_use]
+fn ucrt_cosf(x: f32) -> f32 {
+    let ax = abs_bits(x);
+    if ax < 0x3900_0000 {
+        return 1.0;
+    }
+    let d = f64::from(x);
+    if ax <= 0x3f49_0fdb {
+        if ax < 0x3c00_0000 {
+            return (-(d * 0.5)).mul_add(d, 1.0) as f32;
+        }
+        return cos_poly(d) as f32;
+    }
+    let mut q = 0;
+    let r = reduce_pio2(d.abs(), &mut q);
+    let y = if q & 1 != 0 { sin_poly(r) } else { cos_poly(r) };
+    if q == 1 || q == 2 {
+        (-y) as f32
+    } else {
+        y as f32
+    }
+}
+
+#[inline(always)]
+#[must_use]
+pub(crate) fn ucrt_sinf_all(x: f32) -> f32 {
+    if abs_bits(x) < UCRT_SINF_LIMIT {
+        ucrt_sinf(x)
+    } else {
+        x.sin()
+    }
+}
+
+#[inline(always)]
+#[must_use]
+pub(crate) fn ucrt_cosf_all(x: f32) -> f32 {
+    if abs_bits(x) < UCRT_COSF_LIMIT {
+        ucrt_cosf(x)
+    } else {
+        x.cos()
+    }
+}
+
+#[inline]
+#[must_use]
+pub(crate) fn uu_to_bt_round_trip(value: f32) -> f32 {
+    let bt = value * UU_TO_BT;
+    if bt * BT_TO_UU == value {
+        return bt;
+    }
+    let up = bt.next_up();
+    if up * BT_TO_UU == value {
+        return up;
+    }
+    let down = bt.next_down();
+    if down * BT_TO_UU == value {
+        return down;
+    }
+    bt
+}
+
+#[inline]
+#[must_use]
+pub(crate) fn uu_to_bt_round_trip_vec(value: Vec3A) -> Vec3A {
+    Vec3A::new(
+        uu_to_bt_round_trip(value.x),
+        uu_to_bt_round_trip(value.y),
+        uu_to_bt_round_trip(value.z),
+    )
+}
+
+#[inline]
+#[must_use]
+pub(crate) fn preset_index(preset: Option<CarBodyPreset>) -> Option<usize> {
+    match preset? {
+        CarBodyPreset::Octane => Some(0),
+        CarBodyPreset::Dominus => Some(1),
+        CarBodyPreset::Plank => Some(2),
+        CarBodyPreset::Breakout => Some(3),
+        CarBodyPreset::Hybrid => Some(4),
+        CarBodyPreset::Merc => Some(5),
+        CarBodyPreset::Psyclops => Some(6),
+        _ => None,
+    }
+}
+
+#[inline]
+#[must_use]
+pub(crate) fn car_box_half_extent_bt(config: CarBodyConfig) -> Vec3A {
+    if let Some(index) = preset_index(config.preset()) {
+        let unpadded = HITBOX_UNPADDED_SIZES_UU[index];
+        let half_padding_bt = (HITBOX_PADDING_UU * 0.5) / BT_TO_UU;
+        let setup_half = (unpadded * UU_TO_BT) * 0.5 + Vec3A::splat(half_padding_bt);
+        (setup_half * BT_TO_UU) * UU_TO_BT
+    } else {
+        config.hitbox_size() * UU_TO_BT * 0.5
+    }
+}
+
+#[inline]
+#[must_use]
+pub(crate) fn car_box_geometry(config: CarBodyConfig) -> (Vec3A, Vec3A) {
+    let box_half = car_box_half_extent_bt(config);
+    let safe_margin = 0.1 * box_half.min_element();
+    let margin = safe_margin.min(CONVEX_DISTANCE_MARGIN);
+    let implicit_dim = box_half - margin;
+    let full_half = implicit_dim + margin;
+    let l = 2.0 * full_half;
+    let yxx = l.yxx();
+    let zzy = l.zzy();
+    let local_inertia = car_consts::MASS_BT / 12.0 * (yxx * yxx + zzy * zzy);
+    let inv_inertia_local = 1.0 / local_inertia;
+    (inv_inertia_local, full_half)
+}
+
+#[inline]
+#[must_use]
+pub(crate) fn cross_unfused(a: Vec3A, b: Vec3A) -> Vec3A {
+    a.yzx() * b.zxy() - a.zxy() * b.yzx()
+}
+
+#[inline]
+#[must_use]
+pub(crate) fn world_inverse_inertia(basis: Mat3A, local: Vec3A) -> Mat3A {
+    let mut scaled_rows = basis.transpose();
+    scaled_rows.x_axis *= local;
+    scaled_rows.y_axis *= local;
+    scaled_rows.z_axis *= local;
+    basis * scaled_rows
+}
+
+#[inline]
+#[must_use]
+pub(crate) fn world_inertia_columns(rows: Mat3A) -> Mat3A {
+    let a = rows.x_axis;
+    let b = rows.y_axis;
+    let c = rows.z_axis;
+    let cofactors = Mat3A::from_cols(
+        cross_unfused(b, c),
+        cross_unfused(c, a),
+        cross_unfused(a, b),
+    );
+    let det = a.dot(cofactors.x_axis);
+    let scale = if det != 0.0 { 1.0 / det } else { 0.0 };
+    cofactors * scale
+}
+
+#[inline]
+#[must_use]
+pub(crate) fn torque_delta(basis: Mat3A, inv_inertia_local: Vec3A, torque: Vec3A) -> Vec3A {
+    let rows = world_inverse_inertia(basis, inv_inertia_local);
+    let impulse = world_inertia_columns(rows) * torque;
+    rows.transpose_mul_vec3a(impulse)
+}
+
+#[inline]
+#[must_use]
+pub(crate) fn torque_delta_transposed(
+    basis: Mat3A,
+    inv_inertia_local: Vec3A,
+    torque: Vec3A,
+) -> Vec3A {
+    let rows = world_inverse_inertia(basis, inv_inertia_local);
+    let impulse = world_inertia_columns(rows) * torque;
+    rows * impulse
+}
 
 #[inline]
 #[must_use]
@@ -49,7 +346,7 @@ pub(crate) fn round_ties_even_vec3a(v: Vec3A) -> Vec3A {
     }
 }
 
-/// Exact asymmetric 8-bit input quantization byte matching RocketSim 0.3.7 `quantize_axis_input`.
+/// Exact asymmetric 8-bit input quantization byte matching RocketSim 0.4.0 `quantize_axis_input`.
 #[inline]
 #[must_use]
 pub(crate) fn quantize_axis_byte(x: f32) -> u8 {
@@ -64,7 +361,7 @@ pub(crate) fn quantize_axis_byte(x: f32) -> u8 {
     ((eax >> 1) & 0xFF) as u8
 }
 
-/// Exact single-axis quantization matching RocketSim 0.3.7 `quantize_axis_input`.
+/// Exact single-axis quantization matching RocketSim 0.4.0 `quantize_axis_input`.
 #[inline]
 #[must_use]
 pub(crate) fn quantize_axis_input(x: f32) -> f32 {
@@ -97,53 +394,192 @@ pub(crate) fn quantize_axis_inputs(ctrls: Vec3A) -> Vec3A {
     )
 }
 
+#[inline]
+fn quat_length_squared(q: Vec4) -> f32 {
+    let [x, y, z, w] = (q * q).to_array();
+    ((x + y) + z) + w
+}
+
 #[allow(clippy::neg_cmp_op_on_partial_ord)]
 #[inline]
 #[must_use]
-fn game_quat_normalize_scalar(q: Quat, min_len_sq: f32) -> Quat {
-    let len_sq = q.length_squared();
-    if len_sq == 0.0 || !(len_sq > min_len_sq) {
+pub(crate) fn normalize_quat(q: Quat, min_len_sq: f32) -> Quat {
+    let len_sq = quat_length_squared(q.into());
+    if !(len_sq > min_len_sq) {
         return Quat::IDENTITY;
     }
-    q.normalize()
+    q * (1.0 / len_sq.sqrt())
 }
 
-fn fallback_quat_from_basis(fwd: Vec3A, right: Vec3A, up: Vec3A) -> Quat {
-    let axes = [Vec3A::X, Vec3A::Y, Vec3A::Z];
-    let mut columns = [fwd, right, up];
-    for (column, axis) in columns.iter_mut().zip(axes) {
-        *column = if column.is_finite() {
-            let unit = column.normalize_or_zero();
-            if unit == Vec3A::ZERO { axis } else { unit }
+#[inline]
+#[must_use]
+pub(crate) fn bullet_quat_from_basis_columns(fwd: Vec3A, right: Vec3A, up: Vec3A) -> Quat {
+    let m00 = fwd.x;
+    let m01 = right.x;
+    let m02 = up.x;
+    let m10 = fwd.y;
+    let m11 = right.y;
+    let m12 = up.y;
+    let m20 = fwd.z;
+    let m21 = right.z;
+    let m22 = up.z;
+
+    let trace = m00 + m11 + m22;
+    let (raw0, raw1, raw2, raw3, x);
+    if trace > 0.0 {
+        x = trace + 1.0;
+        raw0 = m21 - m12;
+        raw1 = m02 - m20;
+        raw2 = m10 - m01;
+        raw3 = x;
+    } else if m00 < m11 {
+        if m11 < m22 {
+            x = m22 - m00 - m11 + 1.0;
+            raw0 = m02 + m20;
+            raw1 = m12 + m21;
+            raw2 = x;
+            raw3 = m10 - m01;
         } else {
-            axis
-        };
-    }
-    let quat = Quat::from_mat3a(&Mat3A::from_cols(columns[0], columns[1], columns[2]));
-    if !quat.is_finite() {
-        return Quat::IDENTITY;
-    }
-    game_quat_normalize_scalar(quat, -1.0)
-}
-
-#[inline]
-#[must_use]
-pub(crate) fn quat_from_basis(fwd: Vec3A, right: Vec3A, up: Vec3A) -> Quat {
-    if fwd.is_normalized() && right.is_normalized() && up.is_normalized() {
-        let quat = Quat::from_mat3a(&Mat3A::from_cols(fwd, right, up));
-        if quat.is_normalized() {
-            return quat;
+            x = m11 - m22 - m00 + 1.0;
+            raw0 = m01 + m10;
+            raw1 = x;
+            raw2 = m21 + m12;
+            raw3 = m02 - m20;
         }
-        return game_quat_normalize_scalar(quat, 0.0);
+    } else if m00 < m22 {
+        x = m22 - m00 - m11 + 1.0;
+        raw0 = m02 + m20;
+        raw1 = m12 + m21;
+        raw2 = x;
+        raw3 = m10 - m01;
+    } else {
+        x = m00 - m11 - m22 + 1.0;
+        raw0 = x;
+        raw1 = m10 + m01;
+        raw2 = m20 + m02;
+        raw3 = m21 - m12;
     }
-    fallback_quat_from_basis(fwd, right, up)
+
+    let s = x.sqrt();
+    let scale = 0.5 / s;
+    Quat::from_xyzw(raw0 * scale, raw1 * scale, raw2 * scale, raw3 * scale)
 }
 
 #[inline]
 #[must_use]
-fn vec3a_sign_3(v: Vec3A) -> Vec3A {
-    let signum = v.signum();
-    Vec3A::select(v.cmpeq(Vec3A::ZERO), Vec3A::ZERO, signum)
+pub(crate) fn quat_from_basis_columns(fwd: Vec3A, right: Vec3A, up: Vec3A) -> Quat {
+    let m00 = fwd.x;
+    let m01 = right.x;
+    let m02 = up.x;
+    let m10 = fwd.y;
+    let m11 = right.y;
+    let m12 = up.y;
+    let m20 = fwd.z;
+    let m21 = right.z;
+    let m22 = up.z;
+
+    let trace = (m00 + m11) + m22;
+    if trace > 0.0 {
+        let mut s = (trace + 1.0).sqrt();
+        let w = s * 0.5;
+        s = 0.5 / s;
+        return Quat::from_xyzw((m21 - m12) * s, (m02 - m20) * s, (m10 - m01) * s, w);
+    }
+    if if m00 < m11 { m11 < m22 } else { m00 < m22 } {
+        let mut s = (((m22 - m00) - m11) + 1.0).sqrt();
+        let z = s * 0.5;
+        s = 0.5 / s;
+        return Quat::from_xyzw((m02 + m20) * s, (m12 + m21) * s, z, (m10 - m01) * s);
+    }
+    if m00 < m11 {
+        let mut s = (((m11 - m22) - m00) + 1.0).sqrt();
+        let y = s * 0.5;
+        s = 0.5 / s;
+        return Quat::from_xyzw((m01 + m10) * s, y, (m21 + m12) * s, (m02 - m20) * s);
+    }
+    let mut s = (((m00 - m11) - m22) + 1.0).sqrt();
+    let x = s * 0.5;
+    s = 0.5 / s;
+    Quat::from_xyzw(x, (m10 + m01) * s, (m20 + m02) * s, (m21 - m12) * s)
+}
+
+#[inline]
+#[must_use]
+pub(crate) fn basis_columns_from_quat(q: Quat) -> Mat3A {
+    let quat = Vec4::from(q);
+    let xyz = Vec3A::from_vec4(quat);
+    let scaled = xyz * (2.0 / quat_length_squared(quat));
+
+    let squares = xyz * scaled;
+    let diagonal = 1.0 - (squares.yzx() + squares.zxy());
+    let products = xyz.xxy() * scaled.yzz();
+    let mixed = (scaled * q.w).zyx();
+    let plus = products + mixed;
+    let minus = products - mixed;
+
+    Mat3A::from_cols(
+        Vec3A::new(diagonal.x, plus.x, minus.y),
+        Vec3A::new(minus.x, diagonal.y, plus.z),
+        Vec3A::new(plus.y, minus.z, diagonal.z),
+    )
+}
+
+#[inline]
+#[must_use]
+pub(crate) fn ue3_quat_axes(q: Quat) -> (Vec3A, Vec3A, Vec3A) {
+    let z2 = q.z + q.z;
+    let y2 = q.y + q.y;
+    let x2x = (q.x + q.x) * q.x;
+    let x2w = (q.x + q.x) * q.w;
+
+    let fwd = Vec3A::new(
+        1.0 - (z2 * q.z + y2 * q.y),
+        z2 * q.w + y2 * q.x,
+        z2 * q.x - y2 * q.w,
+    );
+    let right = Vec3A::new(y2 * q.x - z2 * q.w, 1.0 - (z2 * q.z + x2x), x2w + z2 * q.y);
+    let up = Vec3A::new(y2 * q.w + z2 * q.x, z2 * q.y - x2w, 1.0 - (y2 * q.y + x2x));
+    (fwd, right, up)
+}
+
+#[inline]
+#[must_use]
+pub(crate) fn ue3_quat_rotate(q: Quat, v: Vec3A) -> Vec3A {
+    let qq = (q.y * q.y + q.x * q.x) + q.z * q.z;
+    let d = q.w * q.w - qq;
+    let w2 = q.w + q.w;
+    let dot = (v.x * q.x + v.y * q.y) + v.z * q.z;
+    let t = dot + dot;
+    let cx = v.z * q.y - v.y * q.z;
+    let cy = v.x * q.z - v.z * q.x;
+    let cz = v.y * q.x - v.x * q.y;
+    (Vec3A::new(cx, cy, cz) * w2 + d * v) + t * Vec3A::new(q.x, q.y, q.z)
+}
+
+#[inline]
+#[must_use]
+fn ue3_sin_tab(j: i32) -> f32 {
+    let j = j as f32;
+    let angle = ((j + j) * PI) * (1.0 / 16384.0);
+    f64::from(angle).sin() as f32
+}
+
+#[inline]
+#[must_use]
+fn ue3_rotator_sin(angle: i32) -> f32 {
+    ue3_sin_tab((angle >> 2) & 0x3FFF)
+}
+
+#[inline]
+#[must_use]
+pub(crate) fn dodge_direction(forward: Vec3A) -> Vec3A {
+    let units = forward.y.atan2(forward.x) * (32768.0 / PI);
+    let yaw = round_ties_even(units) as i32;
+    Vec3A::new(
+        ue3_rotator_sin(yaw + QUARTER_TURN),
+        ue3_rotator_sin(yaw),
+        0.0,
+    )
 }
 
 #[inline]
@@ -151,7 +587,17 @@ fn vec3a_sign_3(v: Vec3A) -> Vec3A {
 fn truncate_scaled_velocity(scaled: Vec3A, inv_scale: f32) -> Vec3A {
     const INT_LIMIT: Vec3A = Vec3A::splat(2_147_483_648.0);
     if scaled.abs().cmplt(INT_LIMIT).all() {
-        scaled.trunc() * inv_scale
+        #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+        let rounded = {
+            let [x, y, z, _] = unsafe {
+                let v = transmute::<[f32; 4], __m128>(scaled.extend(0.0).to_array());
+                transmute::<__m128, [f32; 4]>(_mm_cvtepi32_ps(_mm_cvttps_epi32(v)))
+            };
+            Vec3A::new(x, y, z)
+        };
+        #[cfg(not(all(target_arch = "x86_64", target_feature = "sse2")))]
+        let rounded = scaled.trunc();
+        rounded * inv_scale
     } else {
         let values = scaled.to_array();
         Vec3A::new(
@@ -176,74 +622,72 @@ pub(crate) fn quantize_vel_ue3(vec: Vec3A, scale: f32) -> Vec3A {
     let rounded = truncate_scaled_velocity(scaled, inv_scale);
     const OFFSET_CORRECT_FRAC: f32 = 0.1;
     let offset_mag = OFFSET_CORRECT_FRAC * inv_scale;
-    rounded + (vec3a_sign_3(rounded) * offset_mag)
+    let offset = Vec3A::splat(offset_mag).copysign(rounded);
+    rounded + Vec3A::select(rounded.cmpeq(Vec3A::ZERO), Vec3A::ZERO, offset)
+}
+
+const QUAT_COMPONENT_MAX: f32 = ((1 << 18) - 1) as f32;
+
+#[inline]
+fn pack_quat_components(doubled: Vec3A) -> Vec3A {
+    let bounded = Vec3A::select(doubled.cmpgt(Vec3A::ZERO), doubled, Vec3A::ZERO)
+        .min(Vec3A::splat(QUAT_COMPONENT_MAX * 2.0));
+    const INTEGER_BIAS: f32 = 8_388_608.0;
+    let rounded = (bounded + INTEGER_BIAS) - INTEGER_BIAS;
+    let halved = rounded * 0.5 - 0.25;
+    (halved + INTEGER_BIAS) - INTEGER_BIAS
 }
 
 #[inline]
-#[must_use]
-fn game_quat_quantize_component(c: f32) -> f32 {
-    const MAX: i32 = (1 << 18) - 1;
-    let max_f = MAX as f32;
-    let mut v = ((c * std::f32::consts::SQRT_2) * 0.5 + 0.5) * max_f;
-    v = (v + v) + 0.5;
-    let k = ((round_ties_even(v) as i32) >> 1).clamp(0, MAX);
-    let r = k as f32 / max_f - 0.5;
+fn quantize_quat_components(components: Vec3A) -> Vec3A {
+    let v = ((components * SQRT_2) * 0.5 + 0.5) * QUAT_COMPONENT_MAX;
+    let k = pack_quat_components((v + v) + 0.5);
+    let r = k / QUAT_COMPONENT_MAX - 0.5;
     (r + r) * 0.707_106_77
 }
 
 #[inline]
 #[must_use]
 pub(crate) fn game_rb_state_quantize_quat(q_in: Quat) -> Quat {
-    let q = game_quat_normalize_scalar(q_in, 1e-8);
-    let c = [q.x, q.y, q.z, q.w];
-    let a = [c[0].abs(), c[1].abs(), c[2].abs(), c[3].abs()];
+    let q = normalize_quat(q_in, 1e-8);
+    let q = Vec4::from(q);
+    let abs = q.abs();
 
-    let i01 = if a[0] < a[1] { 1 } else { 0 };
-    let i23 = if a[2] < a[3] { 3 } else { 2 };
-    let big = if a[i01] >= a[i23] { i01 } else { i23 };
-    let sign = if c[big] < 0.0 { -1.0 } else { 1.0 };
+    let y_wins = abs.x < abs.y;
+    let w_wins = abs.z < abs.w;
+    let xy = if y_wins { abs.y } else { abs.x };
+    let zw = if w_wins { abs.w } else { abs.z };
+    let (packed, dropped_idx) = if xy >= zw {
+        if y_wins { (q.xzwy(), 1) } else { (q.yzwx(), 0) }
+    } else if w_wins {
+        (q, 3)
+    } else {
+        (q.xywz(), 2)
+    };
 
-    let mut d_input = [0.0; 3];
-    let mut n = 0;
-    for (i, &value) in c.iter().enumerate() {
-        if i != big {
-            d_input[n] = value * sign;
-            n += 1;
-        }
-    }
-
-    let d = [
-        game_quat_quantize_component(d_input[0]),
-        game_quat_quantize_component(d_input[1]),
-        game_quat_quantize_component(d_input[2]),
-    ];
-
-    let rest = ((1.0 - d[0] * d[0]) - d[1] * d[1]) - d[2] * d[2];
-    let dropped = rest.sqrt();
-    let mut o = [0.0; 4];
-    n = 0;
-    for (i, slot) in o.iter_mut().enumerate() {
-        *slot = if i == big {
-            dropped
-        } else {
-            let value = d[n];
-            n += 1;
-            value
-        };
-    }
-
-    game_quat_normalize_scalar(Quat::from_xyzw(o[0], o[1], o[2], o[3]), 1e-8)
+    let sign = if packed.w < 0.0 { -1.0 } else { 1.0 };
+    let d = quantize_quat_components(Vec3A::from_vec4(packed) * sign);
+    let sq = d * d;
+    let rest = ((1.0 - sq.x) - sq.y) - sq.z;
+    let decoded = d.extend(rest.sqrt());
+    let rotation = match dropped_idx {
+        0 => decoded.wxyz(),
+        1 => decoded.xwyz(),
+        2 => decoded.xywz(),
+        _ => decoded,
+    };
+    normalize_quat(Quat::from_vec4(rotation), 1e-8)
 }
 
 #[inline]
 #[must_use]
-pub(crate) fn dodge_direction(forward: Vec3A) -> Vec3A {
-    let horizontal = Vec3A::new(forward.x, forward.y, 0.0).normalize_or_zero();
-    if horizontal == Vec3A::ZERO {
-        let (sin, cos) = forward.y.atan2(forward.x).sin_cos();
-        return Vec3A::new(cos, sin, 0.0);
+pub(crate) fn limit_length(vel: Vec3A, max: f32) -> Vec3A {
+    let len_sq = vel.length_squared();
+    if max * max < len_sq {
+        (vel * (1.0 / len_sq.sqrt())) * max
+    } else {
+        vel
     }
-    horizontal
 }
 
 #[inline]
@@ -261,36 +705,218 @@ pub(crate) fn limit_vels(lin_vel: &mut Vec3A, ang_vel: &mut Vec3A) {
     }
 }
 
+#[inline(always)]
+fn step_cosine(phase: f32) -> f32 {
+    if phase.abs() < f32::from_bits(0x3900_0000) {
+        1.0
+    } else {
+        ucrt_cosf_all(phase)
+    }
+}
+
+#[inline(always)]
+fn step_rotation_factors(angle: f32, dt: f32) -> (f32, f32) {
+    let cos_phase = (angle * dt) * 0.5;
+    let magnitude = cos_phase.abs();
+
+    if angle < 0.001 {
+        let series = dt * 0.5 - (((dt * dt) * dt) * 0.020_833_334 * angle) * angle;
+        return (series, step_cosine(cos_phase));
+    }
+
+    if (f32::MIN_POSITIVE..=FRAC_PI_4).contains(&magnitude) {
+        let (sin, cos) = reduced_sin_cosf(cos_phase);
+        (sin / angle, cos)
+    } else {
+        (
+            ucrt_sinf_all((angle * 0.5) * dt) / angle,
+            ucrt_cosf_all(cos_phase),
+        )
+    }
+}
+
+#[inline(always)]
+fn integrate_orientation_impl(basis: &mut Mat3A, o: Quat, ang_vel_world: Vec3A, dt: f32) -> Quat {
+    let angle_sq = (ang_vel_world.x * ang_vel_world.x + ang_vel_world.y * ang_vel_world.y)
+        + ang_vel_world.z * ang_vel_world.z;
+    let mut angle = angle_sq.sqrt();
+    if angle * dt > ANGULAR_MOTION_THRESHOLD {
+        angle = ANGULAR_MOTION_THRESHOLD / dt;
+    }
+
+    let (f, c) = step_rotation_factors(angle, dt);
+    let a = ang_vel_world * f;
+    let o_xyz = Vec3A::new(o.x, o.y, o.z);
+    let term0 = a * o.w + o_xyz * c;
+    let term1 = a.yzx() * o_xyz.zxy();
+    let term2 = a.zxy() * o_xyz.yzx();
+    let xyz = (term0 + term1) - term2;
+    let p = Quat::from_xyzw(
+        xyz.x,
+        xyz.y,
+        xyz.z,
+        ((c * o.w - a.x * o.x) - a.y * o.y) - a.z * o.z,
+    );
+    let rot = normalize_quat(p, -1.0);
+    *basis = basis_columns_from_quat(rot);
+    rot
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "fma")]
+fn integrate_orientation_fma(
+    basis: &mut Mat3A,
+    source: Quat,
+    ang_vel_world: Vec3A,
+    dt: f32,
+) -> Quat {
+    integrate_orientation_impl(basis, source, ang_vel_world, dt)
+}
+
 #[inline]
 pub(crate) fn integrate_orientation(
     rot_mat: &mut Mat3A,
     q_mirror: &mut Quat,
     ang_vel_world: Vec3A,
 ) {
-    let mut angle = ang_vel_world.length_squared().sqrt();
-    if angle * TICK_TIME > ANGULAR_MOTION_THRESHOLD {
-        angle = ANGULAR_MOTION_THRESHOLD / TICK_TIME;
+    let source = quat_from_basis_columns(rot_mat.x_axis, rot_mat.y_axis, rot_mat.z_axis);
+    #[cfg(target_arch = "x86_64")]
+    if is_x86_feature_detected!("fma") {
+        *q_mirror = unsafe { integrate_orientation_fma(rot_mat, source, ang_vel_world, TICK_TIME) };
+        return;
     }
-    let (sin_half, cos_half) = ((angle * TICK_TIME) * 0.5).sin_cos();
-    let f = if angle < 0.001 {
-        TICK_TIME * 0.5 - (((TICK_TIME * TICK_TIME) * TICK_TIME) * 0.020_833_334 * angle) * angle
-    } else {
-        sin_half / angle
+    *q_mirror = integrate_orientation_impl(rot_mat, source, ang_vel_world, TICK_TIME);
+}
+
+#[inline]
+fn three_wheel_position_seed(pos_bt: Vec3A) -> f32 {
+    let p = pos_bt * BT_TO_UU;
+    let round = |v: f32| (v * THREE_WHEEL_SEED_SCALE + 0.5).floor() * THREE_WHEEL_SEED_INV_SCALE;
+    round(p.x).abs().max(round(p.y).abs()).max(round(p.z).abs())
+}
+
+#[inline]
+fn three_wheel_seeded_torque(
+    pos_bt: Vec3A,
+    axes: (Vec3A, Vec3A, Vec3A),
+    [pitch, yaw, roll]: [(f32, f32); 3],
+) -> Option<Vec3A> {
+    let seed = three_wheel_position_seed(pos_bt);
+    let pitch_torque = ucrt_sinf_all(seed * pitch.0) * pitch.1;
+    let yaw_torque = ucrt_sinf_all(seed * yaw.0) * yaw.1;
+    let roll_torque = ucrt_sinf_all(seed * roll.0) * roll.1;
+    let (forward, right, up) = axes;
+    let torque = (up * yaw_torque + right * pitch_torque) + forward * roll_torque;
+    let significant = torque.x.abs() >= THREE_WHEEL_MIN_TORQUE
+        || torque.y.abs() >= THREE_WHEEL_MIN_TORQUE
+        || torque.z.abs() >= THREE_WHEEL_MIN_TORQUE;
+    significant.then_some(torque)
+}
+
+#[inline]
+pub(crate) fn three_wheel_jump_torque_delta(
+    pos_bt: Vec3A,
+    tick_start_basis: Mat3A,
+    inv_inertia_local: Vec3A,
+    axes: (Vec3A, Vec3A, Vec3A),
+) -> Vec3A {
+    let Some(torque) = three_wheel_seeded_torque(pos_bt, axes, THREE_WHEEL_JUMP_TORQUE) else {
+        return Vec3A::ZERO;
     };
-    let rotation = Quat::from_xyzw(
-        ang_vel_world.x * f,
-        ang_vel_world.y * f,
-        ang_vel_world.z * f,
-        cos_half,
+    torque_delta(tick_start_basis, inv_inertia_local, torque)
+}
+
+#[inline]
+pub(crate) fn three_wheel_air_torque(pos_bt: Vec3A, axes: (Vec3A, Vec3A, Vec3A)) -> Vec3A {
+    three_wheel_seeded_torque(pos_bt, axes, THREE_WHEEL_BOOST_AIR_TORQUE).unwrap_or(Vec3A::ZERO)
+}
+
+#[inline]
+#[must_use]
+pub(crate) fn auto_flip_delta(
+    tick_start_basis: Mat3A,
+    inv_inertia_local: Vec3A,
+    forward: Vec3A,
+    scale: f32,
+) -> Vec3A {
+    let torque = Vec3A::new(
+        (forward.x * car_consts::autoflip::ANG_VEL_DELTA) * scale,
+        (forward.y * car_consts::autoflip::ANG_VEL_DELTA) * scale,
+        (forward.z * car_consts::autoflip::ANG_VEL_DELTA) * scale,
     );
-    let o = quat_from_basis(rot_mat.x_axis, rot_mat.y_axis, rot_mat.z_axis);
-    *q_mirror = game_quat_normalize_scalar(rotation * o, -1.0);
-    *rot_mat = Mat3A::from_quat(*q_mirror);
+    torque_delta(tick_start_basis, inv_inertia_local, torque)
+}
+
+#[inline]
+#[must_use]
+pub(crate) fn air_control_ang_delta(
+    inv_inertia_world: Mat3A,
+    axes: (Vec3A, Vec3A, Vec3A),
+    ang_vel: Vec3A,
+    inputs: Vec3A,
+    pitch_scale: f32,
+    lead_torque: Vec3A,
+    deferred_torque: Vec3A,
+) -> Vec3A {
+    let (forward, right, up) = axes;
+    let pitch_input = inputs.x * pitch_scale;
+    let pitch_torque = (car_consts::air_control::TORQUE.x * -pitch_input) * ROTATOR_TO_RAD;
+    let yaw_torque = (car_consts::air_control::TORQUE.y * inputs.y) * ROTATOR_TO_RAD;
+    let roll_torque = (-car_consts::air_control::TORQUE.z * inputs.z) * ROTATOR_TO_RAD;
+
+    let control = (((right * pitch_torque + Vec3A::ZERO) + up * yaw_torque)
+        + forward * roll_torque)
+        * TORQUE_UNIT_SCALE;
+
+    let damping_rad = car_consts::air_control::DAMPING * ROTATOR_TO_RAD;
+    let pitch_damp = (1.0 - pitch_input.abs()) * (right.dot(ang_vel) * damping_rad.x);
+    let yaw_damp = (1.0 - inputs.y.abs()) * (up.dot(ang_vel) * damping_rad.y);
+    let roll_damp = forward.dot(ang_vel) * damping_rad.z;
+
+    let damping = (((Vec3A::ZERO - right * pitch_damp) - up * yaw_damp) - forward * roll_damp)
+        * TORQUE_UNIT_SCALE;
+
+    let gate = Vec3A::splat(AIR_TORQUE_GATE);
+    let apply_control = control.abs().cmpge(gate).any();
+    let apply_damping = damping.abs().cmpge(gate).any();
+    let apply_lead = lead_torque != Vec3A::ZERO;
+    let apply_deferred = deferred_torque != Vec3A::ZERO;
+
+    if !apply_lead && !apply_control && !apply_damping && !apply_deferred {
+        return Vec3A::ZERO;
+    }
+
+    let inertia = world_inertia_columns(inv_inertia_world);
+    let mut torque = Vec3A::ZERO;
+    if apply_lead {
+        torque += inertia * lead_torque;
+    }
+    if apply_control {
+        torque += inertia * control;
+    }
+    if apply_damping {
+        torque += inertia * damping;
+    }
+    if apply_deferred {
+        torque += inertia * deferred_torque;
+    }
+    inv_inertia_world * torque * TICK_TIME
+}
+
+#[inline]
+#[must_use]
+pub(crate) fn world_torque_ang_delta(inv_inertia_world: Mat3A, torque: Vec3A) -> Vec3A {
+    if torque == Vec3A::ZERO {
+        return Vec3A::ZERO;
+    }
+    let inertia = world_inertia_columns(inv_inertia_world);
+    let torque_bt = inertia * torque;
+    inv_inertia_world * torque_bt * TICK_TIME
 }
 
 /// Pure-Rust mirror of a single airborne RocketSim car with no wheel or world contacts.
 ///
-/// Stores `pos_bt` and `lin_vel_bt` in Bullet meters so multi-tick rollouts preserve every bit of
+/// Stores `pos_bt` and `lin_vel` in Bullet meters so multi-tick rollouts preserve every bit of
 /// IEEE-754 rounding from `Arena::step_tick()`.
 #[derive(Clone, Copy)]
 pub(crate) struct FreeAirCar {
@@ -299,7 +925,12 @@ pub(crate) struct FreeAirCar {
     ang_vel: Vec3A,
     rot_mat: Mat3A,
     world_quat: Quat,
+    inv_inertia_local: Vec3A,
+    inv_inertia_world: Mat3A,
     dodge_deadzone: f32,
+    three_wheels: bool,
+    flip_clock_started: bool,
+    boost_amount: f32,
     pub(crate) state: CarState,
 }
 
@@ -321,81 +952,130 @@ impl FreeAirCar {
     #[inline]
     #[must_use]
     pub(crate) fn new(state: CarState, config: CarBodyConfig) -> Self {
-        let pos_bt = state.phys.pos * UU_TO_BT;
-        let lin_vel = state.phys.vel * UU_TO_BT;
+        let flip_clock_started = state.flip_time > 0.0 || state.is_flipping || state.has_flipped;
+        Self::with_flip_clock_started(state, config, flip_clock_started)
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) fn with_flip_clock_started(
+        mut state: CarState,
+        config: CarBodyConfig,
+        flip_clock_started: bool,
+    ) -> Self {
+        let pos_bt = uu_to_bt_round_trip_vec(state.phys.pos);
+        let lin_vel = uu_to_bt_round_trip_vec(state.phys.vel);
+        state.phys.pos = pos_bt * BT_TO_UU;
+        state.phys.vel = lin_vel * BT_TO_UU;
         let ang_vel = state.phys.ang_vel;
         let rot_mat = state.phys.rot_mat;
-        let world_quat = quat_from_basis(rot_mat.x_axis, rot_mat.y_axis, rot_mat.z_axis);
+        let world_quat =
+            bullet_quat_from_basis_columns(rot_mat.x_axis, rot_mat.y_axis, rot_mat.z_axis);
+        let (inv_inertia_local, _) = car_box_geometry(config);
+        let inv_inertia_world = world_inverse_inertia(rot_mat, inv_inertia_local);
+        let flip_clock_started = flip_clock_started || state.is_flipping || state.has_flipped;
+        let boost_amount = state.boost / 100.0;
         Self {
             pos_bt,
             lin_vel,
             ang_vel,
             rot_mat,
             world_quat,
-            dodge_deadzone: config.dodge_deadzone,
+            inv_inertia_local,
+            inv_inertia_world,
+            dodge_deadzone: config.dodge_deadzone(),
+            three_wheels: config.three_wheels(),
+            flip_clock_started,
+            boost_amount,
             state,
         }
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) const fn flip_clock_started(&self) -> bool {
+        self.flip_clock_started
     }
 
     /// Advances the airborne car by one 120 Hz tick with Soccar default mutators (`boost_pads_enabled = false`,
     /// `unlimited_flips = false`, `unlimited_double_jumps = false`, `recharge_boost_enabled = false`).
     #[inline]
     pub(crate) fn step_tick(&mut self, controls: CarControls) {
-        use car_consts::{air_control, boost, drive, flip, jump, supersonic};
+        use car_consts::{boost, drive, flip, jump, supersonic};
 
         const MASS: f32 = car_consts::MASS_BT;
         const INV_MASS: f32 = 1.0 / MASS;
+        const BOOST_COST: f32 = (boost::USED_PER_SECOND / 100.0) * TICK_TIME;
+        const GRAVITY_FORCE: Vec3A = Vec3A::new(0.0, 0.0, (GRAVITY_Z * UU_TO_BT) * MASS);
         const START_SPEED_SQ: f32 = supersonic::START_SPEED * supersonic::START_SPEED;
         const MAINTAIN_MIN_SPEED_SQ: f32 =
             supersonic::MAINTAIN_MIN_SPEED * supersonic::MAINTAIN_MIN_SPEED;
 
-        self.state.controls = controls.clamp();
+        self.state.controls = controls;
 
-        // 1. Limit velocities, then quantize physics state.
-        limit_vels(&mut self.lin_vel, &mut self.ang_vel);
-        self.pos_bt = quantize_pos_ue3(self.pos_bt * BT_TO_UU) * UU_TO_BT;
-        self.lin_vel = quantize_vel_ue3(self.lin_vel * BT_TO_UU, quantize::VEL_SCALE) * UU_TO_BT;
-        self.ang_vel = quantize_vel_ue3(self.ang_vel, quantize::ANG_VEL_SCALE);
-        let q = game_rb_state_quantize_quat(quat_from_basis(
+        // 1. `prepare_tick_start`: limit in UU, quantize pose/velocities, then reproject speeds.
+        let tick_start_basis = self.rot_mat;
+        let snapped_pos = quantize_pos_ue3(self.pos_bt * BT_TO_UU);
+        let capped_vel_uu = limit_length(self.lin_vel * BT_TO_UU, car_consts::MAX_SPEED);
+        let capped_ang_vel = limit_length(self.ang_vel, car_consts::MAX_ANG_SPEED);
+        self.pos_bt = snapped_pos * UU_TO_BT;
+        let tick_start_vel = quantize_vel_ue3(capped_vel_uu, quantize::VEL_SCALE);
+        self.lin_vel = tick_start_vel * UU_TO_BT;
+        self.ang_vel = quantize_vel_ue3(capped_ang_vel, quantize::ANG_VEL_SCALE);
+        let q = game_rb_state_quantize_quat(quat_from_basis_columns(
             self.rot_mat.x_axis,
             self.rot_mat.y_axis,
             self.rot_mat.z_axis,
         ));
         self.world_quat = q;
-        self.rot_mat = Mat3A::from_quat(q);
+        self.rot_mat = basis_columns_from_quat(q);
         self.state.phys.rot_mat = self.rot_mat;
         self.state.phys.vel = self.lin_vel * BT_TO_UU;
         self.state.phys.ang_vel = self.ang_vel;
+        if !self.state.is_auto_flipping {
+            self.lin_vel = limit_length(self.lin_vel, car_consts::MAX_SPEED * UU_TO_BT);
+            self.ang_vel = limit_length(self.ang_vel, car_consts::MAX_ANG_SPEED);
+        }
+
+        let quantized_drive_vel = |vel_bt: Vec3A| -> Vec3A {
+            if vel_bt == tick_start_vel * UU_TO_BT {
+                tick_start_vel
+            } else {
+                quantize_vel_ue3(vel_bt * BT_TO_UU, quantize::VEL_SCALE)
+            }
+        };
 
         // 2. Flip Z-damping prepass.
         if self.state.is_flipping
             && (flip::Z_DAMP_START..=flip::TORQUE_TIME).contains(&self.state.flip_time)
             && (self.lin_vel.z < 0.0 || self.state.flip_time < flip::Z_DAMP_END)
         {
-            self.lin_vel.z *= 1.0 - flip::Z_DAMP_120;
+            let vel_uu = quantized_drive_vel(self.lin_vel);
+            let dv_uu = (-vel_uu.z) * flip::Z_DAMP_120;
+            if dv_uu.abs() >= flip::Z_DAMP_MIN_SPEED {
+                let impulse = (dv_uu * UU_TO_BT) * (1.0 / INV_MASS);
+                self.lin_vel.z += impulse * INV_MASS;
+            }
         }
 
         // 3. Pre-tick update (0 wheel contacts, no world contact normal).
-        let mut accum_lin_vel = Vec3A::ZERO;
+        let mut linear_force = Vec3A::ZERO;
         let mut accum_ang_vel = Vec3A::ZERO;
 
         let quant_throttle = quantize_axis_input(self.state.controls.throttle);
-        let forward_speed_uu = self.lin_vel.dot(self.rot_mat.x_axis) * BT_TO_UU;
+        let tick_forward = ue3_quat_rotate(self.world_quat, Vec3A::X);
+        let axes = ue3_quat_axes(self.world_quat);
+        let (forward_dir, right_dir, up_dir) = axes;
+
+        let vel_uu = quantized_drive_vel(self.lin_vel);
+        let forward_speed_uu = tick_forward.dot(vel_uu);
         let jump_pressed = self.state.controls.jump && !self.state.prev_controls().jump;
-
-        // `update_wheels`: handbrake smoothing only (no wheel contact / sticky gate).
-        let handbrake_delta = if self.state.controls.handbrake {
-            drive::POWERSLIDE_RISE_RATE
-        } else {
-            -drive::POWERSLIDE_FALL_RATE
-        } * TICK_TIME;
-        self.state.handbrake_val = (self.state.handbrake_val + handbrake_delta).clamp(0.0, 1.0);
-
-        let was_is_jumping = self.state.is_jumping;
+        let auto_flip_takes_press =
+            jump_pressed && !self.state.is_flipping && self.state.is_auto_flipping;
+        let jump_press = jump_pressed && !auto_flip_takes_press;
 
         // `update_jump` (is_on_ground == false).
-        let axes_m = Mat3A::from_quat(self.world_quat);
-        let (forward_dir, right_dir, up_dir) = (axes_m.x_axis, axes_m.y_axis, axes_m.z_axis);
+        let was_is_jumping = self.state.is_jumping;
         self.state.jump_ticks += 1;
         if self.state.is_jumping {
             if !self.state.controls.jump {
@@ -409,15 +1089,24 @@ impl FreeAirCar {
                 self.state.jump_ticks = 1;
             }
         }
-        if self.state.is_jumping {
+        let jump_force = if self.state.is_jumping {
             if self.state.jump_ticks == 1 {
+                if self.three_wheels {
+                    self.ang_vel += three_wheel_jump_torque_delta(
+                        self.pos_bt,
+                        tick_start_basis,
+                        self.inv_inertia_local,
+                        axes,
+                    );
+                }
                 let jump_impulse = (up_dir * (jump::IMMEDIATE_FORCE * MASS)) * UU_TO_BT;
                 self.lin_vel += jump_impulse * INV_MASS;
                 limit_vels(&mut self.lin_vel, &mut self.ang_vel);
             }
-            let jump_force = (up_dir * (jump::ACCEL * MASS)) * UU_TO_BT;
-            accum_lin_vel += (jump_force * INV_MASS) * TICK_TIME;
-        }
+            (up_dir * (jump::ACCEL * MASS)) * UU_TO_BT
+        } else {
+            Vec3A::ZERO
+        };
 
         // `update_auto_flip` (world_contact_normal == None).
         if self.state.is_auto_flipping {
@@ -425,10 +1114,12 @@ impl FreeAirCar {
                 self.state.is_auto_flipping = false;
                 self.state.auto_flip_timer = 0.0;
             } else {
-                self.ang_vel += self.state.phys.rot_mat.x_axis
-                    * car_consts::autoflip::ANG_VEL_DELTA
-                    * self.state.auto_flip_torque_scale;
-                limit_vels(&mut self.lin_vel, &mut self.ang_vel);
+                self.ang_vel += auto_flip_delta(
+                    tick_start_basis,
+                    self.inv_inertia_local,
+                    forward_dir,
+                    self.state.auto_flip_torque_scale,
+                );
                 self.state.auto_flip_timer -= TICK_TIME;
             }
         }
@@ -443,7 +1134,7 @@ impl FreeAirCar {
         } else {
             self.state.air_time_since_jump = 0.0;
         }
-        if jump_pressed && self.state.air_time_since_jump < jump::DOUBLEJUMP_MAX_DELAY {
+        if jump_press && self.state.air_time_since_jump < jump::DOUBLEJUMP_MAX_DELAY {
             const PYR_SCALE: Vec3A = Vec3A::new(-1.0, 1.0, 1.0);
             let dodge_input = quantize_axis_inputs(self.state.controls.pyr() * PYR_SCALE);
             let input_magnitude = dodge_input.x.abs() + dodge_input.y.abs() + dodge_input.z.abs();
@@ -455,6 +1146,7 @@ impl FreeAirCar {
                 self.state.has_jumped = true;
                 if is_flip_input {
                     self.state.flip_time = 0.0;
+                    self.flip_clock_started = true;
                     self.state.has_flipped = true;
                     self.state.is_flipping = true;
 
@@ -470,8 +1162,8 @@ impl FreeAirCar {
                         Vec3A::ZERO,
                         dodge_dir,
                     );
+                    self.state.flip_rel_torque = Vec3A::new(-dodge_dir.y, dodge_dir.x, 0.0);
                     if deadzone_dodge_dir.length_squared() > f32::EPSILON * f32::EPSILON {
-                        self.state.flip_rel_torque = Vec3A::new(-dodge_dir.y, dodge_dir.x, 0.0);
                         let should_dodge_backwards = if forward_speed_uu.abs() < 100.0 {
                             deadzone_dodge_dir.x.is_sign_negative()
                         } else {
@@ -508,6 +1200,14 @@ impl FreeAirCar {
                         limit_vels(&mut self.lin_vel, &mut self.ang_vel);
                     }
                 } else {
+                    if self.three_wheels {
+                        self.ang_vel += three_wheel_jump_torque_delta(
+                            self.pos_bt,
+                            tick_start_basis,
+                            self.inv_inertia_local,
+                            axes,
+                        );
+                    }
                     let jump_impulse = (up_dir * (jump::IMMEDIATE_FORCE * MASS)) * UU_TO_BT;
                     self.lin_vel += jump_impulse * INV_MASS;
                     limit_vels(&mut self.lin_vel, &mut self.ang_vel);
@@ -528,8 +1228,23 @@ impl FreeAirCar {
             self.state.flip_time += TICK_TIME;
         }
 
-        // `update_air_torque` (allow_dodge = true, allow_air = true).
-        if self.state.is_flipping && self.state.flip_rel_torque != Vec3A::ZERO {
+        // `update_wheel_controls`: handbrake smoothing only.
+        let handbrake_delta = if self.state.controls.handbrake {
+            drive::POWERSLIDE_RISE_RATE
+        } else {
+            -drive::POWERSLIDE_FALL_RATE
+        } * TICK_TIME;
+        self.state.handbrake_val = (self.state.handbrake_val + handbrake_delta).clamp(0.0, 1.0);
+
+        // `update_air_torque` (allow_dodge = true, allow_air = true, world_contact_normal = None).
+        let lead_torque = if self.three_wheels && self.state.is_boosting {
+            three_wheel_air_torque(self.pos_bt, axes)
+        } else {
+            Vec3A::ZERO
+        };
+        let flip_world_torque = if self.state.is_flipping
+            && self.state.flip_rel_torque != Vec3A::ZERO
+        {
             let rel_dodge_torque = self.state.flip_rel_torque;
             let mut pitch_scale = 1.0;
             if rel_dodge_torque.y != 0.0
@@ -548,39 +1263,26 @@ impl FreeAirCar {
                 0.0,
             ));
             dodge_torque.y *= pitch_scale;
-            dodge_torque *= TICK_TIME;
-            let world_torque = Vec3A::new(
-                (dodge_torque.y * right_dir.x + dodge_torque.x * forward_dir.x)
-                    + dodge_torque.z * up_dir.x,
-                (dodge_torque.y * right_dir.y + dodge_torque.x * forward_dir.y)
-                    + dodge_torque.z * up_dir.y,
-                (dodge_torque.y * right_dir.z + dodge_torque.x * forward_dir.z)
-                    + dodge_torque.z * up_dir.z,
-            );
-            accum_ang_vel += world_torque;
-        }
-
-        let inputs = quantize_axis_inputs(self.state.controls.pyr());
-        let mut pitch_torque_scale = 1.0;
-        if inputs != Vec3A::ZERO
-            && (prev_is_flipping
-                || self.state.is_flipping
-                || prev_flip_time < flip::PITCHLOCK_EXTRA_TIME)
-        {
-            pitch_torque_scale = 0.0;
-        }
-        let dirs = Mat3A::from_cols(-right_dir, up_dir, -forward_dir);
-        let scaled_inputs = inputs * Vec3A::new(pitch_torque_scale, 1.0, 1.0);
-        let torque = if inputs != Vec3A::ZERO {
-            dirs * (scaled_inputs * air_control::TORQUE)
+            (dodge_torque.y * right_dir + dodge_torque.x * forward_dir) + dodge_torque.z * up_dir
         } else {
             Vec3A::ZERO
         };
-        let retain = (Vec3A::ONE - scaled_inputs.abs()).with_z(1.0);
-        let damping = dirs
-            * (dirs.transpose_mul_vec3a(self.state.phys.ang_vel) * air_control::DAMPING * retain);
-        let rb_torque = (torque - damping) * air_control::TORQUE_APPLY_SCALE * TICK_TIME;
-        accum_ang_vel += rb_torque;
+
+        let inputs = quantize_axis_inputs(self.state.controls.pyr());
+        let pitch_locked = prev_is_flipping
+            || self.state.is_flipping
+            || ((self.state.has_flipped || self.flip_clock_started)
+                && prev_flip_time < flip::PITCHLOCK_EXTRA_TIME);
+        let pitch_torque_scale = if pitch_locked { 0.0 } else { 1.0 };
+        accum_ang_vel += air_control_ang_delta(
+            self.inv_inertia_world,
+            axes,
+            self.state.phys.ang_vel,
+            inputs,
+            pitch_torque_scale,
+            lead_torque,
+            flip_world_torque,
+        );
 
         let throttle_scale = if self.state.is_boosting {
             1.0
@@ -588,16 +1290,15 @@ impl FreeAirCar {
             quant_throttle
         };
         if throttle_scale != 0.0 {
-            let force =
+            linear_force +=
                 ((forward_dir * (drive::THROTTLE_AIR_ACCEL * MASS)) * throttle_scale) * UU_TO_BT;
-            accum_lin_vel += (force * INV_MASS) * TICK_TIME;
         }
 
         // `update_boost` (`recharge_boost_enabled == false`).
         let mut apply_boost = false;
         if self.state.is_boosting {
-            let cost = boost::USED_PER_SECOND * TICK_TIME;
-            self.state.boost = (self.state.boost - cost).max(0.0);
+            self.boost_amount = (self.boost_amount - BOOST_COST).max(0.0);
+            self.state.boost = self.boost_amount * 100.0;
             let depleted = self.state.boost == 0.0;
             let latch_expired =
                 !self.state.controls.boost && self.state.boosting_time >= boost::MIN_TIME;
@@ -622,22 +1323,37 @@ impl FreeAirCar {
             self.state.time_since_boosted += TICK_TIME;
         }
         if apply_boost {
-            let boost_dir = self.world_quat * Vec3A::X;
-            let force = (boost_dir * (boost::ACCEL_GROUND * MASS)) * UU_TO_BT;
-            accum_lin_vel += (force * INV_MASS) * TICK_TIME;
+            linear_force += (tick_forward * (boost::ACCEL_GROUND * MASS)) * UU_TO_BT;
         }
-        self.state.boost = self.state.boost.clamp(0.0, boost::MAX);
+        if self.state.boost < 0.0 || self.state.boost > boost::MAX {
+            self.boost_amount = self.state.boost.clamp(0.0, boost::MAX) / 100.0;
+            self.state.boost = self.boost_amount * 100.0;
+            if self.state.boost > boost::MAX {
+                self.state.boost = boost::MAX;
+            }
+        }
 
-        // 4. Bullet world step (0 contacts, linear_damping == 0.0).
-        accum_lin_vel += GRAVITY_BT * TICK_TIME;
+        let total_force = (linear_force + jump_force) + GRAVITY_FORCE;
+        let accum_lin_vel = if total_force != Vec3A::ZERO {
+            (total_force * INV_MASS) * TICK_TIME
+        } else {
+            Vec3A::ZERO
+        };
+        if self.state.is_auto_flipping {
+            self.ang_vel = limit_length(self.ang_vel, car_consts::MAX_ANG_SPEED);
+        }
+
+        // 4. Bullet world step (0 contacts, linear_damping == 0.0, gravity already in total_force).
         self.lin_vel += accum_lin_vel;
         self.ang_vel += accum_ang_vel;
         self.pos_bt += self.lin_vel * TICK_TIME;
         integrate_orientation(&mut self.rot_mat, &mut self.world_quat, self.ang_vel);
+        self.inv_inertia_world = world_inverse_inertia(self.rot_mat, self.inv_inertia_local);
 
         // 5. Post-tick update + finish_physics_tick.
         self.state.phys.rot_mat = self.rot_mat;
-        let speed_squared = (self.lin_vel * BT_TO_UU).length_squared();
+        let vel_uu = self.lin_vel * BT_TO_UU;
+        let speed_squared = vel_uu.length_squared();
         if self.state.is_supersonic {
             if speed_squared >= START_SPEED_SQ {
                 self.state.supersonic_grace_timer = 0.0;
@@ -661,7 +1377,7 @@ impl FreeAirCar {
         self.state.bump_cooldown_timer = (self.state.bump_cooldown_timer - TICK_TIME).max(0.0);
         self.state.set_prev_controls(self.state.controls);
         self.state.phys.pos = self.pos_bt * BT_TO_UU;
-        self.state.phys.vel = self.lin_vel * BT_TO_UU;
+        self.state.phys.vel = vel_uu;
         self.state.phys.ang_vel = self.ang_vel;
     }
 }
@@ -690,43 +1406,37 @@ pub(crate) fn in_free_air_oriented(p: Vec3A, rot: Mat3A, config: &CarBodyConfig)
     let rx = rot.x_axis.z;
     let ry = rot.y_axis.z;
     let rz = rot.z_axis.z;
-    let half = config.hitbox_size * 0.5;
-    let off = config.hitbox_pos_offset;
+    let half = config.hitbox_size() * 0.5;
+    let off = config.hitbox_pos_offset();
     let hb_cz = p.z + rx * off.x + rz * off.z;
     let hb_hz = rx.abs() * half.x + ry.abs() * half.y + rz.abs() * half.z;
     let hb_min_z = hb_cz - hb_hz;
     let hb_max_z = hb_cz + hb_hz;
 
-    let ray_len = config
-        .front_wheels
+    let front_wheels = config.front_wheels();
+    let back_wheels = config.back_wheels();
+    let ray_len = front_wheels
         .suspension_rest_length
-        .max(config.back_wheels.suspension_rest_length)
-        + config
-            .front_wheels
-            .wheel_radius
-            .max(config.back_wheels.wheel_radius);
-    let wx_max = config
-        .front_wheels
+        .max(back_wheels.suspension_rest_length)
+        + front_wheels.wheel_radius.max(back_wheels.wheel_radius);
+    let wx_max = front_wheels
         .connection_point_offset
         .x
         .abs()
-        .max(config.back_wheels.connection_point_offset.x.abs());
-    let wy_max = config
-        .front_wheels
+        .max(back_wheels.connection_point_offset.x.abs());
+    let wy_max = front_wheels
         .connection_point_offset
         .y
         .abs()
-        .max(config.back_wheels.connection_point_offset.y.abs());
-    let wz_hi = config
-        .front_wheels
+        .max(back_wheels.connection_point_offset.y.abs());
+    let wz_hi = front_wheels
         .connection_point_offset
         .z
-        .max(config.back_wheels.connection_point_offset.z);
-    let wz_lo = config
-        .front_wheels
+        .max(back_wheels.connection_point_offset.z);
+    let wz_lo = front_wheels
         .connection_point_offset
         .z
-        .min(config.back_wheels.connection_point_offset.z)
+        .min(back_wheels.connection_point_offset.z)
         - ray_len;
     let w_xy = rx.abs() * wx_max + ry.abs() * wy_max;
     let w_z0 = rz * wz_hi;
@@ -1261,6 +1971,9 @@ mod tests {
                 st.is_flipping = st.has_flipped && rng.bool(0.7);
                 st.flip_time = if st.is_flipping {
                     rng.f32(0.0, 0.70)
+                } else if !st.has_flipped && rng.bool(0.35) {
+                    // Explicitly cover RocketSim 0.4.0's unstarted flip clock (`flip_time == 0.0`).
+                    0.0
                 } else {
                     rng.f32(0.0, 1.5)
                 };
@@ -1312,7 +2025,7 @@ mod tests {
 
                 arena.clear_persistent_manifolds();
                 arena.reset_car_transient_contacts(0);
-                arena.set_car_state_full(0, st);
+                arena.seed_car_state(0, st);
                 arena.refresh_car_sticky_gate(0);
                 let mut fast = FreeAirCar::new(st, hb.config());
 
@@ -1334,5 +2047,92 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn free_air_car_unstarted_flip_clock_keeps_pitch_unlocked_bit_exact() {
+        let mut cfg = ArenaConfig::new(GameMode::TheVoid);
+        cfg.mem_weight_mode = ArenaMemWeightMode::Light;
+        cfg.mutators.boost_pads_enabled = false;
+        cfg.custom_boost_pads = Some(vec![BoostPadConfig {
+            pos: Vec3A::new(0.0, 0.0, -10_000.0),
+            is_big: false,
+        }]);
+        let mut arena = Arena::new_with_config(cfg);
+        arena.add_car(Team::Blue, Hitbox::Octane.config());
+        let mut b = BallState::default();
+        b.phys.pos = Vec3A::new(5200.0, 5600.0, 1800.0);
+        arena.set_ball_state(b);
+        arena.sleep_ball();
+
+        let mut st = CarState::DEFAULT;
+        st.set_contact_flags(false, [false; 4]);
+        st.phys.pos = Vec3A::new(0.0, 0.0, 800.0);
+        st.phys.vel = Vec3A::new(500.0, 0.0, 200.0);
+        st.phys.rot_mat = Mat3A::IDENTITY;
+        st.phys.ang_vel = Vec3A::ZERO;
+        st.has_jumped = true;
+        st.is_jumping = false;
+        st.has_flipped = false;
+        st.is_flipping = false;
+        st.flip_time = 0.0;
+
+        arena.clear_persistent_manifolds();
+        arena.reset_car_transient_contacts(0);
+        arena.seed_car_state(0, st);
+        arena.refresh_car_sticky_gate(0);
+        let mut fast = FreeAirCar::new(st, Hitbox::Octane.config());
+        assert!(!fast.flip_clock_started());
+
+        let pitch_ctrl = CarControls {
+            pitch: 1.0,
+            ..CarControls::default()
+        };
+        for tick in 0..35 {
+            arena.set_car_controls(0, pitch_ctrl);
+            arena.step_tick();
+            fast.step_tick(pitch_ctrl);
+            assert_car_bit_exact(&fast.state, arena.get_car_state(0), 9001, tick);
+            assert!(
+                !fast.flip_clock_started(),
+                "clock should stay unstarted at tick {tick}"
+            );
+        }
+        // Pitch must have actually rotated the car (not locked during ticks 0..35).
+        assert!(
+            fast.state.phys.ang_vel.y.abs() > 1.0,
+            "unstarted flip clock must not lock pitch: {:?}",
+            fast.state.phys.ang_vel
+        );
+
+        // Resuming from a mid-flight snapshot with `flip_time > 0.0` via `with_flip_clock_started(false)`
+        // must match the uninterrupted arena even when `flip_time < 0.30`.
+        arena.clear_persistent_manifolds();
+        arena.reset_car_transient_contacts(0);
+        arena.seed_car_state(0, st);
+        arena.refresh_car_sticky_gate(0);
+        for _ in 0..10 {
+            arena.set_car_controls(0, pitch_ctrl);
+            arena.step_tick();
+        }
+        let mid = *arena.get_car_state(0);
+        assert!(mid.flip_time > 0.0 && mid.flip_time < 0.30);
+        let mut resumed_unstarted =
+            FreeAirCar::with_flip_clock_started(mid, Hitbox::Octane.config(), false);
+        let mut resumed_started = FreeAirCar::new(mid, Hitbox::Octane.config());
+        assert!(!resumed_unstarted.flip_clock_started());
+        assert!(resumed_started.flip_clock_started());
+        for tick in 0..10 {
+            arena.set_car_controls(0, pitch_ctrl);
+            arena.step_tick();
+            resumed_unstarted.step_tick(pitch_ctrl);
+            resumed_started.step_tick(pitch_ctrl);
+            assert_car_bit_exact(&resumed_unstarted.state, arena.get_car_state(0), 9002, tick);
+        }
+        // By contrast, `resumed_started` falsely locked pitch and diverged from RocketSim.
+        assert!(
+            (resumed_started.state.phys.ang_vel.y - arena.get_car_state(0).phys.ang_vel.y).abs()
+                > 0.5
+        );
     }
 }

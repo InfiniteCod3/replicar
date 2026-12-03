@@ -417,7 +417,7 @@ struct RollBuf {
 }
 
 /// Cached full-scene start state and per-tick controls for rolling from `from` over `steps` ticks without
-/// repeating `restore::car_state` (including its `serde_json` world-contact round-trip) on every candidate.
+/// repeating `restore::car_state` reconstruction on every candidate.
 struct SceneSnapshot {
     cars: Vec<CarState>,
     extra_hit_deltas: Vec<Option<u64>>,
@@ -674,7 +674,7 @@ impl SceneScratch {
                 };
                 state.last_extra_hit_tick = delta.and_then(|d| sub.tick.checked_sub(d));
                 sub.arena.reset_car_transient_contacts(li);
-                sub.arena.set_car_state_full(li, state);
+                sub.arena.seed_car_state(li, state);
             }
             sub.arena.set_ball_state(snap.ball);
             for li in 0..l2g.len() {
@@ -721,7 +721,7 @@ impl SceneScratch {
             };
             state.last_extra_hit_tick = delta.and_then(|d| self.tick.checked_sub(d));
             self.arena.reset_car_transient_contacts(pl);
-            self.arena.set_car_state_full(pl, state);
+            self.arena.seed_car_state(pl, state);
         }
         self.arena.set_ball_state(snap.ball);
         for pl in 0..self.players {

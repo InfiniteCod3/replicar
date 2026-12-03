@@ -923,7 +923,7 @@ impl<'a> Simulator<'a, '_> {
             }
             state.controls = updates::network_controls(car);
             state.controls.jump = false;
-            self.arena.set_car_state_full(slot, state);
+            self.arena.seed_car_state(slot, state);
             self.arena.refresh_car_contacts(slot);
             released.push((slot, car));
         }
@@ -988,7 +988,7 @@ impl<'a> Simulator<'a, '_> {
             }
             for &(slot, _) in &released {
                 let state = *ahead.get_car_state(slot);
-                self.arena.set_car_state_full(slot, state);
+                self.arena.edit_car_state(slot, |s| *s = state);
                 self.arena.refresh_car_contacts(slot);
             }
             // This frame's car updates lie before the interval: the run from rest already holds them.
@@ -1576,11 +1576,8 @@ impl<'a> Simulator<'a, '_> {
                 }
                 track.last_boost_frame = Some(b_frame);
                 let slot = player.get();
-                let mut state = *self.arena.get_car_state(slot);
-                if !state.is_demoed {
-                    state.boost = b_val;
-                    self.arena.set_car_state_full(slot, state);
-                    self.arena.refresh_car_sticky_gate(slot);
+                if !self.arena.get_car_state(slot).is_demoed {
+                    self.arena.set_car_boost(slot, b_val);
                 }
             }
             while interval.next_switch < interval.switches.len()
@@ -1768,9 +1765,7 @@ impl<'a> Simulator<'a, '_> {
             {
                 continue;
             }
-            let mut state = *state;
-            reports::reset_flip(&mut state);
-            self.arena.set_car_state_full(slot, state);
+            self.arena.edit_car_state(slot, reports::reset_flip);
             self.diagnostics.flip_resets_inferred += 1;
             self.inferred_resets.insert(slot);
         }
@@ -1963,17 +1958,22 @@ impl<'a> Simulator<'a, '_> {
                                 .as_ref()
                                 .is_some_and(|p| p.frame == frame && p.value[2] > 50.0);
                         if airborne_now {
-                            state.has_jumped = true;
-                            state.is_jumping = false;
                             if is_double {
-                                state.has_double_jumped = true;
+                                self.arena.edit_car_state(player.get(), |s| {
+                                    s.has_jumped = true;
+                                    s.is_jumping = false;
+                                    s.has_double_jumped = true;
+                                });
                             } else {
+                                state.has_jumped = true;
+                                state.is_jumping = false;
                                 state.has_flipped = true;
                                 state.is_flipping = true;
                                 state.flip_rel_torque = glam::Vec3A::new(-d.yaw, -d.pitch, 0.0);
                                 state.flip_time = 0.0;
+                                // Newly started flip needs `seed_car_state` to set `flip_clock_started`.
+                                self.arena.seed_car_state(player.get(), state);
                             }
-                            self.arena.set_car_state_full(player.get(), state);
                         }
                     }
                 }
@@ -2897,7 +2897,7 @@ impl<'a> Simulator<'a, '_> {
         let seconds = ticks as f32 / 120.0;
         let radius = |slot: usize| {
             let config = &self.arena.get_car_info(slot).config;
-            config.hitbox_size.length() * 0.5 + config.hitbox_pos_offset.length()
+            config.hitbox_size().length() * 0.5 + config.hitbox_pos_offset().length()
         };
         let state = self.arena.get_car_state(slot);
         let reach = radius(slot) + state.phys.vel.length().max(v1.length()) * seconds + MARGIN;
@@ -2920,8 +2920,8 @@ impl<'a> Simulator<'a, '_> {
         let touches = |arena: &Arena| {
             let car = arena.get_car_state(slot).phys;
             let local = car.rot_mat.transpose() * (arena.get_ball_state().phys.pos - car.pos)
-                - config.hitbox_pos_offset;
-            let q = local.abs() - config.hitbox_size * 0.5;
+                - config.hitbox_pos_offset();
+            let q = local.abs() - config.hitbox_size() * 0.5;
             let ball_gap =
                 q.max(glam::Vec3A::ZERO).length() + q.max_element().min(0.0) - BALL_RADIUS;
             (near_ball && ball_gap < 15.0)
@@ -3573,7 +3573,7 @@ impl<'a> Simulator<'a, '_> {
                 continue;
             }
             let slot = dodge.player.get();
-            let mut state = *self.arena.get_car_state(slot);
+            let state = *self.arena.get_car_state(slot);
             if state.is_on_ground() || state.has_flipped || state.is_demoed {
                 continue;
             }
@@ -3590,8 +3590,9 @@ impl<'a> Simulator<'a, '_> {
             }
             if !state.has_jumped {
                 // Airborne without a jump the simulation saw (its update came after the counter): the jump happened.
-                state.has_jumped = true;
-                self.arena.set_car_state_full(slot, state);
+                self.arena.edit_car_state(slot, |s| {
+                    s.has_jumped = true;
+                });
             }
             controls.jump = true;
             controls.pitch = dodge.pitch;
@@ -3938,5 +3939,152 @@ mod tests {
         // Current or future frames (tick >= 104) are strictly beyond span when shift >= LEAD_MIN_SHIFT.
         assert_eq!(boost_snapshot_offset(104, LEAD_MIN_SHIFT, 100, 4), None);
         assert_eq!(boost_snapshot_offset(108, 8, 100, 4), None);
+    }
+
+    /// Live-arena in-place mutations (`set_car_boost` and `edit_car_state`) during ticks `1..35`
+    /// after kickoff must preserve RocketSim 0.4.0's `flip_clock_started == false` AND flat-ground
+    /// `jump_blocked`, whereas `seed_car_state` falsely locks pitch and prematurely unblocks jumps.
+    #[test]
+    fn in_place_edits_preserve_unstarted_flip_clock_and_jump_blocked() {
+        use glam::{Mat3A, Vec3A};
+        use rocketsim::{
+            Arena, ArenaConfig, ArenaMemWeightMode, BallState, BoostPadConfig, CarControls,
+            CarState, DemoMode, GameMode, Team,
+        };
+
+        // 1. Ticks 1..35 after kickoff: `set_car_boost` and `edit_car_state` keep `flip_clock_started == false`.
+        let make_void = || {
+            let mut cfg = ArenaConfig::new(GameMode::TheVoid);
+            cfg.rng_seed = Some(0);
+            let mut arena = Arena::new_with_config(cfg);
+            arena.add_car(Team::Blue, crate::hitbox::Hitbox::Octane.config());
+            let mut start = CarState::DEFAULT;
+            start.set_contact_flags(false, [false; 4]);
+            start.phys.pos = Vec3A::new(0.0, 0.0, 800.0);
+            start.phys.vel = Vec3A::new(400.0, 0.0, 100.0);
+            start.phys.rot_mat = Mat3A::IDENTITY;
+            start.phys.ang_vel = Vec3A::ZERO;
+            start.flip_time = 0.0;
+            start.has_flipped = false;
+            start.is_flipping = false;
+            arena.seed_car_state(0, start);
+            arena.refresh_car_sticky_gate(0);
+            arena
+        };
+
+        let mut clean = make_void();
+        let mut edited = make_void();
+        let mut reseeded = make_void();
+
+        let pitch_ctrl = CarControls {
+            pitch: 1.0,
+            ..CarControls::default()
+        };
+        for tick in 1..=35 {
+            clean.set_car_controls(0, pitch_ctrl);
+            clean.step_tick();
+            edited.set_car_controls(0, pitch_ctrl);
+            edited.step_tick();
+            reseeded.set_car_controls(0, pitch_ctrl);
+            reseeded.step_tick();
+
+            if tick == 4 {
+                edited.set_car_boost(0, 50.0);
+                let mut s = *reseeded.get_car_state(0);
+                s.boost = 50.0;
+                reseeded.seed_car_state(0, s);
+            }
+            if tick == 8 {
+                let s_ed = *edited.get_car_state(0);
+                edited.edit_car_state(0, |s| {
+                    s.phys.vel = s_ed.phys.vel;
+                });
+            }
+        }
+        // `edited` must match `clean` pitch angular velocity bit-for-bit (pitch stayed unlocked),
+        // while `reseeded` falsely turned on `flip_clock_started` at tick 4 and locked pitch!
+        assert_eq!(
+            edited.get_car_state(0).phys.ang_vel.y.to_bits(),
+            clean.get_car_state(0).phys.ang_vel.y.to_bits()
+        );
+        assert!(
+            edited.get_car_state(0).phys.ang_vel.y.abs() > 1.0,
+            "pitch must remain unlocked after in-place edits"
+        );
+        assert!(
+            (reseeded.get_car_state(0).phys.ang_vel.y - clean.get_car_state(0).phys.ang_vel.y)
+                .abs()
+                > 1.0,
+            "seed_car_state should have falsely locked pitch"
+        );
+
+        // 2. Flat-ground `jump_blocked`: `set_car_boost` / `edit_car_state` preserve `jump_blocked`
+        // after `has_jumped` re-arms at `GROUND_REARM_TIME` (0.0499 s), whereas `seed_car_state` clears it.
+        let meshes =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../collision_meshes");
+        if !meshes.join("soccar").is_dir() {
+            eprintln!("skipping Soccar jump_blocked check: local meshes missing");
+            return;
+        }
+        crate::Meshes::load(&meshes).expect("meshes");
+
+        let make_soccar = || {
+            let mut cfg = ArenaConfig::new(GameMode::Soccar);
+            cfg.mem_weight_mode = ArenaMemWeightMode::Light;
+            cfg.mutators.demo_mode = DemoMode::Disabled;
+            cfg.mutators.boost_pads_enabled = false;
+            cfg.custom_boost_pads = Some(vec![BoostPadConfig {
+                pos: Vec3A::new(0.0, 0.0, -10_000.0),
+                is_big: false,
+            }]);
+            let mut arena = Arena::new_with_config(cfg);
+            arena.add_car(Team::Blue, crate::hitbox::Hitbox::Octane.config());
+            let mut b = BallState::default();
+            b.phys.pos = Vec3A::new(5200.0, 5600.0, 1800.0);
+            arena.set_ball_state(b);
+            arena.sleep_ball();
+            let mut st = CarState::DEFAULT;
+            st.phys.pos = Vec3A::new(0.0, 0.0, 22.0);
+            st.phys.vel = Vec3A::new(500.0, 0.0, -340.0);
+            st.phys.rot_mat = Mat3A::IDENTITY;
+            st.set_contact_flags(true, [true; 4]);
+            arena.seed_car_state(0, st);
+            arena.refresh_car_sticky_gate(0);
+            arena
+        };
+
+        let mut g_edit = make_soccar();
+        let mut g_seed = make_soccar();
+        for tick in 0..=10 {
+            let ctrl = CarControls {
+                throttle: 1.0,
+                jump: tick == 0 || tick == 10,
+                ..CarControls::default()
+            };
+            if tick == 9 {
+                // `has_jumped` has re-armed to `false`, while `jump_blocked` is still `true` (< 0.125 s).
+                assert!(
+                    !g_edit.get_car_state(0).has_jumped && g_edit.get_car_state(0).is_on_ground()
+                );
+                g_edit.set_car_boost(0, 77.0);
+                let cur = *g_edit.get_car_state(0);
+                g_edit.edit_car_state(0, |s| s.phys.pos = cur.phys.pos);
+                let mut cur_s = *g_seed.get_car_state(0);
+                cur_s.boost = 77.0;
+                g_seed.seed_car_state(0, cur_s);
+            }
+            g_edit.set_car_controls(0, ctrl);
+            g_edit.step_tick();
+            g_seed.set_car_controls(0, ctrl);
+            g_seed.step_tick();
+        }
+        assert!(
+            !g_edit.get_car_state(0).is_jumping && !g_edit.get_car_state(0).has_jumped,
+            "in-place boost/state edit must preserve flat-ground jump_blocked"
+        );
+        assert!(
+            g_seed.get_car_state(0).is_jumping && g_seed.get_car_state(0).has_jumped,
+            "seed_car_state prematurely cleared jump_blocked"
+        );
     }
 }

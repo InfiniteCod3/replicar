@@ -1,4 +1,4 @@
-//! Pure-Rust bit-exact single-plane vehicle physics stepper matching RocketSim 0.3.7.
+//! Pure-Rust bit-exact single-plane vehicle physics stepper matching RocketSim 0.4.0.
 //!
 //! Covers a single car moving exclusively in the interior of one Soccar static plane
 //! (`Floor` z=0, `Ceiling` z=2048, `LeftWall` x=-4096, `RightWall` x=4096), including driving,
@@ -9,28 +9,103 @@
 //! Bullet's `contact_breaking_threshold` of the plane (chassis scrape / hard nose landing),
 //! [`FastPlaneCar::step_tick`] returns `false` so callers cleanly fall back to `Arena::step_tick()`.
 
-use glam::{Affine3A, Mat3A, Quat, Vec3A, Vec3Swizzles, Vec4};
+#[cfg(target_arch = "x86_64")]
+use std::arch::is_x86_feature_detected;
+use std::f32::consts::FRAC_PI_4;
+
+use glam::{Affine3A, Mat3A, Quat, Vec3A, Vec4};
 use rocketsim::consts::{
     BT_TO_UU, GRAVITY_Z, TICK_TIME, UU_TO_BT, bullet_vehicle, car as car_consts, curves, quantize,
 };
 use rocketsim::{CarBodyConfig, CarControls, CarState, LinearPieceCurve};
 
 use crate::fast_air::{
-    dodge_direction, game_rb_state_quantize_quat, integrate_orientation, limit_vels,
-    quantize_axis_input, quantize_axis_inputs, quantize_pos_ue3, quantize_vel_ue3, quat_from_basis,
-    round_ties_even, round_ties_even_vec3a,
+    air_control_ang_delta, auto_flip_delta, basis_columns_from_quat,
+    bullet_quat_from_basis_columns, car_box_geometry, dodge_direction, game_rb_state_quantize_quat,
+    integrate_orientation, limit_length, limit_vels, preset_index, quantize_axis_input,
+    quantize_axis_inputs, quantize_pos_ue3, quantize_vel_ue3, quat_from_basis_columns,
+    reduced_sin_cosf, round_ties_even, round_ties_even_vec3a, three_wheel_air_torque,
+    three_wheel_jump_torque_delta, torque_delta_transposed, ucrt_cosf_all, ucrt_sinf_all,
+    ue3_quat_axes, ue3_quat_rotate, uu_to_bt_round_trip_vec, world_inverse_inertia,
+    world_torque_ang_delta,
 };
 
 const MASS: f32 = car_consts::MASS_BT;
 const INV_MASS: f32 = 1.0 / MASS;
 const FRICTION_SCALE: f32 = MASS / 3.0;
-const GRAVITY_BT: Vec3A = Vec3A::new(0.0, 0.0, GRAVITY_Z * UU_TO_BT);
-const CONVEX_DISTANCE_MARGIN: f32 = 0.04;
+const GRAVITY_FORCE: Vec3A = Vec3A::new(0.0, 0.0, (GRAVITY_Z * UU_TO_BT) * MASS);
 const CONTACT_BREAKING_THRESHOLD: f32 = 0.02;
 const WHEEL_PUSHBACK_ERP: f32 = 0.1;
-const COMBINE_ORDER: [usize; 4] = [1, 0, 3, 2];
+const AXLE_REST_HEIGHT_SCALE: f32 = 100.0;
+const SOCCAR_SIDE_WALL_ORIGIN_Z_UU: f32 = 992.0;
 
-/// Signed drive-torque curve matching RocketSim `sim/car/wheels.rs`.
+const SOCCAR_CEILING_BASIS_ROWS: [Vec3A; 3] = [
+    Vec3A::new(
+        -1.0,
+        f32::from_bits(0xb3bb_bd2e),
+        f32::from_bits(0xa809_adec),
+    ),
+    Vec3A::new(
+        f32::from_bits(0xb3bb_bd2e),
+        1.0,
+        f32::from_bits(0x33bb_bd2e),
+    ),
+    Vec3A::new(
+        f32::from_bits(0x9c00_0000),
+        f32::from_bits(0x33bb_bd2e),
+        -1.0,
+    ),
+];
+const SOCCAR_POS_X_NORMAL_BASIS_ROWS: [Vec3A; 3] = [Vec3A::Z, Vec3A::Y, Vec3A::NEG_X];
+const SOCCAR_NEG_X_NORMAL_BASIS_ROWS: [Vec3A; 3] = [
+    Vec3A::new(
+        f32::from_bits(0x3440_0000),
+        f32::from_bits(0x9cc0_0000),
+        f32::from_bits(0xbf7f_ffff),
+    ),
+    Vec3A::new(f32::from_bits(0x2809_adec), 1.0, 0.0),
+    Vec3A::new(
+        f32::from_bits(0x3f7f_ffff),
+        f32::from_bits(0xa809_adeb),
+        f32::from_bits(0x3440_0000),
+    ),
+];
+const SOCCAR_POS_X_WALL_INWARD_NORMAL: Vec3A = Vec3A::new(
+    f32::from_bits(0xbf7f_ffff),
+    0.0,
+    f32::from_bits(0x3440_0000),
+);
+
+const STEER_ANGLE_FROM_SPEED_DEG: LinearPieceCurve<6> = LinearPieceCurve::new([
+    (0.0, 30.570_51),
+    (500.0, 18.294_262),
+    (1000.0, 10.429_57),
+    (1500.0, 6.055_888),
+    (1750.0, 4.874_049),
+    (3000.0, 1.979_178_7),
+]);
+const STEER_ANGLE_FROM_SPEED_THREEWHEEL_DEG: LinearPieceCurve<6> = LinearPieceCurve::new([
+    (0.0, 19.622_27),
+    (2300.0, 1.995_935_4),
+    (2300.0, 1.995_935_4),
+    (2300.0, 1.995_935_4),
+    (2300.0, 1.995_935_4),
+    (2300.0, 1.995_935_4),
+]);
+const PLANK_STEER_ANGLE_FROM_SPEED_DEG: LinearPieceCurve<6> = LinearPieceCurve::new([
+    (0.0, 30.342_71),
+    (500.0, 18.198_126),
+    (1000.0, 10.394_84),
+    (1500.0, 6.043_498_5),
+    (1750.0, 4.865_903_4),
+    (3000.0, 1.977_787_5),
+]);
+const POWERSLIDE_STEER_ANGLE_FROM_SPEED_DEG: LinearPieceCurve<2> =
+    LinearPieceCurve::new([(0.0, 22.478_458), (2500.0, 7.224_311_4)]);
+const PLANK_POWERSLIDE_STEER_ANGLE_FROM_SPEED_DEG: LinearPieceCurve<2> =
+    LinearPieceCurve::new([(0.0, 22.341_326), (2500.0, 7.206_938_7)]);
+
+/// Signed drive-torque curve matching RocketSim `sim/consts.rs`.
 const DRIVE_SPEED_TORQUE_FACTOR: LinearPieceCurve<5> = LinearPieceCurve::new([
     (-1410.0, 0.0),
     (-1400.0, 0.1),
@@ -54,19 +129,38 @@ impl FlatPlane {
         match self {
             Self::Floor => Vec3A::ZERO,
             Self::Ceiling => Vec3A::new(0.0, 0.0, 2048.0 * UU_TO_BT),
-            Self::LeftWall => Vec3A::new(-4096.0 * UU_TO_BT, 0.0, 1024.0 * UU_TO_BT),
-            Self::RightWall => Vec3A::new(4096.0 * UU_TO_BT, 0.0, 1024.0 * UU_TO_BT),
+            Self::LeftWall => Vec3A::new(
+                -4096.0 * UU_TO_BT,
+                0.0,
+                SOCCAR_SIDE_WALL_ORIGIN_Z_UU * UU_TO_BT,
+            ),
+            Self::RightWall => Vec3A::new(
+                4096.0 * UU_TO_BT,
+                0.0,
+                SOCCAR_SIDE_WALL_ORIGIN_Z_UU * UU_TO_BT,
+            ),
         }
     }
 
     #[inline]
-    pub(crate) const fn normal(self) -> Vec3A {
+    pub(crate) const fn ray_normal(self) -> Vec3A {
         match self {
             Self::Floor => Vec3A::Z,
             Self::Ceiling => Vec3A::NEG_Z,
             Self::LeftWall => Vec3A::X,
-            Self::RightWall => Vec3A::NEG_X,
+            Self::RightWall => SOCCAR_POS_X_WALL_INWARD_NORMAL,
         }
+    }
+
+    #[inline]
+    fn contact_frame_basis(self) -> Mat3A {
+        let rows = match self {
+            Self::Floor => [Vec3A::X, Vec3A::Y, Vec3A::Z],
+            Self::Ceiling => SOCCAR_CEILING_BASIS_ROWS,
+            Self::LeftWall => SOCCAR_POS_X_NORMAL_BASIS_ROWS,
+            Self::RightWall => SOCCAR_NEG_X_NORMAL_BASIS_ROWS,
+        };
+        Mat3A::from_rows(rows[0], rows[1], rows[2])
     }
 
     #[inline]
@@ -124,30 +218,60 @@ pub(crate) fn select_plane_for_pos(pos: Vec3A) -> Option<FlatPlane> {
 }
 
 #[inline]
-fn get_inertia_tensor(world_mat: Mat3A, inv_inertia_local: Vec3A) -> Mat3A {
-    let mut scaled_mat = world_mat.transpose();
-    scaled_mat.x_axis *= inv_inertia_local;
-    scaled_mat.y_axis *= inv_inertia_local;
-    scaled_mat.z_axis *= inv_inertia_local;
-    world_mat * scaled_mat
-}
-
-#[inline]
 fn suspension_strengths(front_x_bt: f32, rear_x_bt: f32) -> [f32; 4] {
+    let mass = 1.0 / INV_MASS;
     let front_dist = front_x_bt;
     let rear_dist = -rear_x_bt;
     if front_dist < 0.0 || rear_dist < 0.0 {
-        let quarter = MASS * 0.25;
+        let half = mass * 0.5;
+        let quarter = half * 0.5;
         [quarter, quarter, quarter, quarter]
     } else {
         let total = rear_dist + front_dist;
         let front_frac = front_dist / total;
-        let front_axle = front_frac * MASS;
-        let rear_axle = MASS - front_axle;
+        let front_axle = front_frac * mass;
+        let rear_axle = mass - front_axle;
         let front_wheel = rear_axle * 0.5;
         let rear_wheel = front_axle * 0.5;
         [front_wheel, front_wheel, rear_wheel, rear_wheel]
     }
+}
+
+#[inline(always)]
+fn steer_sin_cos_impl(x: f32) -> (f32, f32) {
+    if x.abs() <= FRAC_PI_4 {
+        reduced_sin_cosf(x)
+    } else {
+        (ucrt_sinf_all(x), ucrt_cosf_all(x))
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "fma")]
+fn steer_sin_cos_fma(x: f32) -> (f32, f32) {
+    steer_sin_cos_impl(x)
+}
+
+#[inline]
+fn steered_right_column(car_up: Vec3A, car_right: Vec3A, steer_angle: f32) -> Vec3A {
+    let half_angle = steer_angle * 0.5;
+    #[cfg(target_arch = "x86_64")]
+    let (sin_value, cos_value) = if is_x86_feature_detected!("fma") {
+        unsafe { steer_sin_cos_fma(half_angle) }
+    } else {
+        steer_sin_cos_impl(half_angle)
+    };
+    #[cfg(not(target_arch = "x86_64"))]
+    let (sin_value, cos_value) = steer_sin_cos_impl(half_angle);
+
+    let sin_scale = if half_angle == 0.0 && car_up.length_squared() > 0.0 {
+        half_angle
+    } else {
+        sin_value / car_up.length()
+    };
+    let cos_half = if half_angle == 0.0 { 1.0 } else { cos_value };
+    let q = Quat::from_vec4((car_up * sin_scale).extend(cos_half));
+    basis_columns_from_quat(q) * car_right
 }
 
 /// Precomputed per-hitbox physics geometry shared across all [`FastPlaneCar`] rollouts.
@@ -169,23 +293,15 @@ pub(crate) struct FastPlaneConfig {
     dodge_deadzone: f32,
     steer_angle_curve: LinearPieceCurve<6>,
     powerslide_steer_angle_curve: LinearPieceCurve<2>,
+    stock_steer_deg: Option<(LinearPieceCurve<6>, LinearPieceCurve<2>)>,
 }
 
 impl FastPlaneConfig {
     #[must_use]
     pub(crate) fn new(config: CarBodyConfig) -> Self {
-        let box_half = config.hitbox_size * UU_TO_BT * 0.5;
-        let safe_margin = 0.1 * box_half.min_element();
-        let margin = safe_margin.min(CONVEX_DISTANCE_MARGIN);
-        let implicit_dim = box_half - margin;
-        let full_half = implicit_dim + margin;
-        let l = 2.0 * full_half;
-        let yxx = l.yxx();
-        let zzy = l.zzy();
-        let local_inertia = MASS / 12.0 * (yxx * yxx + zzy * zzy);
-        let inv_inertia_local = 1.0 / local_inertia;
+        let (inv_inertia_local, full_half) = car_box_geometry(config);
 
-        let hitbox_offset_bt = config.hitbox_pos_offset * UU_TO_BT;
+        let hitbox_offset_bt = config.hitbox_pos_offset() * UU_TO_BT;
         let local_min = hitbox_offset_bt - full_half;
         let local_max = hitbox_offset_bt + full_half;
         let sphere_center = (local_min + local_max) * 0.5;
@@ -193,13 +309,29 @@ impl FastPlaneConfig {
         let contact_breaking_threshold =
             (sphere_radius + sphere_center.length()) * CONTACT_BREAKING_THRESHOLD;
 
-        let min_hit_dist = (config.hitbox_size.z * 0.5 - 2.25) * UU_TO_BT;
+        let min_hit_dist = (config.hitbox_size().z * 0.5 - 2.25) * UU_TO_BT;
         let min_hit_dist_sq = min_hit_dist * min_hit_dist;
 
+        let front_wheels = config.front_wheels();
+        let back_wheels = config.back_wheels();
         let wheel_sus_scale = suspension_strengths(
-            config.front_wheels.connection_point_offset.x * UU_TO_BT,
-            config.back_wheels.connection_point_offset.x * UU_TO_BT,
+            front_wheels.connection_point_offset.x * UU_TO_BT,
+            back_wheels.connection_point_offset.x * UU_TO_BT,
         );
+        let stock = preset_index(config.preset()).is_some();
+        let hitbox_z = config.hitbox_pos_offset().z;
+        let wheel_pairs = [front_wheels, back_wheels].map(|mut pair| {
+            pair.suspension_rest_length -= bullet_vehicle::MAX_SUSPENSION_TRAVEL;
+            if stock {
+                let axle_z = hitbox_z - pair.suspension_rest_length;
+                let axle_z =
+                    (axle_z * AXLE_REST_HEIGHT_SCALE + 0.5).floor() / AXLE_REST_HEIGHT_SCALE;
+                pair.connection_point_offset.z = hitbox_z;
+                pair.suspension_rest_length = hitbox_z - axle_z;
+            }
+            pair
+        });
+
         let suspension_travel = bullet_vehicle::MAX_SUSPENSION_TRAVEL * UU_TO_BT;
         let mut wheel_conn_cs = [Vec3A::ZERO; 4];
         let mut wheel_rest = [0.0f32; 4];
@@ -208,19 +340,12 @@ impl FastPlaneConfig {
         let mut wheel_max_sus = [0.0f32; 4];
         let mut wheel_pushback_thresh = [0.0f32; 4];
         for i in 0..4 {
-            let front = i < 2;
-            let left = i % 2 == 0;
-            let wc = if front {
-                &config.front_wheels
-            } else {
-                &config.back_wheels
-            };
+            let wc = wheel_pairs[i / 2];
             let mut offset = wc.connection_point_offset;
-            if left {
-                offset.y *= -1.0;
+            if i % 2 == 0 {
+                offset.y = -offset.y;
             }
-            let rest =
-                (wc.suspension_rest_length - bullet_vehicle::MAX_SUSPENSION_TRAVEL) * UU_TO_BT;
+            let rest = wc.suspension_rest_length * UU_TO_BT;
             let radius = wc.wheel_radius * UU_TO_BT;
             wheel_conn_cs[i] = offset * UU_TO_BT;
             wheel_rest[i] = rest;
@@ -229,6 +354,34 @@ impl FastPlaneConfig {
             wheel_max_sus[i] = rest + suspension_travel;
             wheel_pushback_thresh[i] = rest + radius - bullet_vehicle::SUSPENSION_SUBTRACTION;
         }
+
+        let steer_curve = *config.steer_angle_curve();
+        let ps_curve = *config.powerslide_steer_angle_curve();
+        let stock_steer_deg = if steer_curve == curves::STEER_ANGLE_FROM_SPEED
+            && ps_curve == curves::POWERSLIDE_STEER_ANGLE_FROM_SPEED
+        {
+            Some((
+                STEER_ANGLE_FROM_SPEED_DEG,
+                POWERSLIDE_STEER_ANGLE_FROM_SPEED_DEG,
+            ))
+        } else if steer_curve == curves::PLANK_STEER_ANGLE_FROM_SPEED
+            && ps_curve == curves::PLANK_POWERSLIDE_STEER_ANGLE_FROM_SPEED
+        {
+            Some((
+                PLANK_STEER_ANGLE_FROM_SPEED_DEG,
+                PLANK_POWERSLIDE_STEER_ANGLE_FROM_SPEED_DEG,
+            ))
+        } else if config.three_wheels()
+            && steer_curve == curves::STEER_ANGLE_FROM_SPEED_THREEWHEEL
+            && ps_curve == curves::POWERSLIDE_STEER_ANGLE_FROM_SPEED
+        {
+            Some((
+                STEER_ANGLE_FROM_SPEED_THREEWHEEL_DEG,
+                POWERSLIDE_STEER_ANGLE_FROM_SPEED_DEG,
+            ))
+        } else {
+            None
+        };
 
         Self {
             inv_inertia_local,
@@ -243,10 +396,11 @@ impl FastPlaneConfig {
             wheel_ray_len,
             wheel_max_sus,
             wheel_pushback_thresh,
-            three_wheels: config.three_wheels,
-            dodge_deadzone: config.dodge_deadzone,
-            steer_angle_curve: config.steer_angle_curve,
-            powerslide_steer_angle_curve: config.powerslide_steer_angle_curve,
+            three_wheels: config.three_wheels(),
+            dodge_deadzone: config.dodge_deadzone(),
+            steer_angle_curve: steer_curve,
+            powerslide_steer_angle_curve: ps_curve,
+            stock_steer_deg,
         }
     }
 }
@@ -263,6 +417,13 @@ pub(crate) struct FastPlaneCar {
     inv_inertia_world: Mat3A,
     sticky_gate_prev: bool,
     world_wheels_prev: u8,
+    flip_clock_started: bool,
+    boost_amount: f32,
+    jump_elapsed: f32,
+    jump_elapsed_unknown: bool,
+    jump_inactive: f32,
+    jump_blocked: bool,
+    jump_cached_ground: bool,
     pub(crate) state: CarState,
 }
 
@@ -274,7 +435,7 @@ fn cast_wheel_rays_plane(
     targets: &[Vec3A; 4],
 ) -> [Option<Vec3A>; 4] {
     let origin = plane.origin_bt();
-    let normal = plane.normal();
+    let normal = plane.ray_normal();
     let (src_l, dst_l) = if plane.is_identity_transform() {
         (*sources, *targets)
     } else {
@@ -304,25 +465,19 @@ fn cast_wheel_rays_plane(
     let dx = tx - sx;
     let dy = ty - sy;
     let dz = tz - sz;
-    let dist = (dx * dx + dy * dy + dz * dz).sqrt();
-    let inv_dist = Vec4::ONE / dist;
-    let dir_x = dx * inv_dist;
-    let dir_y = dy * inv_dist;
-    let dir_z = dz * inv_dist;
 
-    let dir_align = dir_x * normal.x + dir_y * normal.y + dir_z * normal.z;
-    let dir_align_mask = dir_align.abs().cmpge(Vec4::splat(f32::EPSILON));
-    if !dir_align_mask.any() {
-        return [None; 4];
-    }
-    let normal_start = sx * normal.x + sy * normal.y + sz * normal.z;
-    let t = -normal_start / dir_align;
-    let t_mask = t.cmpge(Vec4::ZERO) & t.cmplt(dist);
-    let hit_mask = (dir_align_mask & t_mask).bitmask() as u8;
+    let nx = Vec4::splat(normal.x);
+    let ny = Vec4::splat(normal.y);
+    let nz = Vec4::splat(normal.z);
+    let numer = (sy * ny + sx * nx) + sz * nz;
+    let denom = -((dy * ny + dx * nx) + dz * nz);
+    let eps = Vec4::splat(f32::EPSILON);
+    let valid = denom.cmpgt(eps) & numer.cmpgt(eps) & numer.cmple(denom);
+    let hit_mask = valid.bitmask() as u8;
     if hit_mask == 0 {
         return [None; 4];
     }
-    let hit_fracs = (t / dist).to_array();
+    let hit_fracs = (numer / denom).to_array();
     let mut out = [None; 4];
     for i in 0..4 {
         if (hit_mask & (1 << i)) == 0 {
@@ -356,17 +511,20 @@ impl FastPlaneCar {
     }
 
     /// Initializes a `FastPlaneCar` identically to `clear_persistent_manifolds` +
-    /// `reset_car_transient_contacts(0)` + `set_car_state_full(0, state)` +
-    /// `refresh_car_sticky_gate(0)` in RocketSim 0.3.7.
+    /// `reset_car_transient_contacts(0)` + `seed_car_state(0, state)` +
+    /// `refresh_car_sticky_gate(0)` in RocketSim 0.4.0.
     #[inline]
     #[must_use]
-    pub(crate) fn new(state: CarState, cfg: &FastPlaneConfig, plane: FlatPlane) -> Self {
-        let pos_bt = state.phys.pos * UU_TO_BT;
-        let lin_vel = state.phys.vel * UU_TO_BT;
+    pub(crate) fn new(mut state: CarState, cfg: &FastPlaneConfig, plane: FlatPlane) -> Self {
+        let pos_bt = uu_to_bt_round_trip_vec(state.phys.pos);
+        let lin_vel = uu_to_bt_round_trip_vec(state.phys.vel);
+        state.phys.pos = pos_bt * BT_TO_UU;
+        state.phys.vel = lin_vel * BT_TO_UU;
         let ang_vel = state.phys.ang_vel;
         let rot_mat = state.phys.rot_mat;
-        let world_quat = quat_from_basis(rot_mat.x_axis, rot_mat.y_axis, rot_mat.z_axis);
-        let inv_inertia_world = get_inertia_tensor(rot_mat, cfg.inv_inertia_local);
+        let world_quat =
+            bullet_quat_from_basis_columns(rot_mat.x_axis, rot_mat.y_axis, rot_mat.z_axis);
+        let inv_inertia_world = world_inverse_inertia(rot_mat, cfg.inv_inertia_local);
 
         // Fast `refresh_car_sticky_gate`: count wheel rays hitting `plane`.
         let chassis_trans = Affine3A {
@@ -383,6 +541,17 @@ impl FastPlaneCar {
         let hits = cast_wheel_rays_plane(plane, cfg.min_hit_dist_sq, &sources, &targets);
         let count = hits.iter().filter(|h| h.is_some()).count() as u8;
 
+        let flip_clock_started = state.flip_time > 0.0 || state.is_flipping || state.has_flipped;
+        let boost_amount = state.boost / 100.0;
+        let jump_inactive = if state.is_jumping || state.has_jumped {
+            state.jump_ticks as f32 * TICK_TIME
+        } else {
+            0.0
+        };
+        let jump_blocked = state.has_jumped;
+        let jump_cached_ground = state.is_on_ground();
+        let jump_elapsed_unknown = state.has_jumped || state.is_jumping;
+
         Self {
             plane,
             pos_bt,
@@ -393,6 +562,13 @@ impl FastPlaneCar {
             inv_inertia_world,
             sticky_gate_prev: count > 0,
             world_wheels_prev: count,
+            flip_clock_started,
+            boost_amount,
+            jump_elapsed: 0.0,
+            jump_elapsed_unknown,
+            jump_inactive,
+            jump_blocked,
+            jump_cached_ground,
             state,
         }
     }
@@ -401,14 +577,20 @@ impl FastPlaneCar {
     /// produces ZERO contact points against `self.plane`.
     #[inline]
     fn chassis_clears_plane(&self, cfg: &FastPlaneConfig) -> bool {
-        let normal = self.plane.normal();
+        let plane_basis = self.plane.contact_frame_basis();
         let child_translation = self.pos_bt + self.rot_mat * cfg.hitbox_offset_bt;
-        let local_dir = self.rot_mat.transpose_mul_vec3a(-normal);
-        let support_sign = Vec3A::select(local_dir.cmplt(Vec3A::ZERO), Vec3A::NEG_ONE, Vec3A::ONE);
-        let vtx = cfg.hitbox_support_half_bt * support_sign;
-        let vtx_in_plane = (child_translation - self.plane.origin_bt()) + self.rot_mat * vtx;
-        let distance = normal.dot(vtx_in_plane);
-        distance >= cfg.contact_breaking_threshold + 1e-4
+        let dir_local = self.rot_mat.transpose_mul_vec3a(-plane_basis.z_axis);
+        let support_sign = Vec3A::select(dir_local.cmplt(Vec3A::ZERO), Vec3A::NEG_ONE, Vec3A::ONE);
+        let support = cfg.hitbox_support_half_bt * support_sign;
+        let into_plane = Mat3A::from_cols(
+            plane_basis.transpose_mul_vec3a(self.rot_mat.x_axis),
+            plane_basis.transpose_mul_vec3a(self.rot_mat.y_axis),
+            plane_basis.transpose_mul_vec3a(self.rot_mat.z_axis),
+        );
+        let offset = plane_basis.transpose_mul_vec3a(child_translation)
+            + plane_basis.transpose_mul_vec3a(-self.plane.origin_bt());
+        let in_plane = into_plane * support + offset;
+        in_plane.z >= cfg.contact_breaking_threshold + 1e-4
     }
 
     /// Advances the car by one 120 Hz tick on `self.plane`.
@@ -416,34 +598,51 @@ impl FastPlaneCar {
     /// with the plane (in which case the caller falls back to RocketSim `Arena::step_tick()`).
     #[inline]
     pub(crate) fn step_tick(&mut self, cfg: &FastPlaneConfig, controls: CarControls) -> bool {
-        use car_consts::{air_control, autoflip, autoroll, boost, drive, flip, jump, supersonic};
+        use car_consts::{autoroll, boost, drive, flip, jump, supersonic};
 
+        const BOOST_COST: f32 = (boost::USED_PER_SECOND / 100.0) * TICK_TIME;
         const START_SPEED_SQ: f32 = supersonic::START_SPEED * supersonic::START_SPEED;
         const MAINTAIN_MIN_SPEED_SQ: f32 =
             supersonic::MAINTAIN_MIN_SPEED * supersonic::MAINTAIN_MIN_SPEED;
 
-        self.state.controls = controls.clamp();
+        self.state.controls = controls;
 
-        // 1. Limit velocities, then quantize physics state (does NOT refresh inv_inertia_world).
-        limit_vels(&mut self.lin_vel, &mut self.ang_vel);
-        self.pos_bt = quantize_pos_ue3(self.pos_bt * BT_TO_UU) * UU_TO_BT;
-        self.lin_vel = quantize_vel_ue3(self.lin_vel * BT_TO_UU, quantize::VEL_SCALE) * UU_TO_BT;
-        self.ang_vel = quantize_vel_ue3(self.ang_vel, quantize::ANG_VEL_SCALE);
-        let q = game_rb_state_quantize_quat(quat_from_basis(
+        // 1. `prepare_tick_start`: limit in UU, quantize pose/velocities (no inertia refresh), reproject speeds.
+        let tick_start_basis = self.rot_mat;
+        let snapped_pos = quantize_pos_ue3(self.pos_bt * BT_TO_UU);
+        let capped_vel_uu = limit_length(self.lin_vel * BT_TO_UU, car_consts::MAX_SPEED);
+        let capped_ang_vel = limit_length(self.ang_vel, car_consts::MAX_ANG_SPEED);
+        self.pos_bt = snapped_pos * UU_TO_BT;
+        let tick_start_vel = quantize_vel_ue3(capped_vel_uu, quantize::VEL_SCALE);
+        self.lin_vel = tick_start_vel * UU_TO_BT;
+        self.ang_vel = quantize_vel_ue3(capped_ang_vel, quantize::ANG_VEL_SCALE);
+        let q = game_rb_state_quantize_quat(quat_from_basis_columns(
             self.rot_mat.x_axis,
             self.rot_mat.y_axis,
             self.rot_mat.z_axis,
         ));
         self.world_quat = q;
-        self.rot_mat = Mat3A::from_quat(q);
+        self.rot_mat = basis_columns_from_quat(q);
         self.state.phys.rot_mat = self.rot_mat;
         self.state.phys.vel = self.lin_vel * BT_TO_UU;
         self.state.phys.ang_vel = self.ang_vel;
+        if !self.state.is_auto_flipping {
+            self.lin_vel = limit_length(self.lin_vel, car_consts::MAX_SPEED * UU_TO_BT);
+            self.ang_vel = limit_length(self.ang_vel, car_consts::MAX_ANG_SPEED);
+        }
 
         // Verify start-of-tick region & zero chassis-plane contact.
         if !self.plane.contains_pos(self.pos_bt * BT_TO_UU) || !self.chassis_clears_plane(cfg) {
             return false;
         }
+
+        let quantized_drive_vel = |vel_bt: Vec3A| -> Vec3A {
+            if vel_bt == tick_start_vel * UU_TO_BT {
+                tick_start_vel
+            } else {
+                quantize_vel_ue3(vel_bt * BT_TO_UU, quantize::VEL_SCALE)
+            }
+        };
 
         // 2. Flip Z-damping prepass.
         if !self.state.is_on_ground()
@@ -451,115 +650,67 @@ impl FastPlaneCar {
             && (flip::Z_DAMP_START..=flip::TORQUE_TIME).contains(&self.state.flip_time)
             && (self.lin_vel.z < 0.0 || self.state.flip_time < flip::Z_DAMP_END)
         {
-            self.lin_vel.z *= 1.0 - flip::Z_DAMP_120;
+            let vel_uu = quantized_drive_vel(self.lin_vel);
+            let dv_uu = (-vel_uu.z) * flip::Z_DAMP_120;
+            if dv_uu.abs() >= flip::Z_DAMP_MIN_SPEED {
+                let impulse = (dv_uu * UU_TO_BT) * (1.0 / INV_MASS);
+                self.lin_vel.z += impulse * INV_MASS;
+            }
         }
 
         // 3. Pre-tick update.
-        let mut accum_lin_vel = Vec3A::ZERO;
+        let mut linear_force = Vec3A::ZERO;
         let mut accum_ang_vel = Vec3A::ZERO;
 
         let quant_throttle = quantize_axis_input(self.state.controls.throttle);
-        let forward_speed_uu = self.lin_vel.dot(self.rot_mat.x_axis) * BT_TO_UU;
-        let jump_pressed = self.state.controls.jump && !self.state.prev_controls().jump;
-        let num_wheels_prev = self
-            .state
-            .wheels_with_contact()
-            .iter()
-            .filter(|w| w.is_some())
-            .count();
-
-        // 3a. `update_wheels`.
-        let handbrake_delta = if self.state.controls.handbrake {
-            drive::POWERSLIDE_RISE_RATE
-        } else {
-            -drive::POWERSLIDE_FALL_RATE
-        } * TICK_TIME;
-        self.state.handbrake_val = (self.state.handbrake_val + handbrake_delta).clamp(0.0, 1.0);
-
-        let proc_throttle = quant_throttle;
-        let proc_steer = quantize_axis_input(self.state.controls.steer);
-        let real_throttle = proc_throttle;
-        let abs_forward_speed_uu = forward_speed_uu.abs();
-        let mut real_brake = 0.0f32;
-        let mut engine_throttle = real_throttle;
-        if !self.state.controls.handbrake {
-            if real_throttle.abs() > drive::THROTTLE_DEADZONE {
-                if abs_forward_speed_uu > drive::STOPPING_FORWARD_VEL
-                    && real_throttle.signum() != forward_speed_uu.signum()
-                {
-                    real_brake = 1.0;
-                    if abs_forward_speed_uu > drive::BRAKING_NO_THROTTLE_SPEED_THRESH {
-                        engine_throttle = 0.0;
-                    }
-                }
-            } else {
-                engine_throttle = 0.0;
-                real_brake = if abs_forward_speed_uu < drive::STOPPING_FORWARD_VEL {
-                    1.0
-                } else {
-                    drive::COASTING_BRAKE_FACTOR
-                };
-            }
-        }
-        const ENGINE_FORCE_UU: f32 = 288_000.0;
-        const BRAKE_FORCE_UU: f32 = 10_500.0;
-        let drive_speed_scale = if engine_throttle != 0.0 {
-            DRIVE_SPEED_TORQUE_FACTOR.get_output(forward_speed_uu)
-        } else {
-            1.0
-        };
-        let mut drive_engine_force =
-            ((drive_speed_scale * (engine_throttle * ENGINE_FORCE_UU)) * 0.25) * UU_TO_BT;
-        let drive_brake_force = ((real_brake * BRAKE_FORCE_UU) * 0.25) * UU_TO_BT;
-        let mut steer_angle = cfg.steer_angle_curve.get_output(abs_forward_speed_uu);
-        if self.state.handbrake_val != 0.0 {
-            let ps = cfg
-                .powerslide_steer_angle_curve
-                .get_output(abs_forward_speed_uu);
-            steer_angle += (ps - steer_angle) * self.state.handbrake_val;
-        }
-        steer_angle *= proc_steer;
-
-        let plane_normal = self.plane.normal();
-        if self.sticky_gate_prev {
-            // Every hitting wheel on a single flat plane has `contact_normal == plane_normal`,
-            // whose sum normalizes bit-identically to `plane_normal` (1/1, 2/2, 3/3, 4/4 == 1.0).
-            let upwards_dir = plane_normal;
-            let full_stick =
-                proc_throttle != 0.0 || abs_forward_speed_uu > drive::STOPPING_FORWARD_VEL;
-            let sticky_base = if cfg.three_wheels { 0.0 } else { 0.5 };
-            let sticky_full = if cfg.three_wheels {
-                1.5
-            } else {
-                sticky_base + 1.0
-            };
-            let sticky_target = if full_stick { sticky_full } else { sticky_base };
-            let sticky_force_scale =
-                upwards_dir.z.abs() * (sticky_base - sticky_target) + sticky_target;
-            accum_lin_vel +=
-                upwards_dir * sticky_force_scale * -GRAVITY_Z.abs() * TICK_TIME * UU_TO_BT;
-        }
+        let quant_steer = quantize_axis_input(self.state.controls.steer);
 
         let is_on_ground = self.state.is_on_ground();
+        if is_on_ground && !self.jump_cached_ground {
+            self.jump_blocked = false;
+        }
+        self.jump_cached_ground = is_on_ground;
+        if self.jump_blocked
+            && is_on_ground
+            && !self.state.is_jumping
+            && self.jump_inactive >= jump::JUMP_BLOCK_TIME
+        {
+            self.jump_blocked = false;
+        }
+
+        let tick_forward = ue3_quat_rotate(self.world_quat, Vec3A::X);
+        let axes = ue3_quat_axes(self.world_quat);
+        let (axes_fwd, axes_right, axes_up) = axes;
+
+        let lin_vel_before_jump = self.lin_vel;
+        let vel_uu = quantized_drive_vel(lin_vel_before_jump);
+        let forward_speed_uu = tick_forward.dot(vel_uu);
+        let jump_pressed = self.state.controls.jump && !self.state.prev_controls().jump;
+        let num_wheels_prev = self.state.num_wheels_in_contact();
+
+        // 3a. `update_jump_and_flip`.
+        let tick_start_is_flipping = self.state.is_flipping;
         if is_on_ground {
             if self.state.is_flipping {
                 self.state.flip_time = 0.0;
             }
             self.state.is_flipping = false;
         }
+        let auto_flip_takes_press =
+            jump_pressed && !tick_start_is_flipping && self.state.is_auto_flipping;
+        let jump_press = jump_pressed && !auto_flip_takes_press;
 
-        // 3b. `update_jump`.
+        // `update_jump`.
         let was_is_jumping = self.state.is_jumping;
-        let (forward_dir, right_dir, up_dir) = (
-            self.rot_mat.x_axis,
-            self.rot_mat.y_axis,
-            self.rot_mat.z_axis,
-        );
-        if !self.state.has_jumped && is_on_ground && jump_pressed {
+        if !self.state.has_jumped && !self.jump_blocked && is_on_ground && jump_press {
             self.state.is_jumping = true;
             self.state.has_jumped = true;
             self.state.jump_ticks = 0;
             self.state.jump_hold_broken = false;
+            self.jump_elapsed = 0.0;
+            self.jump_elapsed_unknown = false;
+            self.jump_inactive = 0.0;
+            self.jump_blocked = true;
         }
         self.state.jump_ticks += 1;
         if self.state.is_jumping {
@@ -574,31 +725,42 @@ impl FastPlaneCar {
                 self.state.jump_ticks = 1;
             }
         }
-        if self.state.is_jumping {
+        let jump_force = if self.state.is_jumping {
             if self.state.jump_ticks == 1 {
-                let jump_impulse = (up_dir * (jump::IMMEDIATE_FORCE * MASS)) * UU_TO_BT;
+                if cfg.three_wheels {
+                    self.ang_vel += three_wheel_jump_torque_delta(
+                        self.pos_bt,
+                        tick_start_basis,
+                        cfg.inv_inertia_local,
+                        axes,
+                    );
+                }
+                let jump_impulse = (axes_up * (jump::IMMEDIATE_FORCE * MASS)) * UU_TO_BT;
                 self.lin_vel += jump_impulse * INV_MASS;
                 limit_vels(&mut self.lin_vel, &mut self.ang_vel);
             }
-            let jump_force = (up_dir * (jump::ACCEL * MASS)) * UU_TO_BT;
-            accum_lin_vel += (jump_force * INV_MASS) * TICK_TIME;
-        }
+            (axes_up * (jump::ACCEL * MASS)) * UU_TO_BT
+        } else {
+            Vec3A::ZERO
+        };
 
-        // 3c. `update_auto_flip` (`world_contact_normal` is guaranteed `None`).
+        // `update_auto_flip` (`world_contact_normal` is guaranteed `None`).
         if self.state.is_auto_flipping {
             if self.state.auto_flip_timer <= 0.0 {
                 self.state.is_auto_flipping = false;
                 self.state.auto_flip_timer = 0.0;
             } else {
-                self.ang_vel += self.state.phys.rot_mat.x_axis
-                    * autoflip::ANG_VEL_DELTA
-                    * self.state.auto_flip_torque_scale;
-                limit_vels(&mut self.lin_vel, &mut self.ang_vel);
+                self.ang_vel += auto_flip_delta(
+                    tick_start_basis,
+                    cfg.inv_inertia_local,
+                    axes_fwd,
+                    self.state.auto_flip_torque_scale,
+                );
                 self.state.auto_flip_timer -= TICK_TIME;
             }
         }
 
-        // 3d. `update_double_jump_or_flip`.
+        // `update_double_jump_or_flip`.
         let prev_is_flipping = self.state.is_flipping;
         let prev_flip_time = self.state.flip_time;
         let flip_ended = if is_on_ground {
@@ -615,7 +777,7 @@ impl FastPlaneCar {
             } else {
                 self.state.air_time_since_jump = 0.0;
             }
-            if jump_pressed && self.state.air_time_since_jump < jump::DOUBLEJUMP_MAX_DELAY {
+            if jump_press && self.state.air_time_since_jump < jump::DOUBLEJUMP_MAX_DELAY {
                 const PYR_SCALE: Vec3A = Vec3A::new(-1.0, 1.0, 1.0);
                 let dodge_input = quantize_axis_inputs(self.state.controls.pyr() * PYR_SCALE);
                 let input_magnitude =
@@ -626,8 +788,10 @@ impl FastPlaneCar {
                     && !self.state.has_flipped;
                 if can_use {
                     self.state.has_jumped = true;
+                    self.jump_blocked = true;
                     if is_flip_input {
                         self.state.flip_time = 0.0;
+                        self.flip_clock_started = true;
                         self.state.has_flipped = true;
                         self.state.is_flipping = true;
                         let mut dodge_dir = dodge_input;
@@ -642,8 +806,8 @@ impl FastPlaneCar {
                             Vec3A::ZERO,
                             dodge_dir,
                         );
+                        self.state.flip_rel_torque = Vec3A::new(-dodge_dir.y, dodge_dir.x, 0.0);
                         if deadzone_dodge_dir.length_squared() > f32::EPSILON * f32::EPSILON {
-                            self.state.flip_rel_torque = Vec3A::new(-dodge_dir.y, dodge_dir.x, 0.0);
                             let should_dodge_backwards = if forward_speed_uu.abs() < 100.0 {
                                 deadzone_dodge_dir.x.is_sign_negative()
                             } else {
@@ -672,7 +836,7 @@ impl FastPlaneCar {
                             initial_dodge_vel.y *= ((flip::SIDE_IMPULSE_MAX_SPEED_SCALE - 1.0)
                                 * forward_speed_ratio)
                                 + 1.0;
-                            let forward_dir_2d = dodge_direction(forward_dir);
+                            let forward_dir_2d = dodge_direction(axes_fwd);
                             let right_dir_2d = Vec3A::new(-forward_dir_2d.y, forward_dir_2d.x, 0.0);
                             let final_delta_vel = initial_dodge_vel.x * forward_dir_2d
                                 + initial_dodge_vel.y * right_dir_2d;
@@ -681,7 +845,15 @@ impl FastPlaneCar {
                             limit_vels(&mut self.lin_vel, &mut self.ang_vel);
                         }
                     } else {
-                        let jump_impulse = (up_dir * (jump::IMMEDIATE_FORCE * MASS)) * UU_TO_BT;
+                        if cfg.three_wheels {
+                            self.ang_vel += three_wheel_jump_torque_delta(
+                                self.pos_bt,
+                                tick_start_basis,
+                                cfg.inv_inertia_local,
+                                axes,
+                            );
+                        }
+                        let jump_impulse = (axes_up * (jump::IMMEDIATE_FORCE * MASS)) * UU_TO_BT;
                         self.lin_vel += jump_impulse * INV_MASS;
                         limit_vels(&mut self.lin_vel, &mut self.ang_vel);
                         self.state.has_double_jumped = true;
@@ -704,11 +876,130 @@ impl FastPlaneCar {
             }
         };
 
-        // 3e. `update_air_torque`.
+        if self.state.is_jumping {
+            self.jump_inactive = 0.0;
+        } else {
+            self.jump_inactive += TICK_TIME;
+        }
+
+        let wheel_forward_speed_uu = if self.lin_vel == lin_vel_before_jump {
+            forward_speed_uu
+        } else {
+            tick_forward.dot(quantize_vel_ue3(
+                self.lin_vel * BT_TO_UU,
+                quantize::VEL_SCALE,
+            ))
+        };
+
+        // 3b. `update_wheel_controls`.
+        let handbrake_delta = if self.state.controls.handbrake {
+            drive::POWERSLIDE_RISE_RATE
+        } else {
+            -drive::POWERSLIDE_FALL_RATE
+        } * TICK_TIME;
+        self.state.handbrake_val = (self.state.handbrake_val + handbrake_delta).clamp(0.0, 1.0);
+
+        let proc_throttle = quant_throttle;
+        let proc_steer = quant_steer;
+        let real_throttle = proc_throttle;
+        let abs_forward_speed_uu = wheel_forward_speed_uu.abs();
+        let mut real_brake = 0.0f32;
+        let mut engine_throttle = real_throttle;
+        if !self.state.controls.handbrake {
+            if real_throttle.abs() > drive::THROTTLE_DEADZONE {
+                if abs_forward_speed_uu > drive::STOPPING_FORWARD_VEL
+                    && real_throttle.signum() != wheel_forward_speed_uu.signum()
+                {
+                    real_brake = 1.0;
+                    if abs_forward_speed_uu > drive::BRAKING_NO_THROTTLE_SPEED_THRESH {
+                        engine_throttle = 0.0;
+                    }
+                }
+            } else {
+                engine_throttle = 0.0;
+                real_brake = if abs_forward_speed_uu < drive::STOPPING_FORWARD_VEL {
+                    1.0
+                } else {
+                    drive::COASTING_BRAKE_FACTOR
+                };
+            }
+        }
+        const ENGINE_FORCE_UU: f32 = 288_000.0;
+        const BRAKE_FORCE_UU: f32 = 10_500.0;
+        let drive_speed_scale = if engine_throttle != 0.0 {
+            DRIVE_SPEED_TORQUE_FACTOR.get_output(wheel_forward_speed_uu)
+        } else {
+            1.0
+        };
+        let mut drive_engine_force =
+            ((drive_speed_scale * (engine_throttle * ENGINE_FORCE_UU)) * 0.25) * UU_TO_BT;
+        let drive_brake_force = ((real_brake * BRAKE_FORCE_UU) * 0.25) * UU_TO_BT;
+        let steer_angle = if proc_steer == 0.0 {
+            0.0
+        } else if let Some((steer_deg, ps_deg)) = cfg.stock_steer_deg {
+            let mut angle = steer_deg.get_output(abs_forward_speed_uu);
+            if self.state.handbrake_val != 0.0 {
+                angle +=
+                    (ps_deg.get_output(abs_forward_speed_uu) - angle) * self.state.handbrake_val;
+            }
+            (angle * proc_steer).to_radians()
+        } else {
+            let mut angle = cfg.steer_angle_curve.get_output(abs_forward_speed_uu);
+            if self.state.handbrake_val != 0.0 {
+                let ps = cfg
+                    .powerslide_steer_angle_curve
+                    .get_output(abs_forward_speed_uu);
+                angle += (ps - angle) * self.state.handbrake_val;
+            }
+            angle * proc_steer
+        };
+
+        // 3c. Sticky force (`prior_up`).
+        let plane_ray_normal = self.plane.ray_normal();
+        let prior_up = if self.sticky_gate_prev {
+            let mut sum = Vec3A::ZERO;
+            for _ in 0..self.world_wheels_prev {
+                sum += plane_ray_normal;
+            }
+            Some(sum.try_normalize().unwrap_or(self.rot_mat.z_axis))
+        } else if is_on_ground && num_wheels_prev > 0 {
+            let mut sum = Vec3A::ZERO;
+            for hit in self.state.wheels_with_contact().iter().flatten() {
+                sum += hit.hit_normal;
+            }
+            Some(sum.try_normalize().unwrap_or(self.rot_mat.z_axis))
+        } else {
+            None
+        };
+        if let Some(upwards_dir) = prior_up {
+            let full_stick =
+                proc_throttle != 0.0 || abs_forward_speed_uu > drive::STOPPING_FORWARD_VEL;
+            let sticky_base = if cfg.three_wheels { 0.0 } else { 0.5 };
+            let sticky_full = if cfg.three_wheels {
+                1.5
+            } else {
+                sticky_base + 1.0
+            };
+            let sticky_target = if full_stick { sticky_full } else { sticky_base };
+            let sticky_force_scale =
+                upwards_dir.z.abs() * (sticky_base - sticky_target) + sticky_target;
+            let sticky_accel = -GRAVITY_Z.abs() * sticky_force_scale;
+            linear_force += ((upwards_dir * sticky_accel) * UU_TO_BT) * MASS;
+        }
+
+        // 3d. `update_air_torque`.
         if !is_on_ground {
             let allow_dodge = num_wheels_prev < 3;
             let allow_air = num_wheels_prev == 0;
-            if self.state.is_flipping && allow_dodge && self.state.flip_rel_torque != Vec3A::ZERO {
+            let lead_torque = if cfg.three_wheels && allow_air && self.state.is_boosting {
+                three_wheel_air_torque(self.pos_bt, axes)
+            } else {
+                Vec3A::ZERO
+            };
+            let flip_world_torque = if self.state.is_flipping
+                && allow_dodge
+                && self.state.flip_rel_torque != Vec3A::ZERO
+            {
                 let rel_dodge_torque = self.state.flip_rel_torque;
                 let mut pitch_scale = 1.0;
                 if rel_dodge_torque.y != 0.0
@@ -727,40 +1018,30 @@ impl FastPlaneCar {
                     0.0,
                 ));
                 dodge_torque.y *= pitch_scale;
-                dodge_torque *= TICK_TIME;
-                let world_torque = Vec3A::new(
-                    (dodge_torque.y * right_dir.x + dodge_torque.x * forward_dir.x)
-                        + dodge_torque.z * up_dir.x,
-                    (dodge_torque.y * right_dir.y + dodge_torque.x * forward_dir.y)
-                        + dodge_torque.z * up_dir.y,
-                    (dodge_torque.y * right_dir.z + dodge_torque.x * forward_dir.z)
-                        + dodge_torque.z * up_dir.z,
-                );
-                accum_ang_vel += world_torque;
-            }
+                Some(
+                    (dodge_torque.y * axes_right + dodge_torque.x * axes_fwd)
+                        + dodge_torque.z * axes_up,
+                )
+            } else {
+                None
+            };
+
             if allow_air {
                 let inputs = quantize_axis_inputs(self.state.controls.pyr());
-                let mut pitch_torque_scale = 1.0;
-                if inputs != Vec3A::ZERO
-                    && (prev_is_flipping
-                        || self.state.is_flipping
-                        || prev_flip_time < flip::PITCHLOCK_EXTRA_TIME)
-                {
-                    pitch_torque_scale = 0.0;
-                }
-                let dirs = Mat3A::from_cols(-right_dir, up_dir, -forward_dir);
-                let scaled_inputs = inputs * Vec3A::new(pitch_torque_scale, 1.0, 1.0);
-                let torque = if inputs != Vec3A::ZERO {
-                    dirs * (scaled_inputs * air_control::TORQUE)
-                } else {
-                    Vec3A::ZERO
-                };
-                let retain = (Vec3A::ONE - scaled_inputs.abs()).with_z(1.0);
-                let damping = dirs
-                    * (dirs.transpose_mul_vec3a(self.state.phys.ang_vel)
-                        * air_control::DAMPING
-                        * retain);
-                accum_ang_vel += (torque - damping) * air_control::TORQUE_APPLY_SCALE * TICK_TIME;
+                let pitch_locked = prev_is_flipping
+                    || self.state.is_flipping
+                    || ((self.state.has_flipped || self.flip_clock_started)
+                        && prev_flip_time < flip::PITCHLOCK_EXTRA_TIME);
+                let pitch_torque_scale = if pitch_locked { 0.0 } else { 1.0 };
+                accum_ang_vel += air_control_ang_delta(
+                    self.inv_inertia_world,
+                    axes,
+                    self.state.phys.ang_vel,
+                    inputs,
+                    pitch_torque_scale,
+                    lead_torque,
+                    flip_world_torque.unwrap_or(Vec3A::ZERO),
+                );
 
                 let throttle_scale = if self.state.is_boosting {
                     1.0
@@ -768,40 +1049,56 @@ impl FastPlaneCar {
                     quant_throttle
                 };
                 if throttle_scale != 0.0 {
-                    let force = ((forward_dir * (drive::THROTTLE_AIR_ACCEL * MASS))
+                    linear_force += ((axes_fwd * (drive::THROTTLE_AIR_ACCEL * MASS))
                         * throttle_scale)
                         * UU_TO_BT;
-                    accum_lin_vel += (force * INV_MASS) * TICK_TIME;
                 }
+            } else if let Some(flip_torque) = flip_world_torque {
+                accum_ang_vel += world_torque_ang_delta(self.inv_inertia_world, flip_torque);
             }
         }
 
-        // 3f. `update_auto_roll` (partial 1-3 wheel world contact).
+        // 3e. `update_auto_roll` (partial 1-3 wheel world contact, 4-wheel cars only).
         let world_wheels = usize::from(self.world_wheels_prev);
+        let mut accum_lin_vel = Vec3A::ZERO;
         if quant_throttle != 0.0
+            && !cfg.three_wheels
             && !self.state.is_flipping
             && !flip_ended
             && world_wheels > 0
             && world_wheels < 4
             && self.sticky_gate_prev
         {
-            let ground_up_dir = plane_normal;
+            let ground_up_dir = prior_up.unwrap();
             let ground_down_dir = -ground_up_dir;
-            let cross_right = ground_up_dir.cross(forward_dir);
+            let cross_right = ground_up_dir.cross(axes_fwd);
             let cross_fwd = ground_down_dir.cross(cross_right);
-            let right_factor = 1.0 - right_dir.dot(cross_right).clamp(0.0, 1.0);
-            let fwd_factor = 1.0 - forward_dir.dot(cross_fwd).clamp(0.0, 1.0);
-            let torque_right = forward_dir * -right_dir.dot(ground_up_dir).signum() * right_factor;
-            let torque_fwd = right_dir * forward_dir.dot(ground_up_dir).signum() * fwd_factor;
-            accum_lin_vel += ground_down_dir * (autoroll::FORCE * UU_TO_BT * TICK_TIME);
-            accum_ang_vel += (torque_fwd + torque_right) * (autoroll::TORQUE * TICK_TIME);
+            let right_dot = axes_right.dot(cross_right).clamp(0.0, 1.0);
+            let forward_dot = axes_fwd.dot(cross_fwd).clamp(0.0, 1.0);
+            let forward_axis = if axes_right.dot(ground_up_dir) >= 0.0 {
+                -axes_fwd
+            } else {
+                axes_fwd
+            };
+            let right_axis = if axes_fwd.dot(ground_up_dir) < 0.0 {
+                -axes_right
+            } else {
+                axes_right
+            };
+            let right_factor = (1.0 - right_dot) * autoroll::TORQUE;
+            let forward_factor = (1.0 - forward_dot) * autoroll::TORQUE;
+            let torque = forward_factor * right_axis + right_factor * forward_axis;
+            accum_lin_vel += ground_down_dir * const { autoroll::FORCE * UU_TO_BT * TICK_TIME };
+            accum_ang_vel +=
+                torque_delta_transposed(tick_start_basis, cfg.inv_inertia_local, torque)
+                    * TICK_TIME;
         }
 
-        // 3g. `update_boost`.
+        // 3f. `update_boost`.
         let mut apply_boost = false;
         if self.state.is_boosting {
-            let cost = boost::USED_PER_SECOND * TICK_TIME;
-            self.state.boost = (self.state.boost - cost).max(0.0);
+            self.boost_amount = (self.boost_amount - BOOST_COST).max(0.0);
+            self.state.boost = self.boost_amount * 100.0;
             let depleted = self.state.boost == 0.0;
             let latch_expired =
                 !self.state.controls.boost && self.state.boosting_time >= boost::MIN_TIME;
@@ -826,30 +1123,36 @@ impl FastPlaneCar {
             self.state.time_since_boosted += TICK_TIME;
         }
         if apply_boost {
-            let boost_dir = self.world_quat * Vec3A::X;
-            let force = (boost_dir * (boost::ACCEL_GROUND * MASS)) * UU_TO_BT;
-            accum_lin_vel += (force * INV_MASS) * TICK_TIME;
+            linear_force += (tick_forward * (boost::ACCEL_GROUND * MASS)) * UU_TO_BT;
         }
-        self.state.boost = self.state.boost.clamp(0.0, boost::MAX);
+        if self.state.boost < 0.0 || self.state.boost > boost::MAX {
+            self.boost_amount = self.state.boost.clamp(0.0, boost::MAX) / 100.0;
+            self.state.boost = self.boost_amount * 100.0;
+            if self.state.boost > boost::MAX {
+                self.state.boost = boost::MAX;
+            }
+        }
 
-        // 3h. `bullet_vehicle.update` against `self.plane` (stack-only wheel locals).
+        // 3g. `bullet_vehicle.update` against `self.plane` (array order 0..4).
         let chassis_trans = Affine3A {
             matrix3: self.rot_mat,
             translation: self.pos_bt,
         };
         let chassis_translation = self.pos_bt;
+        let chassis_right = self.rot_mat.y_axis;
+        let chassis_up = self.rot_mat.z_axis;
         let mut sources = [Vec3A::ZERO; 4];
         let mut targets = [Vec3A::ZERO; 4];
         for i in 0..4 {
             let hp = chassis_trans.transform_point3a(cfg.wheel_conn_cs[i]);
             sources[i] = hp;
-            targets[i] = hp - (up_dir * cfg.wheel_ray_len[i]);
+            targets[i] = hp - (chassis_up * cfg.wheel_ray_len[i]);
         }
         let hits = cast_wheel_rays_plane(self.plane, cfg.min_hit_dist_sq, &sources, &targets);
 
         let mut wheel_bools = [false; 4];
         let mut num_wheels_in_contact = 0u8;
-        let mut w_cp = [Vec3A::ZERO; 4];
+        let mut w_offset = [Vec3A::ZERO; 4];
         let mut w_axle = [Vec3A::ZERO; 4];
         let mut w_vel_cp = [Vec3A::ZERO; 4];
         let mut w_sus_len = [0.0f32; 4];
@@ -861,11 +1164,11 @@ impl FastPlaneCar {
 
         let mut front_axle_cached: Option<Vec3A> = None;
         let non_sticky_scale = if quant_throttle == 0.0 {
-            curves::NON_STICKY_FRICTION_FACTOR.get_output(plane_normal.z)
+            curves::NON_STICKY_FRICTION_FACTOR.get_output(plane_ray_normal.z)
         } else {
             1.0
         };
-        let denom = plane_normal.dot(up_dir);
+        let denom = plane_ray_normal.dot(chassis_up);
         let (denom_ok, inv_denom) = if denom > 0.1 {
             (true, 1.0 / denom)
         } else {
@@ -880,19 +1183,19 @@ impl FastPlaneCar {
             num_wheels_in_contact += 1;
             let axle_dir = if i < 2 {
                 *front_axle_cached.get_or_insert_with(|| {
-                    Quat::from_axis_angle(up_dir.normalize().into(), steer_angle) * right_dir
+                    steered_right_column(chassis_up, chassis_right, steer_angle)
                 })
             } else {
-                right_dir
+                chassis_right
             };
-            w_cp[i] = cp;
             w_axle[i] = axle_dir;
 
-            let wheel_trace_len_sq = (sources[i] - cp).dot(up_dir);
+            let wheel_trace_len_sq = (sources[i] - cp).dot(chassis_up);
             let rel_pos = cp - chassis_translation;
+            w_offset[i] = rel_pos;
             let vel_cp = self.lin_vel + self.ang_vel.cross(rel_pos);
             w_vel_cp[i] = vel_cp;
-            let proj_vel = plane_normal.dot(vel_cp);
+            let proj_vel = plane_ray_normal.dot(vel_cp);
             w_sus_rel_vel[i] = if denom_ok { proj_vel * inv_denom } else { 0.0 };
             w_inv_dot[i] = inv_denom;
             w_sus_len[i] = (wheel_trace_len_sq - cfg.wheel_radius[i]).min(cfg.wheel_max_sus[i]);
@@ -901,19 +1204,16 @@ impl FastPlaneCar {
                 let distance = wheel_trace_len_sq - cfg.wheel_pushback_thresh[i];
                 let positional_error = WHEEL_PUSHBACK_ERP * -distance / TICK_TIME;
                 let vel_error = -proj_vel;
-                let c0 = rel_pos.cross(plane_normal);
-                let vec = self
-                    .inv_inertia_world
-                    .transpose_mul_vec3a(c0)
-                    .cross(rel_pos);
-                let jac_diag_ab_inv = 1.0 / (INV_MASS + plane_normal.dot(vec));
+                let torque_axis = rel_pos.cross(plane_ray_normal);
+                let vec = (self.inv_inertia_world * torque_axis).cross(rel_pos);
+                let jac_diag_ab_inv = 1.0 / (INV_MASS + plane_ray_normal.dot(vec));
                 let normal_impulse =
                     (positional_error * jac_diag_ab_inv + vel_error * jac_diag_ab_inv).max(0.0);
                 w_extra_pb[i] = normal_impulse / 4.0;
             }
 
             // `refresh_friction_curves`.
-            let long_dir = axle_dir.cross(plane_normal);
+            let long_dir = axle_dir.cross(plane_ray_normal);
             let wheel_delta = sources[i] - chassis_translation;
             let cross_vec = (self.ang_vel.cross(wheel_delta) + self.lin_vel) * BT_TO_UU;
             let base_friction = cross_vec.dot(axle_dir).abs();
@@ -950,8 +1250,8 @@ impl FastPlaneCar {
         }
 
         if num_wheels_in_contact > 0 {
-            // 1. Suspension impulses in `COMBINE_ORDER`.
-            for i in COMBINE_ORDER {
+            // 1. Suspension impulses in array order `0..4`.
+            for i in 0..4 {
                 if !wheel_bools[i] {
                     continue;
                 }
@@ -968,26 +1268,42 @@ impl FastPlaneCar {
                     continue;
                 }
                 let base_force_scale = wheels_sus * TICK_TIME + w_extra_pb[i];
-                let contact_offset = w_cp[i] - chassis_translation;
-                let f = plane_normal * base_force_scale;
+                let f = plane_ray_normal * base_force_scale;
                 self.lin_vel += f * INV_MASS;
-                self.ang_vel += self.inv_inertia_world * contact_offset.cross(f);
+                self.ang_vel += self
+                    .inv_inertia_world
+                    .transpose_mul_vec3a(w_offset[i].cross(f));
             }
 
-            // 2. Compute friction impulses in `COMBINE_ORDER` (after all suspension impulses).
+            // 2. Compute friction impulses in array order `0..4` (after all suspension impulses).
+            let dt_scale = TICK_TIME * FRICTION_SCALE;
             let mut w_imp = [Vec3A::ZERO; 4];
-            for i in COMBINE_ORDER {
+            for i in 0..4 {
                 if !wheel_bools[i] {
                     continue;
                 }
-                let axle_dir = w_axle[i].normalize_or_zero();
-                let forward_dir = plane_normal.cross(axle_dir).normalize_or_zero();
+                let axle_dir = w_axle[i];
+                let forward_dir = plane_ray_normal.cross(axle_dir).normalize_or_zero();
 
-                let rel_pos1 = w_cp[i] - self.pos_bt;
-                let vel1 = self.lin_vel + self.ang_vel.cross(rel_pos1);
-                let a_j = self.rot_mat.transpose_mul_vec3a(rel_pos1.cross(axle_dir));
-                let jac_diag_ab = INV_MASS + (cfg.inv_inertia_local * a_j).dot(a_j);
-                let side_impulse = -0.2 * axle_dir.dot(vel1) * (1.0 / jac_diag_ab);
+                let rel_pos = w_offset[i];
+                let lin = self.lin_vel;
+                let ang = self.ang_vel;
+                let ang_cross_rel = Vec3A::new(
+                    ang.y * rel_pos.z - ang.z * rel_pos.y,
+                    ang.z * rel_pos.x - ang.x * rel_pos.z,
+                    ang.x * rel_pos.y - ang.y * rel_pos.x,
+                );
+                let rel_cross_normal = Vec3A::new(
+                    rel_pos.y * axle_dir.z - rel_pos.z * axle_dir.y,
+                    rel_pos.z * axle_dir.x - rel_pos.x * axle_dir.z,
+                    rel_pos.x * axle_dir.y - rel_pos.y * axle_dir.x,
+                );
+                let vel = lin + ang_cross_rel;
+                let aj = self.rot_mat.transpose_mul_vec3a(rel_cross_normal);
+                let weighted = (cfg.inv_inertia_local * aj) * aj;
+                let a_diag = INV_MASS + ((weighted.x + weighted.y) + weighted.z);
+                let out_rel_vel = axle_dir.dot(vel);
+                let side_impulse = (-0.2 * out_rel_vel) * (1.0 / a_diag);
 
                 let rolling_friction = if drive_engine_force == 0.0 {
                     if drive_brake_force == 0.0 {
@@ -997,17 +1313,18 @@ impl FastPlaneCar {
                         let rel_vel = w_vel_cp[i].dot(forward_dir);
                         (-rel_vel * ROLLING_FRICTION_SCALE)
                             .clamp(-drive_brake_force, drive_brake_force)
+                            * dt_scale
                     }
                 } else {
-                    -drive_engine_force / FRICTION_SCALE
+                    -drive_engine_force * TICK_TIME
                 };
-                w_imp[i] = (forward_dir * rolling_friction * w_long_f[i]
-                    + axle_dir * side_impulse * w_lat_f[i])
-                    * FRICTION_SCALE;
+                let roll = rolling_friction * w_long_f[i];
+                let side = (side_impulse * dt_scale) * w_lat_f[i];
+                w_imp[i] = forward_dir * roll + axle_dir * side;
             }
 
-            // 3. Apply friction impulses in `COMBINE_ORDER`.
-            for i in COMBINE_ORDER {
+            // 3. Apply friction impulses in array order `0..4`.
+            for i in 0..4 {
                 if !wheel_bools[i] {
                     continue;
                 }
@@ -1015,35 +1332,63 @@ impl FastPlaneCar {
                 if (impulse.x * impulse.x + impulse.y * impulse.y) + impulse.z * impulse.z == 0.0 {
                     continue;
                 }
-                let wheel_contact_offset = w_cp[i] - chassis_translation;
-                let contact_up_dot = up_dir.dot(wheel_contact_offset);
-                let mut wheel_rel_pos = wheel_contact_offset - up_dir * contact_up_dot;
+                let contact_offset = w_offset[i];
+                let contact_up_dot = chassis_up.dot(contact_offset);
+                let mut wheel_rel_pos = contact_offset - chassis_up * contact_up_dot;
                 if cfg.three_wheels {
-                    wheel_rel_pos -= up_dir * (4.0 * UU_TO_BT);
+                    wheel_rel_pos -= chassis_up * (4.0 * UU_TO_BT);
                 }
-                let v = impulse * TICK_TIME;
-                self.lin_vel += v * INV_MASS;
-                self.ang_vel += self.inv_inertia_world * wheel_rel_pos.cross(v);
+                self.lin_vel += impulse * INV_MASS;
+                self.ang_vel += self
+                    .inv_inertia_world
+                    .transpose_mul_vec3a(wheel_rel_pos.cross(impulse));
             }
         }
 
-        // 3i. `update_contact_state`.
+        // 3h. Combined linear force + auto-flip speed cap.
+        let total_force = (linear_force + jump_force) + GRAVITY_FORCE;
+        if total_force != Vec3A::ZERO {
+            accum_lin_vel += (total_force * INV_MASS) * TICK_TIME;
+        }
+        if self.state.is_auto_flipping {
+            self.ang_vel = limit_length(self.ang_vel, car_consts::MAX_ANG_SPEED);
+        }
+
+        // 3i. `update_contact_state` + flat-ground jump re-arm.
         let now_on_ground = num_wheels_in_contact >= 3;
         self.state.set_contact_flags(now_on_ground, wheel_bools);
         self.sticky_gate_prev = num_wheels_in_contact > 0;
         self.world_wheels_prev = num_wheels_in_contact;
 
-        // 4. Bullet step (0 contact manifolds).
-        accum_lin_vel += GRAVITY_BT * TICK_TIME;
+        if self.state.has_jumped
+            && !self.state.is_jumping
+            && now_on_ground
+            && plane_ray_normal.z > jump::FLAT_GROUND_NORMAL_Z
+        {
+            if self.jump_elapsed >= jump::GROUND_REARM_TIME {
+                self.state.has_jumped = false;
+            } else if self.jump_elapsed_unknown {
+                return false;
+            }
+        }
+        if self.state.is_jumping || self.state.has_jumped {
+            self.jump_elapsed += TICK_TIME;
+        } else {
+            self.jump_elapsed = 0.0;
+            self.jump_elapsed_unknown = false;
+        }
+
+        // 4. Bullet step (0 contact manifolds, gravity already in total_force).
         self.lin_vel += accum_lin_vel;
         self.ang_vel += accum_ang_vel;
         self.pos_bt += self.lin_vel * TICK_TIME;
         integrate_orientation(&mut self.rot_mat, &mut self.world_quat, self.ang_vel);
-        self.inv_inertia_world = get_inertia_tensor(self.rot_mat, cfg.inv_inertia_local);
+        self.inv_inertia_world = world_inverse_inertia(self.rot_mat, cfg.inv_inertia_local);
 
         // 5. Post-tick update + finish_physics_tick.
         self.state.phys.rot_mat = self.rot_mat;
-        let speed_squared = (self.lin_vel * BT_TO_UU).length_squared();
+        let vel_uu = self.lin_vel * BT_TO_UU;
+        let speed_squared = vel_uu.length_squared();
         if self.state.is_supersonic {
             if speed_squared >= START_SPEED_SQ {
                 self.state.supersonic_grace_timer = 0.0;
@@ -1094,7 +1439,7 @@ impl FastPlaneCar {
         self.state.bump_cooldown_timer = (self.state.bump_cooldown_timer - TICK_TIME).max(0.0);
         self.state.set_prev_controls(self.state.controls);
         self.state.phys.pos = self.pos_bt * BT_TO_UU;
-        self.state.phys.vel = self.lin_vel * BT_TO_UU;
+        self.state.phys.vel = vel_uu;
         self.state.phys.ang_vel = self.ang_vel;
 
         self.plane.contains_pos(self.state.phys.pos)
@@ -1387,7 +1732,7 @@ mod tests {
                 } else {
                     0.0
                 };
-                st.has_jumped = !gnd && rng.bool(0.6);
+                st.has_jumped = if gnd { rng.bool(0.2) } else { rng.bool(0.6) };
                 st.is_jumping = st.has_jumped && rng.bool(0.3);
                 st.jump_ticks = if st.is_jumping {
                     (rng.next_u32() % 20) + 1
@@ -1397,7 +1742,12 @@ mod tests {
                 st.jump_hold_broken = rng.bool(0.2);
                 st.has_flipped = st.has_jumped && !st.is_jumping && rng.bool(0.3);
                 st.is_flipping = st.has_flipped && rng.bool(0.6);
-                st.flip_time = rng.f32(0.0, 0.9);
+                st.flip_time = if !st.has_flipped && !st.is_flipping && rng.bool(0.35) {
+                    // Explicitly cover RocketSim 0.4.0's unstarted flip clock (`flip_time == 0.0`).
+                    0.0
+                } else {
+                    rng.f32(0.0, 0.9)
+                };
                 if st.has_flipped {
                     let ang = rng.f32(0.0, std::f32::consts::TAU);
                     st.flip_rel_torque = Vec3A::new(ang.cos(), ang.sin(), 0.0);
@@ -1418,7 +1768,7 @@ mod tests {
 
                 arena.clear_persistent_manifolds();
                 arena.reset_car_transient_contacts(0);
-                arena.set_car_state_full(0, st);
+                arena.seed_car_state(0, st);
                 arena.refresh_car_sticky_gate(0);
                 let mut fast = FastPlaneCar::new(st, &fast_cfg, plane);
 
@@ -1473,6 +1823,110 @@ mod tests {
         assert!(
             ceiling_checked_ticks > 500,
             "too few ceiling ticks verified: {ceiling_checked_ticks}"
+        );
+    }
+
+    #[test]
+    fn fast_plane_car_matches_ground_rearm_vs_jump_block_and_unknown_bailout() {
+        let meshes =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../collision_meshes");
+        let alt_meshes = std::path::Path::new(r"C:\stainless2\collision_meshes");
+        let mesh_dir = if meshes.join("soccar").is_dir() {
+            meshes
+        } else if alt_meshes.join("soccar").is_dir() {
+            alt_meshes.to_path_buf()
+        } else {
+            eprintln!("skipping fast_plane jump rearm test: local meshes missing");
+            return;
+        };
+        crate::Meshes::load(&mesh_dir).expect("meshes");
+
+        let mut cfg = ArenaConfig::new(GameMode::Soccar);
+        cfg.mem_weight_mode = ArenaMemWeightMode::Light;
+        cfg.mutators.demo_mode = DemoMode::Disabled;
+        cfg.mutators.boost_pads_enabled = false;
+        cfg.custom_boost_pads = Some(vec![BoostPadConfig {
+            pos: Vec3A::new(0.0, 0.0, -10_000.0),
+            is_big: false,
+        }]);
+        let mut arena = Arena::new_with_config(cfg);
+        arena.add_car(Team::Blue, Hitbox::Octane.config());
+        let mut b = BallState::default();
+        b.phys.pos = Vec3A::new(5200.0, 5600.0, 1800.0);
+        arena.set_ball_state(b);
+        arena.sleep_ball();
+        let fast_cfg = FastPlaneConfig::new(Hitbox::Octane.config());
+
+        // Part 1: Tap-jump while downward velocity keeps all 4 wheels on the flat floor (no liftoff,
+        // no chassis scrape): `has_jumped` re-arms at `GROUND_REARM_TIME` (0.0499 s = tick 6), while
+        // `jump_blocked` blocks a second jump until `JUMP_BLOCK_TIME` (0.125 s = 15 inactive ticks).
+        let mut st = CarState::DEFAULT;
+        st.phys.pos = Vec3A::new(0.0, 0.0, 22.0);
+        st.phys.vel = Vec3A::new(500.0, 0.0, -340.0);
+        st.phys.rot_mat = Mat3A::IDENTITY;
+        st.phys.ang_vel = Vec3A::ZERO;
+        st.set_contact_flags(true, [true; 4]);
+        st.flip_time = 0.0;
+
+        arena.clear_persistent_manifolds();
+        arena.reset_car_transient_contacts(0);
+        arena.seed_car_state(0, st);
+        arena.refresh_car_sticky_gate(0);
+        let mut fast = FastPlaneCar::new(st, &fast_cfg, FlatPlane::Floor);
+
+        let mut saw_rearm_while_blocked = false;
+        let mut blocked_press_rejected = false;
+        let mut later_press_succeeded = false;
+        for tick in 0..30 {
+            let jump = tick == 0 || tick == 10 || tick == 22;
+            let ctrl = CarControls {
+                throttle: 1.0,
+                jump,
+                ..CarControls::default()
+            };
+            assert!(
+                fast.step_tick(&fast_cfg, ctrl),
+                "expected FastPlaneCar to stay on Floor at tick {tick}"
+            );
+            arena.set_car_controls(0, ctrl);
+            arena.step_tick();
+            let rs = arena.get_car_state(0);
+            assert_car_bit_exact(&fast.state, rs, &format!("rearm_block tick={tick}"));
+            if tick < 22 {
+                assert!(rs.is_on_ground(), "must remain grounded at tick {tick}");
+            }
+            if tick == 8 {
+                assert!(!rs.has_jumped && !rs.is_jumping);
+                assert!(fast.jump_blocked);
+                saw_rearm_while_blocked = true;
+            }
+            if tick == 10 {
+                // `has_jumped` was false, yet `jump_blocked` must reject the jump press!
+                assert!(!rs.is_jumping && !rs.has_jumped);
+                blocked_press_rejected = true;
+            }
+            if tick == 22 {
+                assert!(rs.is_jumping && rs.has_jumped);
+                later_press_succeeded = true;
+            }
+        }
+        assert!(saw_rearm_while_blocked && blocked_press_rejected && later_press_succeeded);
+
+        // Part 2: `jump_elapsed_unknown` bailout when seeded with `has_jumped && !is_jumping` on flat
+        // ground (RocketSim's private `jump_elapsed` cannot be read from `CarState`).
+        let mut unknown = CarState::DEFAULT;
+        unknown.phys.pos = Vec3A::new(0.0, 0.0, 17.01);
+        unknown.phys.vel = Vec3A::new(300.0, 0.0, 0.0);
+        unknown.phys.rot_mat = Mat3A::IDENTITY;
+        unknown.set_contact_flags(true, [true; 4]);
+        unknown.has_jumped = true;
+        unknown.is_jumping = false;
+        unknown.jump_ticks = 4;
+        let mut fast_unknown = FastPlaneCar::new(unknown, &fast_cfg, FlatPlane::Floor);
+        assert!(fast_unknown.jump_elapsed_unknown);
+        assert!(
+            !fast_unknown.step_tick(&fast_cfg, CarControls::default()),
+            "FastPlaneCar must bail out to Arena when jump_elapsed_unknown on flat ground"
         );
     }
 }

@@ -51,11 +51,11 @@ impl Simulator<'_, '_> {
                     .spawn_demolished = true;
             }
             let slot = player.get();
-            let mut state = *self.arena.get_car_state(slot);
-            if !state.is_demoed || goal_explosion {
-                state.is_demoed = true;
-                state.demo_respawn_timer = 3.0;
-                self.arena.set_car_state_full(slot, state);
+            if !self.arena.get_car_state(slot).is_demoed || goal_explosion {
+                self.arena.edit_car_state(slot, |state| {
+                    state.is_demoed = true;
+                    state.demo_respawn_timer = 3.0;
+                });
                 self.arena.refresh_car_sticky_gate(slot);
             }
             if goal_explosion {
@@ -114,7 +114,7 @@ impl Simulator<'_, '_> {
             }
             self.diagnostics.flip_resets_observed += 1;
             let slot = player.get();
-            let mut state = *self.arena.get_car_state(slot);
+            let state = self.arena.get_car_state(slot);
             if state.is_demoed
                 || !(state.has_jumped
                     || state.has_double_jumped
@@ -123,10 +123,7 @@ impl Simulator<'_, '_> {
             {
                 continue;
             }
-            reset_flip(&mut state);
-            let controls = *self.arena.get_car_controls(slot);
-            self.arena.set_car_state_full(slot, state);
-            self.arena.set_car_controls(slot, controls);
+            self.arena.edit_car_state(slot, reset_flip);
             self.diagnostics.flip_resets_applied += 1;
             // A reset refreshes the car as touching the ground does: the action counters it has now are its new
             // baseline, so the counter rule does not set the flags it just cleared again.
@@ -146,9 +143,11 @@ pub(super) fn reset_flip(state: &mut CarState) {
     state.has_double_jumped = false;
     state.has_flipped = false;
     // RocketSim's `flip_time` is the time since the flip activity last changed and keeps the pitch locked below
-    // 0.3 s: touching restarts it only for a car still flipping (as landing does).
+    // 0.3 s once the flip clock has started: touching restarts it only for a car still flipping (as landing
+    // does). In RocketSim 0.4.0, seeding `flip_time = 0.0` with `!is_flipping && !has_flipped` would leave
+    // `flip_clock_started = false`, so start the post-flip clock at `TICK_TIME` as landing mid-flip does.
     if state.is_flipping {
-        state.flip_time = 0.0;
+        state.flip_time = rocketsim::consts::TICK_TIME;
     }
     state.is_flipping = false;
     state.is_jumping = false;

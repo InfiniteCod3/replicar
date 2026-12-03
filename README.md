@@ -24,7 +24,7 @@ changes four parts of the reconstruction pipeline:
   half-tick early-arrival jitter in update chains; bridges ball runs across bounces and gaps with ball-only RocketSim
   rollouts; aligns car and ball runs at observed contacts.
 - **Physics parity, fast bit-exact steppers, and simulation fits (`air`, `fast_air`, `fast_plane`, `infer`, `simulate`,
-  `resets`)**: matches RocketSim 0.3.7 tick angular-velocity clamping and flip torque in the air BVP solver; adds
+  `resets`)**: matches RocketSim 0.4.0 tick angular-velocity clamping and flip torque in the air BVP solver; adds
   bit-exact pure-Rust steppers for free air (`FreeAirCar`) and single-plane ground driving (`FastPlaneCar`) with
   per-tick ball clearance, exact boost-pad trigger cylinder checks, and velocity-aware distant-ball parking; tracks
   persistent per-player control shifts for leading remote cars; fits continuous analog ground `(steer, throttle)`

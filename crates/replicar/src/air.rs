@@ -77,15 +77,26 @@ pub fn fly(
     fly_locked(rot_start, ang_vel_start, segments, 0)
 }
 
-/// The ticks, from a car state's own tick, for which RocketSim (from 0.2.12) locks its pitch: while `flip_time`
-/// is below 0.3 s, which it is for 0.3 s after a flip ends (it counts from there, also on the ground). 0 for
-/// a car still flipping, which the air fits fly through RocketSim itself.
+/// The ticks, from a car state's own tick, for which RocketSim locks its pitch once the flip clock has
+/// started: while `flip_time` is below 0.3 s, which it is for 0.3 s after a flip ends (it counts from there,
+/// also on the ground). 0 for a car still flipping, which the air fits fly through RocketSim itself.
 #[must_use]
 pub fn pitch_lock_ticks(flip_time: f32) -> u32 {
     const PITCHLOCK_EXTRA_TIME: f32 = 0.3;
     ((PITCHLOCK_EXTRA_TIME - flip_time) * 120.0 - 1e-3)
         .ceil()
         .max(0.0) as u32
+}
+
+/// RocketSim 0.4.0 pitch-lock duration for a non-flipping car state: a zero `flip_time` with no prior flip
+/// (`!is_flipping && !has_flipped`) does not start the flip clock, so pitch is unlocked (`0` ticks).
+#[must_use]
+pub(crate) fn state_pitch_lock_ticks(flip_time: f32, is_flipping: bool, has_flipped: bool) -> u32 {
+    if flip_time > 0.0 || is_flipping || has_flipped {
+        pitch_lock_ticks(flip_time)
+    } else {
+        0
+    }
 }
 
 #[inline]
@@ -185,7 +196,7 @@ pub(crate) struct FlipKinematics {
     pub flip_rel_torque: Vec3A,
 }
 
-/// Tick-start `(forward, up)` axes for an airborne flipping (or post-flip) car under RocketSim 0.3.7's flip
+/// Tick-start `(forward, up)` axes for an airborne flipping (or post-flip) car under RocketSim 0.4.0's flip
 /// torque, one-sided pitch cancel, and air-control torque/damping.
 #[must_use]
 pub(crate) fn fly_flip_axes(
@@ -198,6 +209,7 @@ pub(crate) fn fly_flip_axes(
     let total: usize = segments.iter().map(|&(_, n)| n as usize).sum();
     let mut axes = Vec::with_capacity(total);
     let (mut rot, mut omega) = (rot_start, ang_vel_start);
+    let mut flip_clock_started = flip.flip_time > 0.0 || flip.is_flipping || flip.has_flipped;
     for &(controls, ticks) in segments {
         for _ in 0..ticks {
             axes.push((rot.x_axis, rot.z_axis));
@@ -208,6 +220,7 @@ pub(crate) fn fly_flip_axes(
             let prev_is_flipping = flip.is_flipping;
             let prev_flip_time = flip.flip_time;
             if flip.is_flipping {
+                flip_clock_started = true;
                 let still = flip.has_flipped && flip.flip_time < flip_consts::TORQUE_TIME;
                 flip.is_flipping = still;
                 flip.flip_time = if still {
@@ -240,7 +253,8 @@ pub(crate) fn fly_flip_axes(
             let any = pitch != 0.0 || yaw != 0.0 || roll != 0.0;
             let pitch_locked = prev_is_flipping
                 || flip.is_flipping
-                || prev_flip_time < flip_consts::PITCHLOCK_EXTRA_TIME;
+                || ((flip.has_flipped || flip_clock_started)
+                    && prev_flip_time < flip_consts::PITCHLOCK_EXTRA_TIME);
             let eff_pitch = if pitch_locked { 0.0 } else { pitch };
             let dir_pitch = -right_dir;
             let dir_yaw = up_dir;
@@ -1041,6 +1055,10 @@ mod tests {
         assert_eq!(pitch_lock_ticks(0.25), 6);
         assert_eq!(pitch_lock_ticks(0.3), 0);
         assert_eq!(pitch_lock_ticks(2.0), 0);
+        assert_eq!(state_pitch_lock_ticks(0.0, false, false), 0);
+        assert_eq!(state_pitch_lock_ticks(0.0, false, true), 36);
+        assert_eq!(state_pitch_lock_ticks(0.25, false, false), 6);
+        assert_eq!(state_pitch_lock_ticks(0.3, false, true), 0);
     }
 
     #[test]

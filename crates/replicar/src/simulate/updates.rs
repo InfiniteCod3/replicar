@@ -186,13 +186,18 @@ pub(super) fn limit_velocities(arena: &mut Arena, car_count: usize) {
         (speed > maximum).then(|| velocity * (maximum / speed))
     };
     for index in 0..car_count {
-        let mut state = *arena.get_car_state(index);
+        let state = arena.get_car_state(index);
         let linear = limit(state.phys.vel, CAR_MAX_SPEED);
         let angular = limit(state.phys.ang_vel, CAR_MAX_ANGULAR_SPEED);
         if linear.is_some() || angular.is_some() {
-            state.phys.vel = linear.unwrap_or(state.phys.vel);
-            state.phys.ang_vel = angular.unwrap_or(state.phys.ang_vel);
-            arena.set_car_state_full(index, state);
+            arena.edit_car_state(index, |s| {
+                if let Some(vel) = linear {
+                    s.phys.vel = vel;
+                }
+                if let Some(ang_vel) = angular {
+                    s.phys.ang_vel = ang_vel;
+                }
+            });
         }
     }
     let mut ball = *arena.get_ball_state();

@@ -770,7 +770,7 @@ pub fn rebase_tick(tick: Option<u64>, source_tick: u64, target_tick: u64) -> Opt
 /// rebasing `last_extra_hit_tick` into the scratch arena's own tick counter (`rebase_car_ticks`).
 pub(crate) fn seed_scratch_car(scratch: &mut Arena, state: CarState, source_tick: u64) {
     let target_tick = scratch.tick_count();
-    scratch.set_car_state_full(0, rebase_car_ticks(state, source_tick, target_tick));
+    scratch.seed_car_state(0, rebase_car_ticks(state, source_tick, target_tick));
     scratch.refresh_car_sticky_gate(0);
 }
 
@@ -830,13 +830,18 @@ fn limit_reported_velocities(arena: &mut Arena, car_count: usize) {
         (speed > maximum).then(|| velocity * (maximum / speed))
     };
     for index in 0..car_count {
-        let mut state = *arena.get_car_state(index);
+        let state = arena.get_car_state(index);
         let linear = limit(state.phys.vel, CAR_MAX_SPEED);
         let angular = limit(state.phys.ang_vel, CAR_MAX_ANGULAR_SPEED);
         if linear.is_some() || angular.is_some() {
-            state.phys.vel = linear.unwrap_or(state.phys.vel);
-            state.phys.ang_vel = angular.unwrap_or(state.phys.ang_vel);
-            arena.set_car_state_full(index, state);
+            arena.edit_car_state(index, |s| {
+                if let Some(vel) = linear {
+                    s.phys.vel = vel;
+                }
+                if let Some(ang_vel) = angular {
+                    s.phys.ang_vel = ang_vel;
+                }
+            });
         }
     }
     let mut ball = *arena.get_ball_state();
@@ -1664,8 +1669,8 @@ pub fn convert_observations_with(
                 } else {
                     *arena.get_car_state(slot)
                 };
-                let mut dirty = apply_body(&mut state.phys, &car.body, frame.index, new_lifetime)
-                    || new_lifetime;
+                let mut pose_dirty =
+                    apply_body(&mut state.phys, &car.body, frame.index, new_lifetime);
                 // Before its first rigid-body packet a car starts from the replay's spawn trajectory (inferred),
                 // not from RocketSim's default pose or from the previous car of its player.
                 if car.body.position.is_none()
@@ -1678,7 +1683,7 @@ pub fn convert_observations_with(
                     }
                     state.phys.vel = Vec3A::ZERO;
                     state.phys.ang_vel = Vec3A::ZERO;
-                    dirty = true;
+                    pose_dirty = true;
                     diagnostics.cars_started_from_spawn_trajectory += 1;
                 }
                 // The spawn pose is an inference, not a body: the car it stands for must not hit the ball or other
@@ -1698,7 +1703,7 @@ pub fn convert_observations_with(
                     if state.is_demoed && !dead_shells.contains_key(&slot) {
                         state.is_demoed = false;
                         state.demo_respawn_timer = 0.0;
-                        dirty = true;
+                        pose_dirty = true;
                     }
                 }
                 if car.body.position.is_none()
@@ -1709,7 +1714,7 @@ pub fn convert_observations_with(
                     if !state.is_demoed || state.demo_respawn_timer < 3.0 {
                         state.is_demoed = true;
                         state.demo_respawn_timer = 3.0;
-                        dirty = true;
+                        pose_dirty = true;
                     }
                 } else if car.body.position.is_some()
                     && spawn_held.remove(&slot).is_some()
@@ -1717,11 +1722,11 @@ pub fn convert_observations_with(
                 {
                     state.is_demoed = false;
                     state.demo_respawn_timer = 0.0;
-                    dirty = true;
+                    pose_dirty = true;
                 }
                 let sleeping_now = zero_sleeping_velocity(&mut state.phys, &car.body, frame.index);
                 if let Some(changed) = sleeping_now {
-                    dirty |= changed;
+                    pose_dirty |= changed;
                     sleeping_inferred.push(Some(car.actor_id));
                     diagnostics.sleeping_car_packets += 1;
                 }
@@ -1744,7 +1749,7 @@ pub fn convert_observations_with(
                     if state.is_demoed && !spawn_held.contains_key(&slot) {
                         state.is_demoed = false;
                         state.demo_respawn_timer = 0.0;
-                        dirty = true;
+                        pose_dirty = true;
                     }
                     diagnostics.dead_shells_released += 1;
                 }
@@ -1787,7 +1792,7 @@ pub fn convert_observations_with(
                 {
                     state.is_demoed = true;
                     state.demo_respawn_timer = 3.0;
-                    dirty = true;
+                    pose_dirty = true;
                 }
                 if car.player_link_active
                     && state.is_demoed
@@ -1800,15 +1805,19 @@ pub fn convert_observations_with(
                     state.is_demoed = false;
                     state.demo_respawn_timer = 0.0;
                     diagnostics.active_pawn_demo_corrections += 1;
-                    dirty = true;
+                    pose_dirty = true;
                 }
+                let mut boost_dirty = false;
                 if let Some(boost) = &car.boost
                     && should_apply(boost, frame.index, new_lifetime)
                 {
-                    state.boost = boost.value;
-                    dirty = true;
+                    state.boost = boost.value.clamp(0.0, rocketsim::consts::car::boost::MAX);
+                    boost_dirty = true;
                 }
 
+                let was_has_flipped = state.has_flipped;
+                let was_is_flipping = state.is_flipping;
+                let mut action_dirty = false;
                 let mut dodge_jump_control = false;
                 let mut dodge_pitch_control = 0.0;
                 let mut dodge_yaw_control = 0.0;
@@ -1851,7 +1860,7 @@ pub fn convert_observations_with(
                                 state.is_flipping = true;
                                 state.flip_rel_torque = Vec3A::new(tx / 2.60, ty / 2.24, 0.0);
                                 state.flip_time = 0.0;
-                                dirty = true;
+                                action_dirty = true;
                             }
                         }
                     }
@@ -1881,7 +1890,7 @@ pub fn convert_observations_with(
                             // impulse; only the state flags are missing.
                             state.has_jumped = true;
                             state.has_double_jumped = true;
-                            dirty = true;
+                            action_dirty = true;
                         }
                     }
                 }
@@ -1919,7 +1928,7 @@ pub fn convert_observations_with(
                         state.air_time_since_jump = state
                             .air_time_since_jump
                             .max(since(&car.inputs.jump_active_raw));
-                        dirty = true;
+                        action_dirty = true;
                     }
                     // An action whose counter changed this frame, or whose dodge is planned for
                     // later, is applied by the simulation itself; setting its flag first would
@@ -1929,21 +1938,35 @@ pub fn convert_observations_with(
                     if double_jumped && !state.has_double_jumped && !acting {
                         state.has_double_jumped = true;
                         state.has_jumped = true;
-                        dirty = true;
+                        action_dirty = true;
                     }
                     if flipped && !state.has_flipped && !acting {
                         state.has_flipped = true;
                         state.has_jumped = true;
                         // Time since the flip, so the pitch lock after a flip ends on time.
                         state.flip_time = since(&car.inputs.dodge_active_raw).min(1.0);
-                        dirty = true;
+                        action_dirty = true;
                     }
                 }
 
-                if dirty {
-                    arena.set_car_state_full(slot, state);
+                let flip_started = (!was_has_flipped && state.has_flipped)
+                    || (!was_is_flipping && state.is_flipping);
+                if new_lifetime {
+                    arena.seed_car_state(slot, state);
                     // RocketSim asks for this after teleporting a car mid-drive (`arena/base.rs`).
                     arena.refresh_car_sticky_gate(slot);
+                } else if flip_started {
+                    arena.seed_car_state(slot, state);
+                    if pose_dirty {
+                        arena.refresh_car_sticky_gate(slot);
+                    }
+                } else if pose_dirty || action_dirty {
+                    arena.edit_car_state(slot, |s| *s = state);
+                    if pose_dirty {
+                        arena.refresh_car_sticky_gate(slot);
+                    }
+                } else if boost_dirty {
+                    arena.set_car_boost(slot, state.boost);
                 }
                 let mut controls = controls_from_observation(car);
                 let key = (car.actor_id, car.actor_created_frame);
@@ -2211,10 +2234,9 @@ pub fn convert_observations_with(
                             {
                                 d.start_tick = (d.start_tick as i64 + i64::from(shift)) as u64;
                             } else if current.is_flipping {
-                                let mut adjusted = current;
-                                adjusted.flip_time =
-                                    (adjusted.flip_time + shift as f32 / 120.0).max(0.0);
-                                arena.set_car_state_full(slot, adjusted);
+                                arena.edit_car_state(slot, |s| {
+                                    s.flip_time = (s.flip_time + shift as f32 / 120.0).max(0.0);
+                                });
                             }
                         }
                         // Provenance: the interval this car's air controls were solved for (the span in
@@ -2408,11 +2430,11 @@ pub fn convert_observations_with(
                 if spawn_held.remove(&slot).is_some() {
                     spawn_demolished.insert((*victim, created));
                 }
-                let mut state = *arena.get_car_state(slot);
-                if !state.is_demoed || goal_explosion {
-                    state.is_demoed = true;
-                    state.demo_respawn_timer = 3.0;
-                    arena.set_car_state_full(slot, state);
+                if !arena.get_car_state(slot).is_demoed || goal_explosion {
+                    arena.edit_car_state(slot, |s| {
+                        s.is_demoed = true;
+                        s.demo_respawn_timer = 3.0;
+                    });
                     arena.refresh_car_sticky_gate(slot);
                 }
                 if goal_explosion {
@@ -2454,7 +2476,7 @@ pub fn convert_observations_with(
                     continue;
                 }
                 diagnostics.dodge_refreshes_observed += 1;
-                let mut state = *arena.get_car_state(slot);
+                let state = arena.get_car_state(slot);
                 if state.is_demoed
                     || !(state.has_jumped
                         || state.has_double_jumped
@@ -2464,19 +2486,20 @@ pub fn convert_observations_with(
                     continue;
                 }
                 // What RocketSim does on the tick a wheel touches something (`update_double_jump_or_flip`,
-                // and the re-arm of the jump on landing).
-                state.has_jumped = false;
-                state.has_double_jumped = false;
-                state.has_flipped = false;
-                state.is_flipping = false;
-                state.is_jumping = false;
-                state.flip_time = 0.0;
-                state.air_time = 0.0;
-                state.air_time_since_jump = 0.0;
-                // `set_car_state` overwrites the controls: keep them.
-                let controls = *arena.get_car_controls(slot);
-                arena.set_car_state_full(slot, state);
-                arena.set_car_controls(slot, controls);
+                // and the re-arm of the jump on landing). Keep `flip_time` at `TICK_TIME` only when
+                // landing mid-flip so the post-flip pitch lock matches RocketSim 0.4.0.
+                arena.edit_car_state(slot, |s| {
+                    s.has_jumped = false;
+                    s.has_double_jumped = false;
+                    s.has_flipped = false;
+                    if s.is_flipping {
+                        s.flip_time = rocketsim::consts::TICK_TIME;
+                    }
+                    s.is_flipping = false;
+                    s.is_jumping = false;
+                    s.air_time = 0.0;
+                    s.air_time_since_jump = 0.0;
+                });
                 diagnostics.dodge_refreshes_applied += 1;
             }
         }
@@ -2661,8 +2684,8 @@ pub fn convert_observations_with(
                         if demoed {
                             continue;
                         }
-                        let local = rot.transpose() * (ball - pos) - config.hitbox_pos_offset;
-                        let q = local.abs() - config.hitbox_size * 0.5;
+                        let local = rot.transpose() * (ball - pos) - config.hitbox_pos_offset();
+                        let q = local.abs() - config.hitbox_size() * 0.5;
                         let gap = q.max(Vec3A::ZERO).length() + q.max_element().min(0.0) - 91.25;
                         if here.is_none_or(|(_, g)| gap < g) {
                             here = Some((slot, gap));
@@ -3980,7 +4003,7 @@ mod tests {
         ] {
             let (actual_name, actual) = hitbox_for_body_product(product).unwrap();
             assert_eq!(actual_name, name);
-            assert_eq!(actual.hitbox_size, expected.hitbox_size);
+            assert_eq!(actual.hitbox_size(), expected.hitbox_size());
         }
         assert!(hitbox_for_body_product(13008).is_none());
     }
@@ -4259,7 +4282,7 @@ mod tests {
         let mut parked = BallState::default();
         parked.phys.pos = Vec3A::new(0.0, 0.0, 1800.0);
         truth.set_ball_state(parked);
-        truth.set_car_state_full(0, start);
+        truth.seed_car_state(0, start);
         let mut packets: Vec<CarState> = vec![*truth.get_car_state(0)];
         for tick in 1..=16u64 {
             truth.set_car_controls(
@@ -4390,7 +4413,7 @@ mod tests {
         let mut arena = Arena::new_with_config(config);
         arena.add_car(Team::Blue, CarBodyConfig::OCTANE);
         arena.set_ball_state(parked);
-        arena.set_car_state_full(0, start);
+        arena.seed_car_state(0, start);
         let (mut pending, mut ground, mut events) = (Vec::new(), vec![schedule], Vec::new());
         let mut air: Vec<AirSchedule> = Vec::new();
         step_ticks(
@@ -4413,7 +4436,7 @@ mod tests {
         let mut coasting = Arena::new_with_config(ArenaConfig::new(GameMode::Soccar));
         coasting.add_car(Team::Blue, CarBodyConfig::OCTANE);
         coasting.set_ball_state(parked);
-        coasting.set_car_state_full(0, start);
+        coasting.seed_car_state(0, start);
         for _ in 0..8 {
             coasting.step_tick();
         }
@@ -4436,7 +4459,7 @@ mod tests {
         start.phys.pos = Vec3A::new(0.0, 0.0, 17.0);
         start.phys.vel = Vec3A::new(500.0, 0.0, 0.0);
         start.set_contact_flags(true, [true; 4]);
-        truth.set_car_state_full(0, start);
+        truth.seed_car_state(0, start);
         let mut packets: Vec<CarState> = vec![*truth.get_car_state(0)];
         for tick in 1..=16u64 {
             truth.set_car_controls(
@@ -4571,7 +4594,7 @@ mod tests {
             let mut arena = Arena::new_with_config(config.clone());
             arena.add_car(Team::Blue, CarBodyConfig::OCTANE);
             arena.set_ball_state(parked);
-            arena.set_car_state_full(0, start);
+            arena.seed_car_state(0, start);
             let mut pending: Vec<PendingDodge> = Vec::new();
             let mut ground: Vec<GroundSchedule> = schedule.into_iter().collect();
             let mut events: Vec<SimEvent> = Vec::new();
@@ -4628,7 +4651,7 @@ mod tests {
         start.set_contact_flags(false, start.wheels_with_contact().map(|w| w.is_some()));
         start.has_jumped = true;
         start.air_time_since_jump = 0.05;
-        truth.set_car_state_full(0, start);
+        truth.seed_car_state(0, start);
         let mut packets: Vec<CarState> = vec![*truth.get_car_state(0)];
         for tick in 1..=16u64 {
             let mut controls = CarControls::default();
@@ -4768,7 +4791,7 @@ mod tests {
         let mut car = CarState::default();
         car.phys.pos = Vec3A::new(pad.x, pad.y, 17.0);
         car.boost = 0.0;
-        scratch.set_car_state_full(0, car);
+        scratch.seed_car_state(0, car);
         for _ in 0..10 {
             scratch.step_tick();
         }
@@ -4793,7 +4816,7 @@ mod tests {
         start.set_contact_flags(false, start.wheels_with_contact().map(|w| w.is_some()));
         start.has_jumped = true;
         start.air_time_since_jump = 0.05;
-        truth.set_car_state_full(0, start);
+        truth.seed_car_state(0, start);
         let mut states = vec![*truth.get_car_state(0)];
         for tick in 1..=11u64 {
             let mut controls = CarControls::default();
@@ -5004,7 +5027,7 @@ mod tests {
         start.set_contact_flags(false, start.wheels_with_contact().map(|w| w.is_some()));
         start.has_jumped = true;
         start.air_time_since_jump = 0.05;
-        truth.set_car_state_full(0, start);
+        truth.seed_car_state(0, start);
         let mut packets: Vec<CarState> = vec![*truth.get_car_state(0)];
         for tick in 1..=16u64 {
             let mut controls = CarControls::default();
@@ -5147,7 +5170,7 @@ mod tests {
         start.phys.pos = Vec3A::new(0.0, 0.0, 17.0);
         start.phys.vel = Vec3A::new(500.0, 0.0, 0.0);
         start.set_contact_flags(true, [true; 4]);
-        truth.set_car_state_full(0, start);
+        truth.seed_car_state(0, start);
         let mut packets: Vec<CarState> = vec![*truth.get_car_state(0)];
         for tick in 1..=24u64 {
             let mut controls = CarControls::default();
@@ -5318,7 +5341,7 @@ mod tests {
         state.has_double_jumped = true;
         // Long after any flip: RocketSim (from 0.2.12) locks the pitch while `flip_time` is below 0.3 s.
         state.flip_time = 1.0;
-        arena.set_car_state_full(0, state);
+        arena.seed_car_state(0, state);
         for &(controls, ticks) in segments {
             arena.set_car_controls(
                 0,
@@ -5861,7 +5884,7 @@ mod tests {
         car.phys.vel = Vec3A::new(0.0, 1400.0, 0.0);
         car.phys.rot_mat = Mat3A::from_cols(Vec3A::Y, -Vec3A::X, Vec3A::Z);
         car.set_contact_flags(true, [true; 4]);
-        arena.set_car_state_full(0, car);
+        arena.seed_car_state(0, car);
         let mut ball = BallState::default();
         ball.phys.pos = Vec3A::new(0.0, 0.0, 93.15);
         arena.set_ball_state(ball);

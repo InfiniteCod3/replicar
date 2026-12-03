@@ -82,8 +82,8 @@ impl BallRecord {
 
 impl CarRecord {
     /// RocketSim keeps the contact cache private: the ground flag and the touching wheels go in through
-    /// `set_contact_flags`, the previous controls through `set_prev_controls`, and the world-contact normal, which
-    /// has no setter, through the state's serde form. Fields the record does not store (and any a later RocketSim
+    /// `set_contact_flags`, the previous controls through `set_prev_controls`, and the world-contact normal
+    /// through `set_world_contact_normal`. Fields the record does not store (and any a later RocketSim
     /// release adds) keep their defaults.
     fn to_rocketsim(&self) -> CarState {
         let mut state = CarState::DEFAULT;
@@ -115,19 +115,9 @@ impl CarRecord {
         state.demo_respawn_timer = self.demo_respawn_timer;
         state.set_contact_flags(self.is_on_ground, self.wheels_with_contact);
         state.set_prev_controls(self.previous_controls.to_rocketsim());
-        match self.world_contact_normal {
-            Some(normal) => with_world_contact_normal(state, normal),
-            None => state,
-        }
+        state.set_world_contact_normal(self.world_contact_normal.map(vec3));
+        state
     }
-}
-
-/// `state` with the world-contact normal set, through serde (the only way in while RocketSim's contact cache is
-/// private).
-fn with_world_contact_normal(state: CarState, normal: [f32; 3]) -> CarState {
-    let mut value = serde_json::to_value(state).expect("a car state serializes");
-    value["cache"]["world_contact_normal"] = serde_json::json!(normal);
-    serde_json::from_value(value).expect("a car state deserializes")
 }
 
 fn hitbox(name: &str) -> Result<CarBodyConfig, RestoreError> {
@@ -300,7 +290,7 @@ pub fn apply_soccar_state_to_arena(
         crate::conversion::rebase_tick(ball.ds_info.last_damage_tick, source_tick, arena_tick);
     arena.set_ball_state(ball);
     for (index, (_, car)) in snapshot.cars.iter().enumerate() {
-        arena.set_car_state_full(
+        arena.seed_car_state(
             index,
             crate::conversion::rebase_car_ticks(*car, source_tick, arena_tick),
         );
@@ -358,7 +348,9 @@ mod tests {
         original.cars[0].1.has_flipped = true;
         original.cars[0].1.flip_rel_torque = Vec3A::new(0.1, 0.2, 0.3);
         original.cars[0].1.jump_ticks = 17;
-        original.cars[0].1 = with_world_contact_normal(original.cars[0].1, [0.0, 0.0, 1.0]);
+        original.cars[0]
+            .1
+            .set_world_contact_normal(Some(Vec3A::new(0.0, 0.0, 1.0)));
         original.boost_pads[0].1.cooldown = 2.0;
         let slots = vec![
             CarSlot {
@@ -432,7 +424,7 @@ mod tests {
             car.phys.rot_mat = Mat3A::from_cols(Vec3A::Y, -Vec3A::X, Vec3A::Z);
             car.set_contact_flags(true, [true; 4]);
             car.controls.throttle = 1.0;
-            source.set_car_state_full(0, car);
+            source.seed_car_state(0, car);
             let mut ball = BallState::default();
             ball.phys.pos = Vec3A::new(0.0, 0.0, 93.15);
             source.set_ball_state(ball);

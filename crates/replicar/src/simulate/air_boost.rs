@@ -72,7 +72,7 @@ impl AirThrottleSchedule {
     }
 }
 
-/// RocketSim 0.3.7 free-flight linear integration (gravity, air throttle, boost force, 0.1 s boost latch,
+/// RocketSim 0.4.0 free-flight linear integration (gravity, air throttle, boost force, 0.1 s boost latch,
 /// boost consumption, and 2,300 UU/s speed limit) along tick-start `forwards`.
 #[derive(Clone, Copy)]
 struct AirPhysics {
@@ -153,7 +153,10 @@ fn sim_air_linear(
             && (FLIP_Z_DAMP_START..=FLIP_TORQUE_TIME).contains(&flip_time)
             && (vel.z < 0.0 || flip_time < FLIP_Z_DAMP_END)
         {
-            vel.z *= 1.0 - FLIP_Z_DAMP_120;
+            let dv = (-vel.z) * FLIP_Z_DAMP_120;
+            if dv.abs() >= car_consts::flip::Z_DAMP_MIN_SPEED {
+                vel.z += dv;
+            }
         }
         let (fwd, up) = axes[i];
         // Held jump acceleration (`update_jump`).
@@ -895,7 +898,8 @@ impl<'a> Simulator<'a, '_> {
                 },
             )
         } else {
-            let lock = air::pitch_lock_ticks(state.flip_time);
+            let lock =
+                air::state_pitch_lock_ticks(state.flip_time, state.is_flipping, state.has_flipped);
             air::fly_locked_axes(state.phys.rot_mat, state.phys.ang_vel, &segs, lock)
         }
     }
@@ -991,7 +995,7 @@ mod tests {
         start.phys.ang_vel = Vec3A::new(0.5, -1.0, 1.5);
         start.flip_time = 1.0;
         start.boost = 35.0;
-        arena.set_car_state_full(0, start);
+        arena.seed_car_state(0, start);
 
         let air = AirControls {
             pitch: 0.4,
@@ -1085,7 +1089,7 @@ mod tests {
         fast.flip_time = 1.0;
         fast.boost = 50.0;
         fast.controls.jump = true;
-        arena.set_car_state_full(0, fast);
+        arena.seed_car_state(0, fast);
         let air = AirControls {
             pitch: 0.7,
             yaw: 0.0,
@@ -1147,7 +1151,7 @@ mod tests {
         flip.flip_time = 0.12;
         flip.flip_rel_torque = Vec3A::new(-0.5, 0.866, 0.0);
         flip.boost = 40.0;
-        arena.set_car_state_full(0, flip);
+        arena.seed_car_state(0, flip);
         arena.refresh_car_contacts(0);
         let flip_air = AirControls {
             pitch: 0.6,
