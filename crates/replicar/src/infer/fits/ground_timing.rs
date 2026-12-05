@@ -1,10 +1,12 @@
 //! When the observed throttle, steer, handbrake and boost changes took effect.
 
+use std::mem::MaybeUninit;
+
 use glam::{Mat3A, Quat, Vec3A};
 use replicar_format::FrameIndex;
 use rocketsim::{ActivationState, Arena, BallState, CarControls, CarState, GameMode};
 
-use super::ground_controls::{GroundTarget, refine_ground_controls, rot_err_vec};
+use super::ground_controls::{GroundTarget, refine_ground_controls_with_fast, rot_err_vec};
 use super::jump_timing::WIDE_MIN_SHIFT;
 use super::{
     FitContext, GroundSchedule, network_controls, prepare_ball_mode, same_car, seed_car, vec3,
@@ -20,13 +22,25 @@ use crate::infer::FitQuery;
 /// Shifts, in ticks later than the midpoint rule, tried for the observed control changes. A client's replay
 /// shows another car's control changes up to 40 ticks before their effect and some 24 after it (RESULTS.md,
 /// "Client replays: the ground timing fit's shifts").
-const SHIFTS: std::ops::RangeInclusive<i64> = -24..=40;
+const SHIFT_MIN: i64 = -24;
+const SHIFT_MAX: i64 = 40;
+const NUM_SHIFTS: usize = (SHIFT_MAX - SHIFT_MIN + 1) as usize;
+const SHIFTS: std::ops::RangeInclusive<i64> = SHIFT_MIN..=SHIFT_MAX;
 
-/// Early-exit cost threshold for the shift sweep: `pos * (1/3) + vel/50 + rot/0.02 + ang/0.3 < 0.004`
-/// means `< 0.012 UU`, `< 0.2 UU/s`, `< 0.0046 deg`, and `< 0.0012 rad/s` simultaneously.
-/// Early exit triggers only after `preferred`, every adjacent shift with `|shift - preferred| <= 1`
+/// Immediate early-exit cost threshold for the shift sweep: `pos * (1/3) + vel/50 + rot/0.02 + ang/0.3 < 0.025`
+/// means `< 0.075 UU` pos / `< 1.25 UU/s` vel combined, already well within downstream polish range.
+/// Triggers only after `preferred`, every adjacent shift with `|shift - preferred| <= 1`
 /// present in `SHIFTS`, and shift `0` (for the midpoint-rule tie-break) have been evaluated.
-const SHIFT_EARLY_EXIT_COST: f32 = 0.004;
+const SHIFT_EARLY_EXIT_COST: f32 = 0.025;
+
+/// Stage-1 local half-window around `preferred`, maximum outward expansion when the best sits on
+/// the `±6` edge and is still strictly improving outward, and Stage-1 stop threshold.
+const STAGE1_RADIUS: i64 = 6;
+const STAGE1_EXPAND_MAX: i64 = 10;
+const STAGE1_STOP_COST: f32 = 0.18;
+
+/// Stage-2 global coarse stride over `SHIFTS` (always including `SHIFT_MAX`) when Stage 1 `best_cost >= 0.18`.
+const STAGE2_STRIDE: i64 = 3;
 
 /// The longest boost, in midpoint-rule ticks from the frame that shows it on to the one that shows it off, whose
 /// release may lie before the network's: RocketSim, like the game, keeps boosting for 0.1 s (12 ticks) after a
@@ -62,7 +76,7 @@ pub(super) struct TickCtrl {
 /// RocketSim quantizes `throttle` and `steer` unnegated via `quantize_axis_input` (taking a separate SIMD
 /// path when either raw axis is `NaN`), so matching packed keys yield bit-identical steps.
 #[inline]
-fn pack_quantized_ctrl(c: TickCtrl) -> u32 {
+pub(super) fn pack_quantized_ctrl(c: TickCtrl) -> u32 {
     u32::from(quantize_axis_byte(c.throttle))
         | (u32::from(quantize_axis_byte(c.steer)) << 8)
         | (u32::from(c.handbrake) << 16)
@@ -167,7 +181,7 @@ impl FastCar {
     }
 
     #[inline]
-    pub(super) fn step_tick(
+    pub(super) fn step_tick_mode<const PROBE: bool>(
         &mut self,
         cfg: &FastPlaneConfig,
         world: Option<&SoccarStaticWorld>,
@@ -176,22 +190,58 @@ impl FastCar {
         match self {
             Self::Plane(fast) => {
                 let prev = *fast;
-                if fast.step_tick(cfg, controls) {
+                let stepped = if PROBE {
+                    fast.step_tick_probe(cfg, controls)
+                } else {
+                    fast.step_tick(cfg, controls)
+                };
+                if stepped {
                     return true;
                 }
                 if let Some(w) = world
                     && FastMeshCar::can_start(&prev.state)
                 {
                     let mut mesh = FastMeshCar::new_from_plane(prev);
-                    if mesh.step_tick(cfg, w, controls) {
+                    let mesh_stepped = if PROBE {
+                        mesh.step_tick_probe(cfg, w, controls)
+                    } else {
+                        mesh.step_tick(cfg, w, controls)
+                    };
+                    if mesh_stepped {
                         *self = Self::Mesh(mesh);
                         return true;
                     }
                 }
                 false
             }
-            Self::Mesh(mesh) => world.is_some_and(|w| mesh.step_tick(cfg, w, controls)),
+            Self::Mesh(mesh) => world.is_some_and(|w| {
+                if PROBE {
+                    mesh.step_tick_probe(cfg, w, controls)
+                } else {
+                    mesh.step_tick(cfg, w, controls)
+                }
+            }),
         }
+    }
+
+    #[inline]
+    pub(super) fn step_tick(
+        &mut self,
+        cfg: &FastPlaneConfig,
+        world: Option<&SoccarStaticWorld>,
+        controls: CarControls,
+    ) -> bool {
+        self.step_tick_mode::<false>(cfg, world, controls)
+    }
+
+    #[inline]
+    pub(super) fn step_tick_probe(
+        &mut self,
+        cfg: &FastPlaneConfig,
+        world: Option<&SoccarStaticWorld>,
+        controls: CarControls,
+    ) -> bool {
+        self.step_tick_mode::<true>(cfg, world, controls)
     }
 }
 
@@ -454,27 +504,38 @@ impl ExactBallCache {
         })
     }
 
+    /// Returns the exact cached [`BallState`] at `step` once the lazy ball trajectory is ready.
+    #[inline]
+    pub(super) fn state_at(&self, step: usize) -> Option<&BallState> {
+        (self.state == BallCacheState::Ready)
+            .then(|| self.states.get(step))
+            .flatten()
+    }
+
     #[cfg(test)]
     pub(super) fn is_populated(&self) -> bool {
         self.state == BallCacheState::Ready && !self.states.is_empty()
     }
 
     #[cfg(test)]
-    pub(super) fn is_invalid(&self) -> bool {
+    fn is_invalid(&self) -> bool {
         self.state == BallCacheState::Invalid
     }
 
     #[cfg(test)]
-    pub(super) fn exact_len(&self) -> usize {
+    fn exact_len(&self) -> usize {
         self.states.len()
     }
 }
 
 /// Rolls `fast` forward over `tape`, seamlessly promoting `FastPlaneCar -> FastMeshCar` on plane
 /// exit and checking ball clearance at ticks `0..=tape.len()` via `ball_cache`.
+///
+/// When `PROBE` is `true`, steps with unquantized `step_tick_probe` for candidate screening and
+/// finite-difference Jacobian columns only; `PROBE = false` matches `Arena::step_tick()` bit-for-bit.
 #[allow(clippy::too_many_arguments)]
 #[inline]
-pub(super) fn roll_fast_ground(
+pub(super) fn roll_fast_ground_mode<const PROBE: bool>(
     mut fast: FastCar,
     fast_cfg: &FastPlaneConfig,
     world: Option<&SoccarStaticWorld>,
@@ -501,7 +562,7 @@ pub(super) fn roll_fast_ground(
             boost: c.boost,
             ..CarControls::default()
         };
-        if !fast.step_tick(fast_cfg, world, ctrl) {
+        if !fast.step_tick_mode::<PROBE>(fast_cfg, world, ctrl) {
             return None;
         }
         let step = k + 1;
@@ -514,155 +575,947 @@ pub(super) fn roll_fast_ground(
     Some(fast)
 }
 
-/// Sweeps `SHIFTS` outward from `preferred`, returning `(chosen_shift, chosen_cost, recorded_shift)`.
+/// Stack-allocated [`FastCar`] trajectory prefix keyed by quantized [`TickCtrl`] words.
 ///
-/// Early exit fires only after evaluating `preferred`, all adjacent shifts `preferred ± 1` inside
-/// `SHIFTS`, and shift `0`, once the best finite cost so far is strictly below
-/// [`SHIFT_EARLY_EXIT_COST`]. Preserves the midpoint-rule (`shift == 0`) tie-break unless another
-/// shift improves by more than `1e-6`.
+/// The `PROBE` const generic enforces strict compile-time isolation between unquantized
+/// `step_tick_probe` (`PROBE = true`) prefixes and bit-exact `step_tick` (`PROBE = false`) prefixes.
+/// Uses `MaybeUninit<FastCar>` so creating a slot touches zero car-state bytes on intervals that
+/// exit early; `FastCar: Copy`, so no destructor logic is needed.
+pub(super) struct FastPrefix<const STATES: usize, const PROBE: bool> {
+    keys: [u32; STATES],
+    cars: [MaybeUninit<FastCar>; STATES],
+    pub(super) pos: [Vec3A; STATES],
+    /// Number of initialized entries in `cars[..count]` and `pos[..count]`; when `count >= 1`,
+    /// `keys[..count - 1]` are the quantized control keys transitioning `0 -> count - 1`.
+    pub(super) count: usize,
+    pub(super) using_exact: bool,
+}
+
+impl<const STATES: usize, const PROBE: bool> FastPrefix<STATES, PROBE> {
+    #[inline]
+    pub(super) fn new() -> Self {
+        Self {
+            keys: [0; STATES],
+            cars: [const { MaybeUninit::uninit() }; STATES],
+            pos: [Vec3A::ZERO; STATES],
+            count: 0,
+            using_exact: false,
+        }
+    }
+
+    #[inline]
+    pub(super) fn clear(&mut self) {
+        self.count = 0;
+        self.using_exact = false;
+    }
+
+    #[inline]
+    pub(super) fn car(&self, idx: usize) -> FastCar {
+        assert!(idx < self.count);
+        // SAFETY: `cars[..self.count]` is always initialized via `set_root`, `write_step`, or
+        // `copy_prefix_from`, and `FastCar: Copy`.
+        unsafe { self.cars[idx].assume_init() }
+    }
+
+    #[inline]
+    pub(super) fn set_root(&mut self, car: FastCar, pos: Vec3A, using_exact: bool) {
+        self.cars[0].write(car);
+        self.pos[0] = pos;
+        self.count = 1;
+        self.using_exact = using_exact;
+    }
+
+    #[inline]
+    pub(super) fn write_step(
+        &mut self,
+        step: usize,
+        key: u32,
+        car: FastCar,
+        pos: Vec3A,
+        using_exact: bool,
+    ) {
+        debug_assert!(step >= 1 && step < STATES && step <= self.count);
+        self.keys[step - 1] = key;
+        self.cars[step].write(car);
+        self.pos[step] = pos;
+        self.count = step + 1;
+        self.using_exact = using_exact;
+    }
+
+    #[inline]
+    fn copy_prefix_from(&mut self, src: &Self, steps: usize) {
+        assert!(steps < src.count && steps < STATES);
+        self.keys[..steps].copy_from_slice(&src.keys[..steps]);
+        self.cars[..=steps].copy_from_slice(&src.cars[..=steps]);
+        self.pos[..=steps].copy_from_slice(&src.pos[..=steps]);
+        self.count = steps + 1;
+        self.using_exact = src.using_exact;
+    }
+
+    #[inline]
+    fn lcp(&self, cand_keys: &[u32]) -> usize {
+        if self.count <= 1 {
+            return 0;
+        }
+        let limit = (self.count - 1).min(cand_keys.len());
+        let mut k = 0;
+        while k < limit && self.keys[k] == cand_keys[k] {
+            k += 1;
+        }
+        k
+    }
+
+    /// Rolls `tape` reusing the longest matching cached prefix; when `UPDATE` is `true`,
+    /// stores the newly stepped root/suffix entries into `self`.
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    fn roll<const UPDATE: bool>(
+        &mut self,
+        init: FastCar,
+        fast_cfg: &FastPlaneConfig,
+        world: Option<&SoccarStaticWorld>,
+        scratch: &mut Arena,
+        ball_parked: &mut bool,
+        ball_cache: &mut ExactBallCache,
+        tape: &[TickCtrl],
+        keys: &[u32],
+    ) -> Option<(FastCar, [Vec3A; STATES], bool)> {
+        let n = tape.len();
+        if n >= STATES || n > MAX_FAST_BALL_STEPS {
+            return None;
+        }
+        let mut pos_hist = [Vec3A::ZERO; STATES];
+        let (mut fast, mut using_exact, start_k) = if self.count > 0 {
+            let lcp = self.lcp(keys);
+            pos_hist[..=lcp].copy_from_slice(&self.pos[..=lcp]);
+            (self.car(lcp), self.using_exact, lcp)
+        } else {
+            pos_hist[0] = init.state().phys.pos;
+            let mut ue = false;
+            if !ball_cache.check_step(scratch, ball_parked, &pos_hist, 0, &mut ue) {
+                return None;
+            }
+            if UPDATE {
+                self.set_root(init, pos_hist[0], ue);
+            }
+            (init, ue, 0)
+        };
+        if start_k == n {
+            if !using_exact {
+                if !ball_cache.check_step(scratch, ball_parked, &pos_hist, n, &mut using_exact) {
+                    self.clear();
+                    return None;
+                }
+                if UPDATE && using_exact {
+                    self.count = n + 1;
+                    self.using_exact = true;
+                }
+            }
+            return Some((fast, pos_hist, using_exact));
+        }
+        for k in start_k..n {
+            let c = tape[k];
+            let ctrl = CarControls {
+                throttle: c.throttle,
+                steer: c.steer,
+                handbrake: c.handbrake,
+                boost: c.boost,
+                ..CarControls::default()
+            };
+            if !fast.step_tick_mode::<PROBE>(fast_cfg, world, ctrl) {
+                return None;
+            }
+            let step = k + 1;
+            pos_hist[step] = fast.state().phys.pos;
+            let was_exact = using_exact;
+            if !ball_cache.check_step(scratch, ball_parked, &pos_hist, step, &mut using_exact) {
+                if !was_exact {
+                    self.clear();
+                }
+                return None;
+            }
+            if UPDATE {
+                self.write_step(step, keys[k], fast, pos_hist[step], using_exact);
+            }
+        }
+        Some((fast, pos_hist, using_exact))
+    }
+}
+
+#[inline]
+fn shift_index(s: i64) -> usize {
+    debug_assert!(SHIFTS.contains(&s));
+    (s - SHIFT_MIN) as usize
+}
+
+#[inline]
+fn ordered_pair(center: i64, d: i64) -> [Option<i64>; 2] {
+    let neg = center.checked_sub(d).filter(|s| SHIFTS.contains(s));
+    let pos = center.checked_add(d).filter(|s| SHIFTS.contains(s));
+    match (neg, pos) {
+        (Some(a), Some(b)) if (b.unsigned_abs(), b) < (a.unsigned_abs(), a) => [Some(b), Some(a)],
+        (a, b) => [a, b],
+    }
+}
+
+/// Safety margin added to exact cost limits when screening discrete ground patterns with
+/// unquantized `step_tick_probe` (`PROBE = true`) before running exact `PROBE = false` checks.
+const PROBE_SCREEN_MARGIN: f32 = 0.08;
+
+struct SweepState {
+    evaluated: [bool; NUM_SHIFTS],
+    cost_at: [f32; NUM_SHIFTS],
+    costs: [(i64, f32); NUM_SHIFTS],
+    groups: [usize; NUM_SHIFTS],
+    evaluated_count: usize,
+    zero_idx: Option<usize>,
+    best_cost: f32,
+    pref_minus: Option<i64>,
+    pref_center: Option<i64>,
+    pref_plus: Option<i64>,
+    checked_minus: bool,
+    checked_center: bool,
+    checked_plus: bool,
+}
+
+impl SweepState {
+    fn new(preferred: i64) -> Self {
+        let pref_minus = preferred.checked_sub(1).filter(|s| SHIFTS.contains(s));
+        let pref_center = SHIFTS.contains(&preferred).then_some(preferred);
+        let pref_plus = preferred.checked_add(1).filter(|s| SHIFTS.contains(s));
+        Self {
+            evaluated: [false; NUM_SHIFTS],
+            cost_at: [f32::NAN; NUM_SHIFTS],
+            costs: [(0, 0.0); NUM_SHIFTS],
+            groups: [0; NUM_SHIFTS],
+            evaluated_count: 0,
+            zero_idx: None,
+            best_cost: f32::INFINITY,
+            pref_minus,
+            pref_center,
+            pref_plus,
+            checked_minus: pref_minus.is_none(),
+            checked_center: pref_center.is_none(),
+            checked_plus: pref_plus.is_none(),
+        }
+    }
+
+    #[inline]
+    fn eval_one(
+        &mut self,
+        shift: i64,
+        eval_shift: &mut impl FnMut(i64) -> (f32, usize),
+    ) -> Option<f32> {
+        if !SHIFTS.contains(&shift) {
+            return None;
+        }
+        let idx = shift_index(shift);
+        if self.evaluated[idx] {
+            return Some(self.cost_at[idx]);
+        }
+        let (cost, group) = eval_shift(shift);
+        self.evaluated[idx] = true;
+        self.cost_at[idx] = cost;
+        if shift == 0 {
+            self.zero_idx = Some(self.evaluated_count);
+        }
+        if Some(shift) == self.pref_minus {
+            self.checked_minus = true;
+        }
+        if Some(shift) == self.pref_center {
+            self.checked_center = true;
+        }
+        if Some(shift) == self.pref_plus {
+            self.checked_plus = true;
+        }
+        if cost.is_finite() && cost < self.best_cost {
+            self.best_cost = cost;
+        }
+        self.costs[self.evaluated_count] = (shift, cost);
+        self.groups[self.evaluated_count] = group;
+        self.evaluated_count += 1;
+        Some(cost)
+    }
+
+    #[inline]
+    fn can_early_exit(&self) -> bool {
+        self.checked_minus
+            && self.checked_center
+            && self.checked_plus
+            && self.best_cost.is_finite()
+            && self.best_cost < SHIFT_EARLY_EXIT_COST
+    }
+
+    #[cfg(test)]
+    fn finish(&self, target_chained: bool) -> Option<(i64, f32, Option<i64>)> {
+        // The midpoint rule (shift 0) unless another shift is strictly better.
+        let mut best = self.zero_idx?;
+        let zero_cost = self.costs[best].1;
+        for (i, &(_, cost)) in self.costs[..self.evaluated_count].iter().enumerate() {
+            if cost < self.costs[best].1 - 1e-6 {
+                best = i;
+            }
+        }
+        let chosen = self.costs[best];
+        let rec = (target_chained && chosen.1 < zero_cost - 1e-6).then_some(chosen.0);
+        Some((chosen.0, chosen.1, rec))
+    }
+
+    /// Re-evaluates ONLY the top-2 distinct best tape-group shifts plus shift `0` using exact
+    /// `eval_exact`, preserving the midpoint-rule (`shift == 0`) and earliest-visit `1e-6`
+    /// tie-breaking plus exact `recorded_shift`.
+    fn finish_verified(
+        &self,
+        target_chained: bool,
+        mut eval_exact: impl FnMut(i64) -> f32,
+    ) -> Option<(i64, f32, Option<i64>)> {
+        let zero_idx = self.zero_idx?;
+        let zero_cost = eval_exact(0);
+        let zero_group = self.groups[zero_idx];
+        let mut top: [Option<usize>; 2] = [None; 2];
+        for (i, &(_, cost)) in self.costs[..self.evaluated_count].iter().enumerate() {
+            if !cost.is_finite() {
+                continue;
+            }
+            let grp = self.groups[i];
+            match top[0] {
+                None => top[0] = Some(i),
+                Some(i0) => {
+                    let c0 = self.costs[i0].1;
+                    let g0 = self.groups[i0];
+                    if cost < c0 {
+                        if grp != g0 {
+                            top[1] = Some(i0);
+                        }
+                        top[0] = Some(i);
+                    } else if grp != g0 && top[1].is_none_or(|i1| cost < self.costs[i1].1) {
+                        top[1] = Some(i);
+                    }
+                }
+            }
+        }
+        let mut verify = [None::<usize>; 2];
+        let mut vn = 0usize;
+        for idx in top.into_iter().flatten() {
+            if idx != zero_idx && self.groups[idx] != zero_group {
+                verify[vn] = Some(idx);
+                vn += 1;
+            }
+        }
+        if vn == 2
+            && let (Some(a), Some(b)) = (verify[0], verify[1])
+            && b < a
+        {
+            verify.swap(0, 1);
+        }
+        let mut chosen = (0i64, zero_cost);
+        for idx in verify[..vn].iter().flatten().copied() {
+            let s = self.costs[idx].0;
+            let c = eval_exact(s);
+            if c < chosen.1 - 1e-6 {
+                chosen = (s, c);
+            }
+        }
+        let rec = (target_chained && chosen.1 < zero_cost - 1e-6).then_some(chosen.0);
+        Some((chosen.0, chosen.1, rec))
+    }
+}
+
+/// Coarse-to-fine sweep core over `SHIFTS` outward from `preferred`, returning the populated
+/// [`SweepState`] with zero duplicate shift evaluations.
+///
+/// - **Immediate early exit:** once `preferred`, any `preferred ± 1` inside `SHIFTS`, and shift `0`
+///   are evaluated with `best_cost < SHIFT_EARLY_EXIT_COST`, stops immediately.
+/// - **Stage 1 (local window):** evaluates `|shift - preferred| <= 6` outward plus shift `0`. If
+///   `best_cost < 0.18`, expands up to `±10` on any `preferred ± 6` boundary that is tied for best
+///   and strictly improving outward, then stops.
+/// - **Stage 2 (global coarse-to-fine):** only when Stage 1 leaves `best_cost >= 0.18`, sweeps
+///   remaining shifts in `-24..=40` at stride `3` (plus endpoint `40`), takes the top `2` distinct
+///   lowest-cost coarse shifts separated by `>= 3` ticks, and evaluates their `±2` neighbors.
+fn run_sweep_shifts(preferred: i64, mut eval_shift: impl FnMut(i64) -> (f32, usize)) -> SweepState {
+    let mut st = SweepState::new(preferred);
+
+    // Stage 1: local window `|shift - preferred| <= STAGE1_RADIUS` outward from `preferred`.
+    if st.eval_one(preferred, &mut eval_shift).is_some() && st.can_early_exit() {
+        let _ = st.eval_one(0, &mut eval_shift);
+        return st;
+    }
+    for d in 1..=STAGE1_RADIUS {
+        for s in ordered_pair(preferred, d).into_iter().flatten() {
+            let _ = st.eval_one(s, &mut eval_shift);
+            if st.can_early_exit() {
+                let _ = st.eval_one(0, &mut eval_shift);
+                return st;
+            }
+        }
+    }
+    // Always include shift `0` for the midpoint-rule tie-break and `zero_cost` / `recorded_shift`.
+    let _ = st.eval_one(0, &mut eval_shift);
+    if st.best_cost.is_finite() && st.best_cost < STAGE1_STOP_COST {
+        let dirs = if preferred < 0 {
+            [1i64, -1]
+        } else {
+            [-1i64, 1]
+        };
+        for dir in dirs {
+            let Some(edge) = preferred
+                .checked_add(dir * STAGE1_RADIUS)
+                .filter(|s| SHIFTS.contains(s))
+            else {
+                continue;
+            };
+            let c_edge = st.cost_at[shift_index(edge)];
+            if !c_edge.is_finite() || c_edge > st.best_cost + 1e-6 {
+                continue;
+            }
+            let improving_outward = preferred
+                .checked_add(dir * (STAGE1_RADIUS - 1))
+                .filter(|s| SHIFTS.contains(s))
+                .is_none_or(|inner| {
+                    let ci = st.cost_at[shift_index(inner)];
+                    !ci.is_finite() || c_edge < ci - 1e-6
+                });
+            if !improving_outward {
+                continue;
+            }
+            let mut prev_c = c_edge;
+            for step in (STAGE1_RADIUS + 1)..=STAGE1_EXPAND_MAX {
+                let Some(s) = preferred
+                    .checked_add(dir * step)
+                    .filter(|s| SHIFTS.contains(s))
+                else {
+                    break;
+                };
+                let Some(c) = st.eval_one(s, &mut eval_shift) else {
+                    break;
+                };
+                if !c.is_finite() || c >= prev_c - 1e-6 {
+                    break;
+                }
+                prev_c = c;
+            }
+        }
+        return st;
+    }
+
+    // Stage 2: global stride-3 coarse sweep (plus endpoint `40`), then `±2` around top 2 peaks.
+    const NUM_COARSE: usize = 23;
+    let mut coarse = [0i64; NUM_COARSE];
+    let mut ci = 0usize;
+    let mut s = SHIFT_MIN;
+    while s <= SHIFT_MAX {
+        coarse[ci] = s;
+        ci += 1;
+        s += STAGE2_STRIDE;
+    }
+    if coarse[ci - 1] != SHIFT_MAX {
+        coarse[ci] = SHIFT_MAX;
+        ci += 1;
+    }
+    debug_assert_eq!(ci, NUM_COARSE);
+    coarse[..ci].sort_by_key(|&x| (x.abs_diff(preferred), x.unsigned_abs(), x));
+    for &cs in &coarse[..ci] {
+        let _ = st.eval_one(cs, &mut eval_shift);
+    }
+
+    let mut cands = [0i64; NUM_COARSE];
+    let mut cand_len = 0usize;
+    for &cs in &coarse[..ci] {
+        if !st.cost_at[shift_index(cs)].is_finite() {
+            continue;
+        }
+        let lo = (cs - 2).max(SHIFT_MIN);
+        let hi = (cs + 2).min(SHIFT_MAX);
+        if (lo..=hi).any(|nb| !st.evaluated[shift_index(nb)]) {
+            cands[cand_len] = cs;
+            cand_len += 1;
+        }
+    }
+    cands[..cand_len].sort_by(|&a, &b| {
+        st.cost_at[shift_index(a)]
+            .total_cmp(&st.cost_at[shift_index(b)])
+            .then_with(|| a.abs_diff(preferred).cmp(&b.abs_diff(preferred)))
+            .then_with(|| a.unsigned_abs().cmp(&b.unsigned_abs()))
+            .then_with(|| a.cmp(&b))
+    });
+    let mut peaks: [Option<i64>; 2] = [None; 2];
+    let mut peak_len = 0usize;
+    for &cs in &cands[..cand_len] {
+        if peak_len == 0 || peaks[0].is_none_or(|p0| cs.abs_diff(p0) >= 3) {
+            peaks[peak_len] = Some(cs);
+            peak_len += 1;
+            if peak_len == 2 {
+                break;
+            }
+        }
+    }
+    for center in peaks.into_iter().flatten() {
+        for d in 1..=2 {
+            for nb in ordered_pair(center, d).into_iter().flatten() {
+                let _ = st.eval_one(nb, &mut eval_shift);
+            }
+        }
+    }
+    st
+}
+
+/// Screens `SHIFTS` via `eval_probe` (returning `(probe_cost, quantized_tape_group)`), then
+/// re-evaluates ONLY the top-2 distinct best tape-group shifts plus shift `0` with `eval_exact`
+/// to pick the final `(chosen_shift, exact_cost, recorded_shift)` with exact `1e-6` tie-breaking.
+#[cfg(test)]
+fn sweep_shifts_screened(
+    preferred: i64,
+    target_chained: bool,
+    eval_probe: impl FnMut(i64) -> (f32, usize),
+    eval_exact: impl FnMut(i64) -> f32,
+) -> Option<(i64, f32, Option<i64>)> {
+    run_sweep_shifts(preferred, eval_probe).finish_verified(target_chained, eval_exact)
+}
+
+#[cfg(test)]
 fn sweep_shifts(
     preferred: i64,
     target_chained: bool,
     mut eval_shift: impl FnMut(i64) -> f32,
 ) -> Option<(i64, f32, Option<i64>)> {
-    const NUM_SHIFTS: usize = 65;
-    let mut ordered_shifts = [0i64; NUM_SHIFTS];
-    for (idx, s) in SHIFTS.enumerate() {
-        ordered_shifts[idx] = s;
-    }
-    ordered_shifts.sort_by_key(|&s| (s.abs_diff(preferred), s.unsigned_abs(), s));
-
-    let pref_minus = preferred.checked_sub(1).filter(|s| SHIFTS.contains(s));
-    let pref_center = SHIFTS.contains(&preferred).then_some(preferred);
-    let pref_plus = preferred.checked_add(1).filter(|s| SHIFTS.contains(s));
-    let mut checked_minus = pref_minus.is_none();
-    let mut checked_center = pref_center.is_none();
-    let mut checked_plus = pref_plus.is_none();
-
-    let mut costs = [(0i64, 0.0f32); NUM_SHIFTS];
-    let mut evaluated_count = 0usize;
-    let mut zero_idx: Option<usize> = None;
-    let mut best_cost = f32::INFINITY;
-
-    for &shift in &ordered_shifts {
-        let cost = eval_shift(shift);
-        if shift == 0 {
-            zero_idx = Some(evaluated_count);
-        }
-        if Some(shift) == pref_minus {
-            checked_minus = true;
-        }
-        if Some(shift) == pref_center {
-            checked_center = true;
-        }
-        if Some(shift) == pref_plus {
-            checked_plus = true;
-        }
-        if cost.is_finite() && cost < best_cost {
-            best_cost = cost;
-        }
-        costs[evaluated_count] = (shift, cost);
-        evaluated_count += 1;
-        if checked_minus
-            && checked_center
-            && checked_plus
-            && best_cost.is_finite()
-            && best_cost < SHIFT_EARLY_EXIT_COST
-        {
-            // Always ensure shift 0 is evaluated before stopping so the midpoint-rule
-            // tie-break (and `zero_cost` / `recorded_shift` when `target_chained`) stay exact.
-            if zero_idx.is_none() {
-                let c0 = eval_shift(0);
-                zero_idx = Some(evaluated_count);
-                costs[evaluated_count] = (0, c0);
-                evaluated_count += 1;
-            }
-            break;
-        }
-    }
-    // The midpoint rule (shift 0) unless another shift is strictly better.
-    let mut best = zero_idx?;
-    let zero_cost = costs[best].1;
-    for (i, &(_, cost)) in costs[..evaluated_count].iter().enumerate() {
-        if cost < costs[best].1 - 1e-6 {
-            best = i;
-        }
-    }
-    let chosen = costs[best];
-    let rec = (target_chained && chosen.1 < zero_cost - 1e-6).then_some(chosen.0);
-    Some((chosen.0, chosen.1, rec))
+    run_sweep_shifts(preferred, |s| (eval_shift(s), shift_index(s))).finish(target_chained)
 }
+
+#[inline]
+fn controls_at_entry(
+    entries: &[(i64, f32, f32, bool, bool)],
+    own_entry: (i64, f32, f32, bool, bool),
+    shift: i64,
+    tau: i64,
+) -> (i64, f32, f32, bool, bool) {
+    let i = entries.partition_point(|e| e.0 + shift <= tau);
+    if i == 0 { own_entry } else { entries[i - 1] }
+}
+
+const MAX_TICKS: usize = 24;
+const MAX_TICK_STATES: usize = MAX_TICKS + 1;
 
 #[derive(Clone, Copy)]
-struct BoolPattern {
-    start: bool,
-    s1: usize,
-    s2: usize,
-    is_pulse: bool,
+enum Channel {
+    Handbrake,
+    Boost,
 }
 
-impl BoolPattern {
-    fn at(self, k: usize) -> bool {
-        if k < self.s1 || k >= self.s2 {
-            self.start
-        } else {
-            !self.start
+impl Channel {
+    #[inline]
+    fn get(self, c: TickCtrl) -> bool {
+        match self {
+            Self::Handbrake => c.handbrake,
+            Self::Boost => c.boost,
+        }
+    }
+
+    #[inline]
+    fn set(self, c: &mut TickCtrl, v: bool) {
+        match self {
+            Self::Handbrake => c.handbrake = v,
+            Self::Boost => c.boost = v,
         }
     }
 }
 
-/// Generates constant, single-switch, and optional coarse 2-switch pulse patterns of length `n`.
-fn switch_patterns(n: usize, with_pulses: bool) -> Vec<BoolPattern> {
-    let mut patterns = Vec::with_capacity(2 * n + 20);
-    patterns.push(BoolPattern {
-        start: false,
-        s1: n,
-        s2: n,
-        is_pulse: false,
-    });
-    patterns.push(BoolPattern {
-        start: true,
-        s1: n,
-        s2: n,
-        is_pulse: false,
-    });
-    for k in 1..n {
-        patterns.push(BoolPattern {
-            start: false,
-            s1: k,
-            s2: n,
-            is_pulse: false,
-        });
-        patterns.push(BoolPattern {
-            start: true,
-            s1: k,
-            s2: n,
-            is_pulse: false,
-        });
+/// Visits constant, single-switch, and optional coarse 2-switch pulse patterns for `channel` on
+/// `tape`, reusing two stack [`FastPrefix`] slots (`pfx0` for constant prefixes and `pfx1` for
+/// the active single-switch prefix during 2-switch pulses) with zero heap allocation.
+///
+/// `visit` returns `false` once 2-switch pulses can no longer beat the early-exit floor.
+#[allow(clippy::too_many_arguments)]
+fn visit_channel_patterns<const PROBE: bool>(
+    tape: &[TickCtrl],
+    channel: Channel,
+    with_pulses: bool,
+    initial_pulses_ok: bool,
+    fast_init: Option<FastCar>,
+    fast_cfg: &FastPlaneConfig,
+    world: Option<&SoccarStaticWorld>,
+    scratch: &mut Arena,
+    ball_parked: &mut bool,
+    ball_cache: &mut ExactBallCache,
+    pfx0: &mut FastPrefix<MAX_TICK_STATES, PROBE>,
+    pfx1: &mut FastPrefix<MAX_TICK_STATES, PROBE>,
+    cand_arr: &mut [TickCtrl; MAX_TICKS],
+    cand_key: &mut [u32; MAX_TICKS],
+    mut visit: impl FnMut(
+        &mut Arena,
+        &mut bool,
+        &mut ExactBallCache,
+        &mut FastPrefix<MAX_TICK_STATES, PROBE>,
+        &[TickCtrl],
+        &[u32],
+        bool,
+        bool,
+    ) -> bool,
+) {
+    let n = tape.len();
+    let fill_const = |cand: &mut [TickCtrl], keys: &mut [u32], val: bool| -> bool {
+        let mut differs = false;
+        for (k, (&src, dst)) in tape.iter().zip(cand.iter_mut()).enumerate() {
+            let mut c = src;
+            differs |= channel.get(src) != val;
+            channel.set(&mut c, val);
+            *dst = c;
+            keys[k] = pack_quantized_ctrl(c);
+        }
+        differs
+    };
+    let fill_pat =
+        |cand: &mut [TickCtrl], keys: &mut [u32], start: bool, s1: usize, s2: usize| -> bool {
+            let mut differs = false;
+            for (k, (&src, dst)) in tape.iter().zip(cand.iter_mut()).enumerate() {
+                let v = if k < s1 || k >= s2 { start } else { !start };
+                let mut c = src;
+                differs |= channel.get(src) != v;
+                channel.set(&mut c, v);
+                *dst = c;
+                keys[k] = pack_quantized_ctrl(c);
+            }
+            differs
+        };
+
+    let mut pulses_ok = with_pulses && n >= 4 && initial_pulses_ok;
+    for start in [false, true] {
+        let pfx = if start { &mut *pfx1 } else { &mut *pfx0 };
+        if fill_const(&mut cand_arr[..n], &mut cand_key[..n], start) {
+            pulses_ok &= visit(
+                scratch,
+                ball_parked,
+                ball_cache,
+                pfx,
+                &cand_arr[..n],
+                &cand_key[..n],
+                true,
+                false,
+            );
+        } else if n >= 3
+            && let Some(init) = fast_init
+            && pfx.lcp(&cand_key[..n]) < n - 1
+        {
+            let _ = pfx.roll::<true>(
+                init,
+                fast_cfg,
+                world,
+                scratch,
+                ball_parked,
+                ball_cache,
+                &cand_arr[..n - 1],
+                &cand_key[..n - 1],
+            );
+        }
+        for s1 in 1..n {
+            if fill_pat(&mut cand_arr[..n], &mut cand_key[..n], start, s1, n) {
+                pulses_ok &= visit(
+                    scratch,
+                    ball_parked,
+                    ball_cache,
+                    pfx,
+                    &cand_arr[..n],
+                    &cand_key[..n],
+                    false,
+                    false,
+                );
+            }
+        }
     }
-    if with_pulses && n >= 4 {
-        let mut s1 = 1;
+
+    if !pulses_ok {
+        return;
+    }
+    let last_s1 = if (n - 3) & 1 == 1 { n - 3 } else { n - 4 };
+    for start in [false, true] {
+        if let Some(init) = fast_init {
+            let _ = fill_const(&mut cand_arr[..n], &mut cand_key[..n], start);
+            if pfx0.lcp(&cand_key[..last_s1]) < last_s1 {
+                let _ = pfx0.roll::<true>(
+                    init,
+                    fast_cfg,
+                    world,
+                    scratch,
+                    ball_parked,
+                    ball_cache,
+                    &cand_arr[..last_s1],
+                    &cand_key[..last_s1],
+                );
+            }
+        }
+        let mut s1 = 1usize;
         while s1 + 2 < n {
+            let has_multi_s2 = s1 + 4 < n;
+            if has_multi_s2 && let Some(init) = fast_init {
+                let rem = (n - 1) - (s1 + 2);
+                let last_s2 = s1 + 2 + (rem & !1);
+                let _ = fill_pat(&mut cand_arr[..n], &mut cand_key[..n], start, s1, n);
+                let l0 = pfx0.lcp(&cand_key[..last_s2]);
+                if l0 > 0 {
+                    pfx1.copy_prefix_from(pfx0, l0);
+                } else {
+                    pfx1.clear();
+                }
+                let _ = pfx1.roll::<true>(
+                    init,
+                    fast_cfg,
+                    world,
+                    scratch,
+                    ball_parked,
+                    ball_cache,
+                    &cand_arr[..last_s2],
+                    &cand_key[..last_s2],
+                );
+            }
             let mut s2 = s1 + 2;
             while s2 < n {
-                patterns.push(BoolPattern {
-                    start: false,
-                    s1,
-                    s2,
-                    is_pulse: true,
-                });
-                patterns.push(BoolPattern {
-                    start: true,
-                    s1,
-                    s2,
-                    is_pulse: true,
-                });
+                if fill_pat(&mut cand_arr[..n], &mut cand_key[..n], start, s1, s2) {
+                    let pfx = if has_multi_s2 { &mut *pfx1 } else { &mut *pfx0 };
+                    if !visit(
+                        scratch,
+                        ball_parked,
+                        ball_cache,
+                        pfx,
+                        &cand_arr[..n],
+                        &cand_key[..n],
+                        false,
+                        true,
+                    ) {
+                        return;
+                    }
+                }
                 s2 += 2;
             }
             s1 += 2;
         }
     }
-    patterns
+}
+
+const MAX_TAIL_TICKS: usize = 18;
+
+struct TailTape {
+    ctrls: [TickCtrl; MAX_TAIL_TICKS],
+    len: usize,
+}
+
+#[derive(Clone, Copy)]
+struct FastMid<const PROBE: bool> {
+    car: FastCar,
+    pos_hist: [Vec3A; MAX_TICK_STATES],
+    using_exact: bool,
+}
+
+#[derive(Clone, Copy)]
+struct Eval1<const PROBE: bool> {
+    phys1: f32,
+    eb1: f32,
+    latched1: bool,
+    fast_mid: Option<FastMid<PROBE>>,
+}
+
+#[derive(Clone, Copy)]
+struct Eval2 {
+    phys1: f32,
+    phys2: Option<f32>,
+    eb1: f32,
+    eb2: Option<f32>,
+    latched1: bool,
+}
+
+struct RollCtx<'a> {
+    state: &'a CarState,
+    now_tick: u64,
+    scratch_ball: BallState,
+    near_ball: bool,
+    fast_init: Option<FastCar>,
+    fast_cfg: &'a FastPlaneConfig,
+    world: Option<&'a SoccarStaticWorld>,
+    target_pos: Vec3A,
+    target_vel: Vec3A,
+    target_ang: Vec3A,
+    target_rot: Option<Quat>,
+    pos_weight: f32,
+}
+
+impl RollCtx<'_> {
+    #[inline]
+    fn score_end(&self, end: &CarState) -> f32 {
+        (end.phys.pos - self.target_pos).length() * self.pos_weight
+            + (end.phys.vel - self.target_vel).length() / 50.0
+            + rot_err_vec(&end.phys.rot_mat, self.target_rot).length() / 0.02
+            + (end.phys.ang_vel - self.target_ang).length() / 0.3
+    }
+
+    #[inline]
+    fn roll_bullet<const PROBE: bool>(&self, scratch: &mut Arena, tape: &[TickCtrl]) -> CarState {
+        if self.near_ball {
+            scratch.set_ball_state(self.scratch_ball);
+        }
+        seed_car(scratch, *self.state, self.now_tick);
+        for c in tape {
+            scratch.set_car_controls(
+                0,
+                CarControls {
+                    throttle: c.throttle,
+                    steer: c.steer,
+                    handbrake: c.handbrake,
+                    boost: c.boost,
+                    ..CarControls::default()
+                },
+            );
+            if PROBE {
+                scratch.step_tick_probe();
+            } else {
+                scratch.step_tick();
+            }
+        }
+        *scratch.get_car_state(0)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    fn eval_2_p1_prefixed<const PROBE: bool>(
+        &self,
+        scratch: &mut Arena,
+        ball_parked: &mut bool,
+        ball_cache: &mut ExactBallCache,
+        pfx: &mut FastPrefix<MAX_TICK_STATES, PROBE>,
+        cand: &[TickCtrl],
+        keys: &[u32],
+        update: bool,
+    ) -> Eval1<PROBE> {
+        let fast_mid = self.fast_init.and_then(|init| {
+            let res = if update {
+                pfx.roll::<true>(
+                    init,
+                    self.fast_cfg,
+                    self.world,
+                    scratch,
+                    ball_parked,
+                    ball_cache,
+                    cand,
+                    keys,
+                )
+            } else {
+                pfx.roll::<false>(
+                    init,
+                    self.fast_cfg,
+                    self.world,
+                    scratch,
+                    ball_parked,
+                    ball_cache,
+                    cand,
+                    keys,
+                )
+            };
+            res.map(|(car, pos_hist, using_exact)| FastMid {
+                car,
+                pos_hist,
+                using_exact,
+            })
+        });
+        let end1 = if let Some(mid) = fast_mid {
+            *mid.car.state()
+        } else {
+            self.roll_bullet::<PROBE>(scratch, cand)
+        };
+        let phys1 = self.score_end(&end1);
+        let eb1 = end1.boost;
+        let latched1 = end1.is_boosting && end1.boosting_time < 0.095;
+        Eval1 {
+            phys1,
+            eb1,
+            latched1,
+            fast_mid,
+        }
+    }
+
+    #[inline]
+    fn eval_2_tail<const PROBE: bool>(
+        &self,
+        scratch: &mut Arena,
+        ball_parked: &mut bool,
+        ball_cache: &mut ExactBallCache,
+        lookahead_2: Option<&(TargetUpdate, TailTape)>,
+        cand: &[TickCtrl],
+        p1: Eval1<PROBE>,
+    ) -> Eval2 {
+        let Some((u2, tail_tape)) = lookahead_2 else {
+            return Eval2 {
+                phys1: p1.phys1,
+                phys2: None,
+                eb1: p1.eb1,
+                eb2: None,
+                latched1: p1.latched1,
+            };
+        };
+        let tail = &tail_tape.ctrls[..tail_tape.len];
+        let fast_end2 = p1.fast_mid.and_then(|mid| {
+            let prefix_len = cand.len();
+            if prefix_len + tail.len() > MAX_FAST_BALL_STEPS {
+                return None;
+            }
+            let mut fast = mid.car;
+            let mut positions = [Vec3A::ZERO; MAX_FAST_BALL_STEPS + 1];
+            positions[..=prefix_len].copy_from_slice(&mid.pos_hist[..=prefix_len]);
+            let mut using_exact = mid.using_exact;
+            for (k, c) in tail.iter().enumerate() {
+                let ctrl = CarControls {
+                    throttle: c.throttle,
+                    steer: c.steer,
+                    handbrake: c.handbrake,
+                    boost: c.boost,
+                    ..CarControls::default()
+                };
+                if !fast.step_tick_mode::<PROBE>(self.fast_cfg, self.world, ctrl) {
+                    return None;
+                }
+                let step = prefix_len + k + 1;
+                positions[step] = fast.state().phys.pos;
+                if !ball_cache.check_step(scratch, ball_parked, &positions, step, &mut using_exact)
+                {
+                    return None;
+                }
+            }
+            Some(fast.into_state())
+        });
+        let end2 = if let Some(st) = fast_end2 {
+            st
+        } else {
+            if p1.fast_mid.is_some() {
+                let _ = self.roll_bullet::<PROBE>(scratch, cand);
+            }
+            for c in tail {
+                scratch.set_car_controls(
+                    0,
+                    CarControls {
+                        throttle: c.throttle,
+                        steer: c.steer,
+                        handbrake: c.handbrake,
+                        boost: c.boost,
+                        ..CarControls::default()
+                    },
+                );
+                if PROBE {
+                    scratch.step_tick_probe();
+                } else {
+                    scratch.step_tick();
+                }
+            }
+            *scratch.get_car_state(0)
+        };
+        let pw2 = if u2.known_tick { 1.0 / 3.0 } else { 0.0 };
+        let phys2 = (end2.phys.pos - u2.pos).length() * pw2
+            + (end2.phys.vel - u2.vel).length() / 50.0
+            + rot_err_vec(&end2.phys.rot_mat, u2.rot).length() / 0.02
+            + (end2.phys.ang_vel - u2.ang_vel).length() / 0.3;
+        Eval2 {
+            phys1: p1.phys1,
+            phys2: Some(phys2),
+            eb1: p1.eb1,
+            eb2: Some(end2.boost),
+            latched1: p1.latched1,
+        }
+    }
 }
 
 /// A control change is first seen in the frame after it happened, and each frame's state is 0-4 ticks older
@@ -715,7 +1568,8 @@ pub(in crate::infer) fn fit_ground_timing(
     }
     let t_a = ctx.timeline(index) - ticks_before as i64;
     let needed = if ctx.fit_on_next_update { 1 } else { 2 };
-    let mut found: Vec<TargetUpdate> = Vec::new();
+    let mut found: [Option<TargetUpdate>; 2] = [None; 2];
+    let mut found_len = 0usize;
     for g in index + 1..=(index + 40).min(frames.len() - 1) {
         if ctx.timeline(g) - t_a > 36 {
             break;
@@ -769,7 +1623,7 @@ pub(in crate::infer) fn fit_ground_timing(
                 .map(|x| x.value)
                 .filter(|&tb| tb.is_finite() && tb <= state.boost + 0.5)
         };
-        found.push(TargetUpdate {
+        found[found_len] = Some(TargetUpdate {
             frame: g,
             tick: ctx.timeline(g) - before,
             pos: vec3(p.value),
@@ -780,18 +1634,19 @@ pub(in crate::infer) fn fit_ground_timing(
             chained,
             known_tick,
         });
-        if found.len() == needed {
+        found_len += 1;
+        if found_len == needed {
             break;
         }
     }
-    if found.len() < needed {
+    if found_len < needed {
         return None;
     }
-    let first_upd = found[0];
+    let first_upd = found[0]?;
     let target = if ctx.fit_on_next_update {
         first_upd
     } else {
-        found[1]
+        found[1]?
     };
     let t_b = first_upd.tick;
     let last_frame = target.frame;
@@ -933,10 +1788,6 @@ pub(in crate::infer) fn fit_ground_timing(
     if !ctx.fit_on_next_update && !changes {
         return None;
     }
-    let controls_at = |shift: i64, tau: i64| {
-        let i = entries.partition_point(|e| e.0 + shift <= tau);
-        if i == 0 { own_entry } else { entries[i - 1] }
-    };
     let pos_weight = if target_known_tick { 1.0 / 3.0 } else { 0.0 };
     // The scratch arena holds this car and the ball as the simulation has it; other cars are not modelled.
     let scratch_ball = ball;
@@ -966,53 +1817,20 @@ pub(in crate::infer) fn fit_ground_timing(
         false,
     );
     let fast_init = FastCar::init(state, &fast_cfg, soccar_fast, world);
-    let eval_tape = |scratch: &mut Arena,
-                     ball_parked: &mut bool,
-                     ball_cache: &mut ExactBallCache,
-                     tape: &[TickCtrl]|
-     -> (f32, f32) {
-        let fast_end = fast_init.and_then(|init| {
-            roll_fast_ground(
-                init,
-                &fast_cfg,
-                world,
-                scratch,
-                ball_parked,
-                ball_cache,
-                tape,
-                |_, _| {},
-            )
-            .map(FastCar::into_state)
-        });
-        let end = if let Some(st) = fast_end {
-            st
-        } else {
-            if near_ball {
-                scratch.set_ball_state(scratch_ball);
-            }
-            seed_car(scratch, *state, now_tick);
-            for c in tape {
-                scratch.set_car_controls(
-                    0,
-                    CarControls {
-                        throttle: c.throttle,
-                        steer: c.steer,
-                        handbrake: c.handbrake,
-                        boost: c.boost,
-                        ..CarControls::default()
-                    },
-                );
-                scratch.step_tick();
-            }
-            *scratch.get_car_state(0)
-        };
-        let phys = (end.phys.pos - target_pos).length() * pos_weight
-            + (end.phys.vel - target_vel).length() / 50.0
-            + rot_err_vec(&end.phys.rot_mat, target_rot).length() / 0.02
-            + (end.phys.ang_vel - target_ang).length() / 0.3;
-        (phys, end.boost)
+    let rctx = RollCtx {
+        state,
+        now_tick,
+        scratch_ball,
+        near_ball,
+        fast_init,
+        fast_cfg: &fast_cfg,
+        world,
+        target_pos,
+        target_vel,
+        target_ang,
+        target_rot,
+        pos_weight,
     };
-    const MAX_TICKS: usize = 24;
     const ZERO_CTRL: TickCtrl = TickCtrl {
         throttle: 0.0,
         steer: 0.0,
@@ -1020,10 +1838,13 @@ pub(in crate::infer) fn fit_ground_timing(
         boost: false,
     };
     let n_ticks = ticks_ac as usize;
-    let fill_tape_for_shift = |shift: i64, release: Option<(i64, i64)>, out: &mut [TickCtrl]| {
+    let fill_tape_for_shift = |entries: &[(i64, f32, f32, bool, bool)],
+                               shift: i64,
+                               release: Option<(i64, i64)>,
+                               out: &mut [TickCtrl]| {
         for (k, slot) in out.iter_mut().enumerate() {
             let tau = t_a + 1 + k as i64;
-            let e = controls_at(shift, tau);
+            let e = controls_at_entry(entries, own_entry, shift, tau);
             let released = release.is_some_and(|(from, to)| tau >= from && tau < to);
             *slot = TickCtrl {
                 throttle: e.1,
@@ -1033,40 +1854,172 @@ pub(in crate::infer) fn fit_ground_timing(
             };
         }
     };
+    // Strictly isolated probe (`PROBE = true`) and exact (`PROBE = false`) prefix caches.
+    let mut probe_pfx0 = FastPrefix::<MAX_TICK_STATES, true>::new();
+    let mut probe_pfx1 = FastPrefix::<MAX_TICK_STATES, true>::new();
+    let mut exact_pfx0 = FastPrefix::<MAX_TICK_STATES, false>::new();
     let mut cand_arr = [ZERO_CTRL; MAX_TICKS];
+    let mut cand_key = [0u32; MAX_TICKS];
+    let mut sim_hashes = [0u64; NUM_SHIFTS];
+    let mut sim_costs = [0.0f32; NUM_SHIFTS];
+    let mut sim_keys = [[0u32; MAX_TICKS]; NUM_SHIFTS];
     let (shift, mut best_phys, recorded_shift) = if changes {
-        // Shifts whose resulting quantized TickCtrl tapes are identical give bit-identical
-        // RocketSim states: one rollout per unique quantized tape. Order outward from the car's
-        // known shift (or 0) so ties prefer realistic shifts over -24 and early exit hits first.
+        // Screen candidate shifts with `PROBE = true` (`step_tick_probe`), deduplicating identical
+        // quantized `TickCtrl` tapes and reusing probe prefixes, then re-evaluate ONLY the top-2
+        // distinct best tape-group shifts plus shift `0` with exact `PROBE = false` (`step_tick`).
         let preferred = car_shift.unwrap_or(0);
-        let mut simulated: Vec<([u32; MAX_TICKS], u64, f32)> = Vec::with_capacity(16);
-        let mut cand_key = [0u32; MAX_TICKS];
-        sweep_shifts(preferred, target_chained, |shift| {
-            fill_tape_for_shift(shift, None, &mut cand_arr[..n_ticks]);
+        let mut sim_len = 0usize;
+        let sweep = run_sweep_shifts(preferred, |shift| {
+            fill_tape_for_shift(&entries, shift, None, &mut cand_arr[..n_ticks]);
             let h = pack_quantized_tape(&cand_arr[..n_ticks], &mut cand_key[..n_ticks]);
-            if let Some(&(_, _, cost)) = simulated
-                .iter()
-                .find(|(k, kh, _)| *kh == h && k[..n_ticks] == cand_key[..n_ticks])
-            {
-                return cost;
+            for i in 0..sim_len {
+                if sim_hashes[i] == h && sim_keys[i][..n_ticks] == cand_key[..n_ticks] {
+                    return (sim_costs[i], i);
+                }
             }
-            let (cost, _) = eval_tape(scratch, ball_parked, &mut ball_cache, &cand_arr[..n_ticks]);
-            simulated.push((cand_key, h, cost));
-            cost
+            let tape_slice = &cand_arr[..n_ticks];
+            let key_slice = &cand_key[..n_ticks];
+            let fast_end = fast_init.and_then(|init| {
+                let l0 = probe_pfx0.lcp(key_slice);
+                let l1 = probe_pfx1.lcp(key_slice);
+                let res = if probe_pfx0.count == 0 {
+                    probe_pfx0.roll::<true>(
+                        init,
+                        &fast_cfg,
+                        world,
+                        scratch,
+                        ball_parked,
+                        &mut ball_cache,
+                        tape_slice,
+                        key_slice,
+                    )
+                } else if shift <= preferred {
+                    if l1 > l0 && sim_len < 3 {
+                        probe_pfx1.roll::<false>(
+                            init,
+                            &fast_cfg,
+                            world,
+                            scratch,
+                            ball_parked,
+                            &mut ball_cache,
+                            tape_slice,
+                            key_slice,
+                        )
+                    } else {
+                        if l1 > l0 {
+                            probe_pfx0.copy_prefix_from(&probe_pfx1, l1);
+                        }
+                        probe_pfx0.roll::<true>(
+                            init,
+                            &fast_cfg,
+                            world,
+                            scratch,
+                            ball_parked,
+                            &mut ball_cache,
+                            tape_slice,
+                            key_slice,
+                        )
+                    }
+                } else if sim_len < 3 {
+                    probe_pfx0.roll::<false>(
+                        init,
+                        &fast_cfg,
+                        world,
+                        scratch,
+                        ball_parked,
+                        &mut ball_cache,
+                        tape_slice,
+                        key_slice,
+                    )
+                } else {
+                    if l0 > l1 {
+                        probe_pfx1.copy_prefix_from(&probe_pfx0, l0);
+                    }
+                    probe_pfx1.roll::<true>(
+                        init,
+                        &fast_cfg,
+                        world,
+                        scratch,
+                        ball_parked,
+                        &mut ball_cache,
+                        tape_slice,
+                        key_slice,
+                    )
+                };
+                res.map(|(car, _, _)| car.into_state())
+            });
+            let end = fast_end.unwrap_or_else(|| rctx.roll_bullet::<true>(scratch, tape_slice));
+            let cost = rctx.score_end(&end);
+            let grp = sim_len;
+            if sim_len < NUM_SHIFTS {
+                sim_hashes[sim_len] = h;
+                sim_costs[sim_len] = cost;
+                sim_keys[sim_len][..n_ticks].copy_from_slice(key_slice);
+                sim_len += 1;
+            }
+            (cost, grp)
+        });
+        sweep.finish_verified(target_chained, |shift| {
+            fill_tape_for_shift(&entries, shift, None, &mut cand_arr[..n_ticks]);
+            let _ = pack_quantized_tape(&cand_arr[..n_ticks], &mut cand_key[..n_ticks]);
+            let tape_slice = &cand_arr[..n_ticks];
+            let key_slice = &cand_key[..n_ticks];
+            let fast_end = fast_init.and_then(|init| {
+                exact_pfx0
+                    .roll::<true>(
+                        init,
+                        &fast_cfg,
+                        world,
+                        scratch,
+                        ball_parked,
+                        &mut ball_cache,
+                        tape_slice,
+                        key_slice,
+                    )
+                    .map(|(car, _, _)| car.into_state())
+            });
+            let end = fast_end.unwrap_or_else(|| rctx.roll_bullet::<false>(scratch, tape_slice));
+            rctx.score_end(&end)
         })?
     } else {
-        fill_tape_for_shift(shift_hint, None, &mut cand_arr[..n_ticks]);
-        let (cost, _) = eval_tape(scratch, ball_parked, &mut ball_cache, &cand_arr[..n_ticks]);
-        (shift_hint, cost, None)
+        fill_tape_for_shift(&entries, shift_hint, None, &mut cand_arr[..n_ticks]);
+        let _ = pack_quantized_tape(&cand_arr[..n_ticks], &mut cand_key[..n_ticks]);
+        let tape_slice = &cand_arr[..n_ticks];
+        let key_slice = &cand_key[..n_ticks];
+        let fast_end = fast_init.and_then(|init| {
+            exact_pfx0
+                .roll::<true>(
+                    init,
+                    &fast_cfg,
+                    world,
+                    scratch,
+                    ball_parked,
+                    &mut ball_cache,
+                    tape_slice,
+                    key_slice,
+                )
+                .map(|(car, _, _)| car.into_state())
+        });
+        let end = fast_end.unwrap_or_else(|| rctx.roll_bullet::<false>(scratch, tape_slice));
+        (shift_hint, rctx.score_end(&end), None)
     };
     let mut tape_arr = [ZERO_CTRL; MAX_TICKS];
     let mut best_arr = [ZERO_CTRL; MAX_TICKS];
-    fill_tape_for_shift(shift, None, &mut tape_arr[..n_ticks]);
+    fill_tape_for_shift(&entries, shift, None, &mut tape_arr[..n_ticks]);
     let tape = &mut tape_arr[..n_ticks];
-    // When not using fit_on_next_update, preserve the original latch-release pass over the two-update span.
+    // When not using fit_on_next_update, preserve the original latch-release pass over the two-update span,
+    // deduplicating quantized tapes, screening candidates with `PROBE = true`, and verifying with exact
+    // `PROBE = false` only when `probe_cost < release_cost + PROBE_SCREEN_MARGIN`.
     if !ctx.fit_on_next_update {
         let mut release: Option<(i64, i64)> = None;
         let mut release_cost = best_phys;
+        let mut base_key = [0u32; MAX_TICKS];
+        let base_h = pack_quantized_tape(tape, &mut base_key[..n_ticks]);
+        sim_hashes[0] = base_h;
+        sim_keys[0][..n_ticks].copy_from_slice(&base_key[..n_ticks]);
+        let mut rel_len = 1usize;
+        let mut probe_base_slot: Option<bool> = None;
+        let mut exact_base_ready = false;
         for i in 1..entries.len() {
             if !entries[i].4 || entries[i - 1].4 {
                 continue;
@@ -1078,9 +2031,99 @@ pub(in crate::infer) fn fit_ground_timing(
             };
             let from = entries[i].0 + shift + 1;
             for tau in from.max(t_a + 1)..to.min(t_c + 1) {
-                fill_tape_for_shift(shift, Some((tau, to)), &mut cand_arr[..n_ticks]);
-                let (cost, _) =
-                    eval_tape(scratch, ball_parked, &mut ball_cache, &cand_arr[..n_ticks]);
+                fill_tape_for_shift(&entries, shift, Some((tau, to)), &mut cand_arr[..n_ticks]);
+                let h = pack_quantized_tape(&cand_arr[..n_ticks], &mut cand_key[..n_ticks]);
+                if (0..rel_len).any(|idx| {
+                    sim_hashes[idx] == h && sim_keys[idx][..n_ticks] == cand_key[..n_ticks]
+                }) {
+                    continue;
+                }
+                if rel_len < NUM_SHIFTS {
+                    sim_hashes[rel_len] = h;
+                    sim_keys[rel_len][..n_ticks].copy_from_slice(&cand_key[..n_ticks]);
+                    rel_len += 1;
+                }
+                let probe_fast_end = fast_init.and_then(|init| {
+                    let use_pfx1 = match probe_base_slot {
+                        Some(flag) => flag,
+                        None => {
+                            let flag = if probe_pfx0.lcp(&base_key[..n_ticks]) == n_ticks {
+                                false
+                            } else if probe_pfx1.lcp(&base_key[..n_ticks]) == n_ticks {
+                                true
+                            } else {
+                                let _ = probe_pfx0.roll::<true>(
+                                    init,
+                                    &fast_cfg,
+                                    world,
+                                    scratch,
+                                    ball_parked,
+                                    &mut ball_cache,
+                                    tape,
+                                    &base_key[..n_ticks],
+                                );
+                                false
+                            };
+                            probe_base_slot = Some(flag);
+                            flag
+                        }
+                    };
+                    let base_pfx = if use_pfx1 {
+                        &mut probe_pfx1
+                    } else {
+                        &mut probe_pfx0
+                    };
+                    base_pfx
+                        .roll::<false>(
+                            init,
+                            &fast_cfg,
+                            world,
+                            scratch,
+                            ball_parked,
+                            &mut ball_cache,
+                            &cand_arr[..n_ticks],
+                            &cand_key[..n_ticks],
+                        )
+                        .map(|(car, _, _)| car.into_state())
+                });
+                let probe_end = probe_fast_end
+                    .unwrap_or_else(|| rctx.roll_bullet::<true>(scratch, &cand_arr[..n_ticks]));
+                let probe_cost = rctx.score_end(&probe_end);
+                if !probe_cost.is_finite() || probe_cost >= release_cost + PROBE_SCREEN_MARGIN {
+                    continue;
+                }
+                let exact_fast_end = fast_init.and_then(|init| {
+                    if !exact_base_ready {
+                        if exact_pfx0.lcp(&base_key[..n_ticks]) < n_ticks {
+                            let _ = exact_pfx0.roll::<true>(
+                                init,
+                                &fast_cfg,
+                                world,
+                                scratch,
+                                ball_parked,
+                                &mut ball_cache,
+                                tape,
+                                &base_key[..n_ticks],
+                            );
+                        }
+                        exact_base_ready = true;
+                    }
+                    exact_pfx0
+                        .roll::<false>(
+                            init,
+                            &fast_cfg,
+                            world,
+                            scratch,
+                            ball_parked,
+                            &mut ball_cache,
+                            &cand_arr[..n_ticks],
+                            &cand_key[..n_ticks],
+                        )
+                        .map(|(car, _, _)| car.into_state())
+                });
+                let exact_end = exact_fast_end
+                    .unwrap_or_else(|| rctx.roll_bullet::<false>(scratch, &cand_arr[..n_ticks]));
+                let cost = rctx.score_end(&exact_end);
                 if cost < release_cost - 1e-6 {
                     release = Some((tau, to));
                     release_cost = cost;
@@ -1088,11 +2131,11 @@ pub(in crate::infer) fn fit_ground_timing(
             }
         }
         if release.is_some() {
-            fill_tape_for_shift(shift, release, tape);
+            fill_tape_for_shift(&entries, shift, release, tape);
         }
     }
     // Optional second grounded update for 2-interval `handbrake_val` and 12-tick boost-latch carryover lookahead.
-    let lookahead_2: Option<(TargetUpdate, Vec<TickCtrl>)> = if can_refine_hb || can_refine_boost {
+    let lookahead_2: Option<(TargetUpdate, TailTape)> = if can_refine_hb || can_refine_boost {
         let mut upd2: Option<TargetUpdate> = None;
         for g in last_frame + 1..=(last_frame + 36).min(frames.len() - 1) {
             if ctx.timeline(g) - t_c > 18 {
@@ -1174,7 +2217,7 @@ pub(in crate::infer) fn fit_ground_timing(
             break;
         }
         upd2.map(|u2| {
-            let mut ext_entries = entries.clone();
+            let orig_entries_len = entries.len();
             let mut ext_last = (u2.frame + 1).min(frames.len() - 1);
             while ext_last + 1 < frames.len() && ctx.timeline(ext_last) - u2.tick < 4 {
                 ext_last += 1;
@@ -1187,7 +2230,7 @@ pub(in crate::infer) fn fit_ground_timing(
                     continue;
                 };
                 let c = network_controls(other);
-                ext_entries.push((
+                entries.push((
                     ctx.control_change_tick(g),
                     c.throttle,
                     c.steer,
@@ -1195,263 +2238,142 @@ pub(in crate::infer) fn fit_ground_timing(
                     c.boost,
                 ));
             }
-            let tail: Vec<TickCtrl> = (t_c + 1..=u2.tick)
-                .map(|tau| {
-                    let i = ext_entries.partition_point(|e| e.0 + shift <= tau);
-                    let e = if i == 0 {
-                        own_entry
-                    } else {
-                        ext_entries[i - 1]
-                    };
-                    TickCtrl {
-                        throttle: e.1,
-                        steer: e.2,
-                        handbrake: e.3,
-                        boost: e.4,
-                    }
-                })
-                .collect();
-            (u2, tail)
+            let mut tail_ctrls = [ZERO_CTRL; MAX_TAIL_TICKS];
+            let tail_len = (u2.tick - t_c) as usize;
+            for (k, slot) in tail_ctrls[..tail_len].iter_mut().enumerate() {
+                let tau = t_c + 1 + k as i64;
+                let e = controls_at_entry(&entries, own_entry, shift, tau);
+                *slot = TickCtrl {
+                    throttle: e.1,
+                    steer: e.2,
+                    handbrake: e.3,
+                    boost: e.4,
+                };
+            }
+            entries.truncate(orig_entries_len);
+            (
+                u2,
+                TailTape {
+                    ctrls: tail_ctrls,
+                    len: tail_len,
+                },
+            )
         })
     } else {
         None
     };
-    #[derive(Clone, Copy)]
-    struct FastMid {
-        car: FastCar,
-        pos_hist: [Vec3A; MAX_TICKS + 1],
-        using_exact: bool,
-    }
-    #[derive(Clone, Copy)]
-    struct Eval1 {
-        phys1: f32,
-        eb1: f32,
-        latched1: bool,
-        fast_mid: Option<FastMid>,
-    }
-    #[derive(Clone, Copy)]
-    struct Eval2 {
-        phys1: f32,
-        phys2: Option<f32>,
-        eb1: f32,
-        eb2: Option<f32>,
-        latched1: bool,
-    }
-    let eval_2_p1 = |scratch: &mut Arena,
-                     ball_parked: &mut bool,
-                     ball_cache: &mut ExactBallCache,
-                     cand: &[TickCtrl]|
-     -> Eval1 {
-        let fast_mid = fast_init.and_then(|mut fast| {
-            if cand.len() > MAX_TICKS {
-                return None;
-            }
-            let mut pos_hist = [Vec3A::ZERO; MAX_TICKS + 1];
-            pos_hist[0] = fast.state().phys.pos;
-            let mut using_exact = false;
-            if !ball_cache.check_step(scratch, ball_parked, &pos_hist, 0, &mut using_exact) {
-                return None;
-            }
-            for (k, c) in cand.iter().enumerate() {
-                let ctrl = CarControls {
-                    throttle: c.throttle,
-                    steer: c.steer,
-                    handbrake: c.handbrake,
-                    boost: c.boost,
-                    ..CarControls::default()
-                };
-                if !fast.step_tick(&fast_cfg, world, ctrl) {
-                    return None;
-                }
-                let step = k + 1;
-                pos_hist[step] = fast.state().phys.pos;
-                if !ball_cache.check_step(scratch, ball_parked, &pos_hist, step, &mut using_exact) {
-                    return None;
-                }
-            }
-            Some(FastMid {
-                car: fast,
-                pos_hist,
-                using_exact,
-            })
-        });
-        let end1 = if let Some(mid) = fast_mid {
-            *mid.car.state()
-        } else {
-            if near_ball {
-                scratch.set_ball_state(scratch_ball);
-            }
-            seed_car(scratch, *state, now_tick);
-            for c in cand {
-                scratch.set_car_controls(
-                    0,
-                    CarControls {
-                        throttle: c.throttle,
-                        steer: c.steer,
-                        handbrake: c.handbrake,
-                        boost: c.boost,
-                        ..CarControls::default()
-                    },
-                );
-                scratch.step_tick();
-            }
-            *scratch.get_car_state(0)
-        };
-        let phys1 = (end1.phys.pos - target_pos).length() * pos_weight
-            + (end1.phys.vel - target_vel).length() / 50.0
-            + rot_err_vec(&end1.phys.rot_mat, target_rot).length() / 0.02
-            + (end1.phys.ang_vel - target_ang).length() / 0.3;
-        let eb1 = end1.boost;
-        let latched1 = end1.is_boosting && end1.boosting_time < 0.095;
-        Eval1 {
-            phys1,
-            eb1,
-            latched1,
-            fast_mid,
-        }
-    };
-    let eval_2_tail = |scratch: &mut Arena,
-                       ball_parked: &mut bool,
-                       ball_cache: &mut ExactBallCache,
-                       cand: &[TickCtrl],
-                       p1: Eval1|
-     -> Eval2 {
-        let Some((u2, tail)) = &lookahead_2 else {
-            return Eval2 {
-                phys1: p1.phys1,
-                phys2: None,
-                eb1: p1.eb1,
-                eb2: None,
-                latched1: p1.latched1,
-            };
-        };
-        let fast_end2 = p1.fast_mid.and_then(|mid| {
-            let prefix_len = cand.len();
-            if prefix_len + tail.len() > MAX_FAST_BALL_STEPS {
-                return None;
-            }
-            let mut fast = mid.car;
-            let mut positions = [Vec3A::ZERO; MAX_FAST_BALL_STEPS + 1];
-            positions[..=prefix_len].copy_from_slice(&mid.pos_hist[..=prefix_len]);
-            let mut using_exact = mid.using_exact;
-            for (k, c) in tail.iter().enumerate() {
-                let ctrl = CarControls {
-                    throttle: c.throttle,
-                    steer: c.steer,
-                    handbrake: c.handbrake,
-                    boost: c.boost,
-                    ..CarControls::default()
-                };
-                if !fast.step_tick(&fast_cfg, world, ctrl) {
-                    return None;
-                }
-                let step = prefix_len + k + 1;
-                positions[step] = fast.state().phys.pos;
-                if !ball_cache.check_step(scratch, ball_parked, &positions, step, &mut using_exact)
-                {
-                    return None;
-                }
-            }
-            Some(fast.into_state())
-        });
-        let end2 = if let Some(st) = fast_end2 {
-            st
-        } else {
-            if p1.fast_mid.is_some() {
-                if near_ball {
-                    scratch.set_ball_state(scratch_ball);
-                }
-                seed_car(scratch, *state, now_tick);
-                for c in cand {
-                    scratch.set_car_controls(
-                        0,
-                        CarControls {
-                            throttle: c.throttle,
-                            steer: c.steer,
-                            handbrake: c.handbrake,
-                            boost: c.boost,
-                            ..CarControls::default()
-                        },
-                    );
-                    scratch.step_tick();
-                }
-            }
-            for c in tail {
-                scratch.set_car_controls(
-                    0,
-                    CarControls {
-                        throttle: c.throttle,
-                        steer: c.steer,
-                        handbrake: c.handbrake,
-                        boost: c.boost,
-                        ..CarControls::default()
-                    },
-                );
-                scratch.step_tick();
-            }
-            *scratch.get_car_state(0)
-        };
-        let pw2 = if u2.known_tick { 1.0 / 3.0 } else { 0.0 };
-        let phys2 = (end2.phys.pos - u2.pos).length() * pw2
-            + (end2.phys.vel - u2.vel).length() / 50.0
-            + rot_err_vec(&end2.phys.rot_mat, u2.rot).length() / 0.02
-            + (end2.phys.ang_vel - u2.ang_vel).length() / 0.3;
-        Eval2 {
-            phys1: p1.phys1,
-            phys2: Some(phys2),
-            eb1: p1.eb1,
-            eb2: Some(end2.boost),
-            latched1: p1.latched1,
-        }
-    };
     let hb_total = |r: Eval2| r.phys1 + 0.30 * r.phys2.unwrap_or(0.0);
     // Independent handbrake edge/pulse timing inside [t_a + 1..=t_c] with 2-interval carryover scoring.
+    // Candidates are screened with `PROBE = true` (`probe_pfx0/1`) and verified with exact
+    // `PROBE = false` (`exact_pfx0`) only when competitive (`probe_total < limit + PROBE_SCREEN_MARGIN`).
     let mut hb_improved = false;
     let mut hb_base_eval: Option<Eval2> = None;
     if can_refine_hb {
-        let base_p1_ev = eval_2_p1(scratch, ball_parked, &mut ball_cache, tape);
-        let base_eval = eval_2_tail(scratch, ball_parked, &mut ball_cache, tape, base_p1_ev);
+        let _ = pack_quantized_tape(tape, &mut cand_key[..n_ticks]);
+        let base_p1_ev = rctx.eval_2_p1_prefixed::<false>(
+            scratch,
+            ball_parked,
+            &mut ball_cache,
+            &mut exact_pfx0,
+            tape,
+            &cand_key[..n_ticks],
+            true,
+        );
+        let base_eval = rctx.eval_2_tail::<false>(
+            scratch,
+            ball_parked,
+            &mut ball_cache,
+            lookahead_2.as_ref(),
+            tape,
+            base_p1_ev,
+        );
         let base_p1 = base_eval.phys1;
         let base_total = hb_total(base_eval);
         if base_p1.is_finite() && base_total.is_finite() && base_total > 0.04 {
             let mut best_cand: Option<(f32, f32)> = None;
-            for pat in switch_patterns(n_ticks, true) {
-                if tape
-                    .iter()
-                    .enumerate()
-                    .all(|(k, c)| c.handbrake == pat.at(k))
-                {
-                    continue;
-                }
-                let min_drop = if pat.is_pulse { 0.08 } else { 0.04 };
-                let max_ratio = if pat.is_pulse { 0.88 } else { 0.94 };
-                let limit = (base_total - min_drop)
-                    .min(base_total * max_ratio)
-                    .min(best_cand.map_or(base_total, |b| b.1) - 1e-6);
-                if limit <= 0.0 {
-                    continue;
-                }
-                cand_arr[..n_ticks].copy_from_slice(tape);
-                for (k, c) in cand_arr[..n_ticks].iter_mut().enumerate() {
-                    c.handbrake = pat.at(k);
-                }
-                let p1 = eval_2_p1(scratch, ball_parked, &mut ball_cache, &cand_arr[..n_ticks]);
-                if !p1.phys1.is_finite() || p1.phys1 > base_p1 + 0.05 || p1.phys1 >= limit {
-                    continue;
-                }
-                let res = eval_2_tail(
-                    scratch,
-                    ball_parked,
-                    &mut ball_cache,
-                    &cand_arr[..n_ticks],
-                    p1,
-                );
-                let total = hb_total(res);
-                if total.is_finite() && total < limit {
-                    best_arr[..n_ticks].copy_from_slice(&cand_arr[..n_ticks]);
-                    best_cand = Some((res.phys1, total));
-                }
-            }
+            let initial_pulses_ok = (base_total - 0.08).min(base_total * 0.88) > 0.0
+                && base_total >= SHIFT_EARLY_EXIT_COST;
+            visit_channel_patterns::<true>(
+                tape,
+                Channel::Handbrake,
+                true,
+                initial_pulses_ok,
+                fast_init,
+                &fast_cfg,
+                world,
+                scratch,
+                ball_parked,
+                &mut ball_cache,
+                &mut probe_pfx0,
+                &mut probe_pfx1,
+                &mut cand_arr,
+                &mut cand_key,
+                |scratch, ball_parked, ball_cache, pfx, cand, keys, update, is_pulse| {
+                    let min_drop = if is_pulse { 0.08 } else { 0.04 };
+                    let max_ratio = if is_pulse { 0.88 } else { 0.94 };
+                    let limit = (base_total - min_drop)
+                        .min(base_total * max_ratio)
+                        .min(best_cand.map_or(base_total, |b| b.1) - 1e-6);
+                    if limit <= 0.0 {
+                        return best_cand.is_none_or(|b| b.1 >= SHIFT_EARLY_EXIT_COST);
+                    }
+                    let probe_limit = limit + PROBE_SCREEN_MARGIN;
+                    let p1 = rctx.eval_2_p1_prefixed::<true>(
+                        scratch,
+                        ball_parked,
+                        ball_cache,
+                        pfx,
+                        cand,
+                        keys,
+                        update,
+                    );
+                    if !p1.phys1.is_finite()
+                        || p1.phys1 > base_p1 + 0.05 + PROBE_SCREEN_MARGIN
+                        || p1.phys1 >= probe_limit
+                    {
+                        return true;
+                    }
+                    let probe_res = rctx.eval_2_tail::<true>(
+                        scratch,
+                        ball_parked,
+                        ball_cache,
+                        lookahead_2.as_ref(),
+                        cand,
+                        p1,
+                    );
+                    let probe_total = hb_total(probe_res);
+                    if !probe_total.is_finite() || probe_total >= probe_limit {
+                        return true;
+                    }
+                    let ep1 = rctx.eval_2_p1_prefixed::<false>(
+                        scratch,
+                        ball_parked,
+                        ball_cache,
+                        &mut exact_pfx0,
+                        cand,
+                        keys,
+                        false,
+                    );
+                    if !ep1.phys1.is_finite() || ep1.phys1 > base_p1 + 0.05 || ep1.phys1 >= limit {
+                        return true;
+                    }
+                    let res = rctx.eval_2_tail::<false>(
+                        scratch,
+                        ball_parked,
+                        ball_cache,
+                        lookahead_2.as_ref(),
+                        cand,
+                        ep1,
+                    );
+                    let total = hb_total(res);
+                    if total.is_finite() && total < limit {
+                        best_arr[..n_ticks].copy_from_slice(cand);
+                        best_cand = Some((res.phys1, total));
+                        return total >= SHIFT_EARLY_EXIT_COST;
+                    }
+                    true
+                },
+            );
             if let Some((p1, _)) = best_cand {
                 tape.copy_from_slice(&best_arr[..n_ticks]);
                 best_phys = p1;
@@ -1469,11 +2391,29 @@ pub(in crate::infer) fn fit_ground_timing(
         let boost_pen1 =
             |eb1: f32| target_boost.map_or(0.0, |tb| ((eb1 - tb).abs() - 1.0).max(0.0) / 3.0);
         let base_eval_opt = hb_base_eval.or_else(|| {
-            let base_p1_ev = eval_2_p1(scratch, ball_parked, &mut ball_cache, tape);
+            let _ = pack_quantized_tape(tape, &mut cand_key[..n_ticks]);
+            let base_p1_ev = rctx.eval_2_p1_prefixed::<false>(
+                scratch,
+                ball_parked,
+                &mut ball_cache,
+                &mut exact_pfx0,
+                tape,
+                &cand_key[..n_ticks],
+                true,
+            );
             let couple_2 = lookahead_2.is_some() && base_p1_ev.latched1;
             let base_t1 = base_p1_ev.phys1 + boost_pen1(base_p1_ev.eb1);
             (base_p1_ev.phys1.is_finite() && (couple_2 || (base_t1.is_finite() && base_t1 > 0.04)))
-                .then(|| eval_2_tail(scratch, ball_parked, &mut ball_cache, tape, base_p1_ev))
+                .then(|| {
+                    rctx.eval_2_tail::<false>(
+                        scratch,
+                        ball_parked,
+                        &mut ball_cache,
+                        lookahead_2.as_ref(),
+                        tape,
+                        base_p1_ev,
+                    )
+                })
         });
         if let Some(base_eval) = base_eval_opt {
             let base_phys = base_eval.phys1;
@@ -1496,76 +2436,162 @@ pub(in crate::infer) fn fit_ground_timing(
             let base_total =
                 base_phys + boost_pen1(base_eval.eb1) + if couple_2 { 0.35 * base_p2 } else { 0.0 };
             if base_phys.is_finite() && base_total.is_finite() && base_total > 0.04 {
-                let next_boost_off = !controls_at(shift, t_c + 1).4;
+                let next_boost_off = !controls_at_entry(&entries, own_entry, shift, t_c + 1).4;
                 let mut best_cand: Option<(f32, f32)> = None;
-                for pat in switch_patterns(n_ticks, boost_counter_changed) {
-                    if tape.iter().enumerate().all(|(k, c)| c.boost == pat.at(k)) {
-                        continue;
-                    }
-                    let min_drop = if pat.is_pulse { 0.08 } else { 0.04 };
-                    let max_ratio = if pat.is_pulse { 0.88 } else { 0.94 };
-                    let best_gain = best_cand.map_or(0.0, |b| b.1);
-                    let total_limit = (base_total - min_drop)
-                        .min(base_total * max_ratio)
-                        .min(base_total - best_gain - 1e-6);
-                    if total_limit <= 0.0 {
-                        continue;
-                    }
-                    cand_arr[..n_ticks].copy_from_slice(tape);
-                    for (k, c) in cand_arr[..n_ticks].iter_mut().enumerate() {
-                        c.boost = pat.at(k);
-                    }
-                    let p1 = eval_2_p1(scratch, ball_parked, &mut ball_cache, &cand_arr[..n_ticks]);
-                    // Without 2-interval lookahead, never arm a brand-new 12-tick boost latch near `t_c`
-                    // that will forcibly spill into the next interval when observed boost is off after `t_c`.
-                    if lookahead_2.is_none()
-                        && !state.is_boosting
-                        && next_boost_off
-                        && p1.latched1
-                        && !base_eval.latched1
-                    {
-                        continue;
-                    }
-                    let max_slack = if couple_2 && !p1.latched1 { 0.12 } else { 0.02 };
-                    if !p1.phys1.is_finite() || p1.phys1 > base_phys + max_slack {
-                        continue;
-                    }
-                    let t1 = p1.phys1 + boost_pen1(p1.eb1);
-                    if !t1.is_finite() || t1 >= total_limit {
-                        continue;
-                    }
-                    let need_tail = lookahead_2.is_some() && (couple_2 || p1.latched1);
-                    let (total, phys1_slack) = if need_tail {
-                        let res = eval_2_tail(
+                let initial_pulses_ok = (base_total - 0.08).min(base_total * 0.88) > 0.0
+                    && base_total >= SHIFT_EARLY_EXIT_COST;
+                visit_channel_patterns::<true>(
+                    tape,
+                    Channel::Boost,
+                    boost_counter_changed,
+                    initial_pulses_ok,
+                    fast_init,
+                    &fast_cfg,
+                    world,
+                    scratch,
+                    ball_parked,
+                    &mut ball_cache,
+                    &mut probe_pfx0,
+                    &mut probe_pfx1,
+                    &mut cand_arr,
+                    &mut cand_key,
+                    |scratch, ball_parked, ball_cache, pfx, cand, keys, update, is_pulse| {
+                        let min_drop = if is_pulse { 0.08 } else { 0.04 };
+                        let max_ratio = if is_pulse { 0.88 } else { 0.94 };
+                        let best_gain = best_cand.map_or(0.0, |b| b.1);
+                        let total_limit = (base_total - min_drop)
+                            .min(base_total * max_ratio)
+                            .min(base_total - best_gain - 1e-6);
+                        if total_limit <= 0.0 {
+                            return base_total - best_gain >= SHIFT_EARLY_EXIT_COST;
+                        }
+                        let probe_limit = total_limit + PROBE_SCREEN_MARGIN;
+                        let p1 = rctx.eval_2_p1_prefixed::<true>(
                             scratch,
                             ball_parked,
-                            &mut ball_cache,
-                            &cand_arr[..n_ticks],
-                            p1,
+                            ball_cache,
+                            pfx,
+                            cand,
+                            keys,
+                            update,
                         );
-                        let cand_p2 = boost_2(res);
-                        if !couple_2 && res.latched1 && cand_p2 > base_p2 + 0.15 {
-                            continue;
+                        // Without 2-interval lookahead, never arm a brand-new 12-tick boost latch near `t_c`
+                        // that will forcibly spill into the next interval when observed boost is off after `t_c`.
+                        if lookahead_2.is_none()
+                            && !state.is_boosting
+                            && next_boost_off
+                            && p1.latched1
+                            && !base_eval.latched1
+                        {
+                            return true;
                         }
-                        let unlatch_win = couple_2 && !res.latched1 && cand_p2 < base_p2 - 0.50;
-                        let slack = if unlatch_win { 0.12 } else { 0.02 };
-                        let tot = t1 + if couple_2 { 0.35 * cand_p2 } else { 0.0 };
-                        (tot, slack)
-                    } else {
-                        (t1, 0.02)
-                    };
-                    if !total.is_finite() || p1.phys1 > base_phys + phys1_slack {
-                        continue;
-                    }
-                    let gain = base_total - total;
-                    if total < base_total - min_drop
-                        && total < base_total * max_ratio
-                        && gain > best_gain + 1e-6
-                    {
-                        best_arr[..n_ticks].copy_from_slice(&cand_arr[..n_ticks]);
-                        best_cand = Some((p1.phys1, gain));
-                    }
-                }
+                        let max_slack = if couple_2 && !p1.latched1 { 0.12 } else { 0.02 };
+                        if !p1.phys1.is_finite()
+                            || p1.phys1 > base_phys + max_slack + PROBE_SCREEN_MARGIN
+                        {
+                            return true;
+                        }
+                        let t1 = p1.phys1 + boost_pen1(p1.eb1);
+                        if !t1.is_finite() || t1 >= probe_limit {
+                            return true;
+                        }
+                        let need_tail = lookahead_2.is_some() && (couple_2 || p1.latched1);
+                        let (probe_total, probe_slack) = if need_tail {
+                            let res = rctx.eval_2_tail::<true>(
+                                scratch,
+                                ball_parked,
+                                ball_cache,
+                                lookahead_2.as_ref(),
+                                cand,
+                                p1,
+                            );
+                            let cand_p2 = boost_2(res);
+                            if !couple_2
+                                && res.latched1
+                                && cand_p2 > base_p2 + 0.15 + PROBE_SCREEN_MARGIN
+                            {
+                                return true;
+                            }
+                            let unlatch_win = couple_2
+                                && !res.latched1
+                                && cand_p2 < base_p2 - 0.50 + PROBE_SCREEN_MARGIN;
+                            let slack = if unlatch_win { 0.12 } else { 0.02 };
+                            let tot = t1 + if couple_2 { 0.35 * cand_p2 } else { 0.0 };
+                            (tot, slack)
+                        } else {
+                            (t1, 0.02)
+                        };
+                        if !probe_total.is_finite()
+                            || p1.phys1 > base_phys + probe_slack + PROBE_SCREEN_MARGIN
+                            || probe_total >= probe_limit
+                        {
+                            return true;
+                        }
+                        let ep1 = rctx.eval_2_p1_prefixed::<false>(
+                            scratch,
+                            ball_parked,
+                            ball_cache,
+                            &mut exact_pfx0,
+                            cand,
+                            keys,
+                            false,
+                        );
+                        if lookahead_2.is_none()
+                            && !state.is_boosting
+                            && next_boost_off
+                            && ep1.latched1
+                            && !base_eval.latched1
+                        {
+                            return true;
+                        }
+                        let e_max_slack = if couple_2 && !ep1.latched1 {
+                            0.12
+                        } else {
+                            0.02
+                        };
+                        if !ep1.phys1.is_finite() || ep1.phys1 > base_phys + e_max_slack {
+                            return true;
+                        }
+                        let et1 = ep1.phys1 + boost_pen1(ep1.eb1);
+                        if !et1.is_finite() || et1 >= total_limit {
+                            return true;
+                        }
+                        let e_need_tail = lookahead_2.is_some() && (couple_2 || ep1.latched1);
+                        let (total, phys1_slack) = if e_need_tail {
+                            let res = rctx.eval_2_tail::<false>(
+                                scratch,
+                                ball_parked,
+                                ball_cache,
+                                lookahead_2.as_ref(),
+                                cand,
+                                ep1,
+                            );
+                            let cand_p2 = boost_2(res);
+                            if !couple_2 && res.latched1 && cand_p2 > base_p2 + 0.15 {
+                                return true;
+                            }
+                            let unlatch_win = couple_2 && !res.latched1 && cand_p2 < base_p2 - 0.50;
+                            let slack = if unlatch_win { 0.12 } else { 0.02 };
+                            let tot = et1 + if couple_2 { 0.35 * cand_p2 } else { 0.0 };
+                            (tot, slack)
+                        } else {
+                            (et1, 0.02)
+                        };
+                        if !total.is_finite() || ep1.phys1 > base_phys + phys1_slack {
+                            return true;
+                        }
+                        let gain = base_total - total;
+                        if total < base_total - min_drop
+                            && total < base_total * max_ratio
+                            && gain > best_gain + 1e-6
+                        {
+                            best_arr[..n_ticks].copy_from_slice(cand);
+                            best_cand = Some((ep1.phys1, gain));
+                            return total >= SHIFT_EARLY_EXIT_COST;
+                        }
+                        true
+                    },
+                );
                 if let Some((phys, _)) = best_cand {
                     tape.copy_from_slice(&best_arr[..n_ticks]);
                     best_phys = phys;
@@ -1585,7 +2611,7 @@ pub(in crate::infer) fn fit_ground_timing(
             pos_weight,
             known_tick: target_known_tick,
         };
-        ctrl_improved = refine_ground_controls(
+        ctrl_improved = refine_ground_controls_with_fast(
             scratch,
             ball_parked,
             scratch_ball,
@@ -1596,55 +2622,120 @@ pub(in crate::infer) fn fit_ground_timing(
             &ground_target,
             tape,
             best_phys,
+            &fast_cfg,
+            world,
+            fast_init,
         );
         // Joint handbrake <-> steer re-coupling: if LM significantly shifted steer/throttle on a
         // powerslide interval, re-check single-switch handbrake edges under the fitted controls.
         if can_refine_hb && ctrl_improved {
-            let base_p1_ev = eval_2_p1(scratch, ball_parked, &mut ball_cache, tape);
-            let base_eval = eval_2_tail(scratch, ball_parked, &mut ball_cache, tape, base_p1_ev);
+            let _ = pack_quantized_tape(tape, &mut cand_key[..n_ticks]);
+            let base_p1_ev = rctx.eval_2_p1_prefixed::<false>(
+                scratch,
+                ball_parked,
+                &mut ball_cache,
+                &mut exact_pfx0,
+                tape,
+                &cand_key[..n_ticks],
+                true,
+            );
+            let base_eval = rctx.eval_2_tail::<false>(
+                scratch,
+                ball_parked,
+                &mut ball_cache,
+                lookahead_2.as_ref(),
+                tape,
+                base_p1_ev,
+            );
             let base_p1 = base_eval.phys1;
             let base_total = hb_total(base_eval);
             if base_p1.is_finite() && base_total.is_finite() && base_total > 0.05 {
                 let mut best_re: Option<(f32, f32)> = None;
-                for pat in switch_patterns(n_ticks, false) {
-                    if tape
-                        .iter()
-                        .enumerate()
-                        .all(|(k, c)| c.handbrake == pat.at(k))
-                    {
-                        continue;
-                    }
-                    let limit = (base_total - 0.05)
-                        .min(base_total * 0.92)
-                        .min(best_re.map_or(base_total, |b| b.1) - 1e-6);
-                    if limit <= 0.0 {
-                        continue;
-                    }
-                    cand_arr[..n_ticks].copy_from_slice(tape);
-                    for (k, c) in cand_arr[..n_ticks].iter_mut().enumerate() {
-                        c.handbrake = pat.at(k);
-                    }
-                    let p1 = eval_2_p1(scratch, ball_parked, &mut ball_cache, &cand_arr[..n_ticks]);
-                    if !p1.phys1.is_finite() || p1.phys1 > base_p1 + 0.05 || p1.phys1 >= limit {
-                        continue;
-                    }
-                    let res = eval_2_tail(
-                        scratch,
-                        ball_parked,
-                        &mut ball_cache,
-                        &cand_arr[..n_ticks],
-                        p1,
-                    );
-                    let total = hb_total(res);
-                    if total.is_finite() && total < limit {
-                        best_arr[..n_ticks].copy_from_slice(&cand_arr[..n_ticks]);
-                        best_re = Some((res.phys1, total));
-                    }
-                }
+                visit_channel_patterns::<true>(
+                    tape,
+                    Channel::Handbrake,
+                    false,
+                    false,
+                    fast_init,
+                    &fast_cfg,
+                    world,
+                    scratch,
+                    ball_parked,
+                    &mut ball_cache,
+                    &mut probe_pfx0,
+                    &mut probe_pfx1,
+                    &mut cand_arr,
+                    &mut cand_key,
+                    |scratch, ball_parked, ball_cache, pfx, cand, keys, update, _| {
+                        let limit = (base_total - 0.05)
+                            .min(base_total * 0.92)
+                            .min(best_re.map_or(base_total, |b| b.1) - 1e-6);
+                        if limit <= 0.0 {
+                            return false;
+                        }
+                        let probe_limit = limit + PROBE_SCREEN_MARGIN;
+                        let p1 = rctx.eval_2_p1_prefixed::<true>(
+                            scratch,
+                            ball_parked,
+                            ball_cache,
+                            pfx,
+                            cand,
+                            keys,
+                            update,
+                        );
+                        if !p1.phys1.is_finite()
+                            || p1.phys1 > base_p1 + 0.05 + PROBE_SCREEN_MARGIN
+                            || p1.phys1 >= probe_limit
+                        {
+                            return true;
+                        }
+                        let probe_res = rctx.eval_2_tail::<true>(
+                            scratch,
+                            ball_parked,
+                            ball_cache,
+                            lookahead_2.as_ref(),
+                            cand,
+                            p1,
+                        );
+                        let probe_total = hb_total(probe_res);
+                        if !probe_total.is_finite() || probe_total >= probe_limit {
+                            return true;
+                        }
+                        let ep1 = rctx.eval_2_p1_prefixed::<false>(
+                            scratch,
+                            ball_parked,
+                            ball_cache,
+                            &mut exact_pfx0,
+                            cand,
+                            keys,
+                            false,
+                        );
+                        if !ep1.phys1.is_finite()
+                            || ep1.phys1 > base_p1 + 0.05
+                            || ep1.phys1 >= limit
+                        {
+                            return true;
+                        }
+                        let res = rctx.eval_2_tail::<false>(
+                            scratch,
+                            ball_parked,
+                            ball_cache,
+                            lookahead_2.as_ref(),
+                            cand,
+                            ep1,
+                        );
+                        let total = hb_total(res);
+                        if total.is_finite() && total < limit {
+                            best_arr[..n_ticks].copy_from_slice(cand);
+                            best_re = Some((res.phys1, total));
+                        }
+                        true
+                    },
+                );
                 if let Some((p1, _)) = best_re {
                     tape.copy_from_slice(&best_arr[..n_ticks]);
                     hb_improved = true;
-                    refine_ground_controls(
+                    refine_ground_controls_with_fast(
                         scratch,
                         ball_parked,
                         scratch_ball,
@@ -1655,6 +2746,9 @@ pub(in crate::infer) fn fit_ground_timing(
                         &ground_target,
                         tape,
                         p1,
+                        &fast_cfg,
+                        world,
+                        fast_init,
                     );
                 }
             }
@@ -1753,9 +2847,9 @@ mod tests {
         let (chosen, cost, rec) = sweep_shifts(5, true, |s| {
             visited.push(s);
             match s {
-                5 => 0.003,
-                4 => 0.0008,
-                6 => 0.002,
+                5 => 0.03,
+                4 => 0.008,
+                6 => 0.02,
                 0 => 0.5,
                 _ => 1.0,
             }
@@ -1763,7 +2857,7 @@ mod tests {
         .expect("shift 0 evaluated");
         assert_eq!(visited, [5, 4, 6, 0]);
         assert_eq!(chosen, 4);
-        assert_eq!(cost.to_bits(), 0.0008f32.to_bits());
+        assert_eq!(cost.to_bits(), 0.008f32.to_bits());
         assert_eq!(rec, Some(4));
 
         // Even when the last adjacent shift (`6`) is above threshold, `best_cost` from `5`
@@ -1772,15 +2866,15 @@ mod tests {
         let (chosen, cost, rec) = sweep_shifts(5, true, |s| {
             visited.push(s);
             match s {
-                5 | 0 => 0.002,
-                4 | 6 => 0.05,
+                5 | 0 => 0.02,
+                4 | 6 => 0.08,
                 _ => 1.0,
             }
         })
         .expect("shift 0 evaluated");
         assert_eq!(visited, [5, 4, 6, 0]);
         assert_eq!(chosen, 0);
-        assert_eq!(cost.to_bits(), 0.002f32.to_bits());
+        assert_eq!(cost.to_bits(), 0.02f32.to_bits());
         assert_eq!(rec, None);
 
         // When `preferred == 0`, checks `0, -1, 1` (3 total evals, no duplicate `0`).
@@ -1788,16 +2882,16 @@ mod tests {
         let (chosen, cost, rec) = sweep_shifts(0, true, |s| {
             visited.push(s);
             match s {
-                0 => 0.003,
-                -1 => 0.05,
-                1 => 0.0005,
+                0 => 0.03,
+                -1 => 0.08,
+                1 => 0.005,
                 _ => 1.0,
             }
         })
         .expect("shift 0 evaluated");
         assert_eq!(visited, [0, -1, 1]);
         assert_eq!(chosen, 1);
-        assert_eq!(cost.to_bits(), 0.0005f32.to_bits());
+        assert_eq!(cost.to_bits(), 0.005f32.to_bits());
         assert_eq!(rec, Some(1));
 
         // Boundary `preferred = 40` has no `+1` inside `SHIFTS`, so waits for `39` then `0`.
@@ -1805,8 +2899,8 @@ mod tests {
         let (chosen, cost, rec) = sweep_shifts(40, true, |s| {
             visited.push(s);
             match s {
-                40 => 0.002,
-                39 => 0.001,
+                40 => 0.02,
+                39 => 0.01,
                 0 => 0.5,
                 _ => 1.0,
             }
@@ -1814,27 +2908,29 @@ mod tests {
         .expect("shift 0 evaluated");
         assert_eq!(visited, [40, 39, 0]);
         assert_eq!(chosen, 39);
-        assert_eq!(cost.to_bits(), 0.001f32.to_bits());
+        assert_eq!(cost.to_bits(), 0.01f32.to_bits());
         assert_eq!(rec, Some(39));
 
-        // Rejects `cost = 0.02 >= 0.004` (and exact threshold `0.004`) without early exit.
+        // Exact threshold `SHIFT_EARLY_EXIT_COST` (`0.025`) does NOT trigger immediate exit,
+        // so Stage 1 finishes the full `preferred ± 6` local window (13 evals) and stops there.
         visited.clear();
         let (chosen, cost, rec) = sweep_shifts(0, true, |s| {
             visited.push(s);
             match s {
-                0 => 0.02,
-                -1 | 1 => 0.03,
-                12 => SHIFT_EARLY_EXIT_COST,
+                0 => 0.12,
+                -1 | 1 => 0.15,
+                4 => SHIFT_EARLY_EXIT_COST,
                 _ => 1.0,
             }
         })
         .expect("shift 0 evaluated");
-        assert_eq!(visited.len(), 65);
-        assert_eq!(chosen, 12);
+        assert_eq!(visited.len(), 13);
+        assert_eq!(chosen, 4);
         assert_eq!(cost.to_bits(), SHIFT_EARLY_EXIT_COST.to_bits());
-        assert_eq!(rec, Some(12));
+        assert_eq!(rec, Some(4));
 
-        // Rejects `NaN` costs without early exit or winning the sweep.
+        // Rejects `NaN` costs without early exit or winning the sweep, and recovers a far valley
+        // via Stage-2 coarse-to-fine with zero duplicate shift evaluations.
         visited.clear();
         let (chosen, cost, rec) = sweep_shifts(3, true, |s| {
             visited.push(s);
@@ -1842,14 +2938,105 @@ mod tests {
                 2..=4 => f32::NAN,
                 0 => 0.5,
                 -10 => 0.05,
+                -11 | -9 => 0.25,
+                -12 | -8 => 0.45,
                 _ => 1.0,
             }
         })
         .expect("shift 0 evaluated");
-        assert_eq!(visited.len(), 65);
+        assert!(
+            visited.len() < 45,
+            "expected << 65 evals, got {}",
+            visited.len()
+        );
+        let mut seen = [false; NUM_SHIFTS];
+        for &s in &visited {
+            let idx = shift_index(s);
+            assert!(!seen[idx], "duplicate shift eval {s}");
+            seen[idx] = true;
+        }
         assert_eq!(chosen, -10);
         assert_eq!(cost.to_bits(), 0.05f32.to_bits());
         assert_eq!(rec, Some(-10));
+    }
+
+    #[test]
+    fn sweep_shifts_coarse_to_fine_local_boundary_and_far_spike() {
+        let assert_unique = |visited: &[i64]| {
+            let mut seen = [false; NUM_SHIFTS];
+            for &s in visited {
+                let idx = shift_index(s);
+                assert!(!seen[idx], "duplicate shift evaluation for {s}");
+                seen[idx] = true;
+            }
+        };
+
+        // 1. Interior minimum inside `preferred ± 6` stops at 13 evals without Stage 2.
+        let mut visited = Vec::new();
+        let (chosen, cost, rec) = sweep_shifts(2, true, |s| {
+            visited.push(s);
+            0.10 + 0.05 * (s + 3).abs() as f32
+        })
+        .expect("shift 0 evaluated");
+        assert_unique(&visited);
+        assert_eq!(visited.len(), 13);
+        assert_eq!(chosen, -3);
+        assert_eq!(cost.to_bits(), 0.10f32.to_bits());
+        assert_eq!(rec, Some(-3));
+
+        // 2. Boundary minimum at `preferred + 6` improving outward expands up to `±10` while dropping.
+        visited.clear();
+        let (chosen, cost, rec) = sweep_shifts(0, true, |s| {
+            visited.push(s);
+            match s {
+                5 => 0.22,
+                6 => 0.15,
+                7 => 0.12,
+                8 => 0.09,
+                9 => 0.14,
+                _ => 0.50,
+            }
+        })
+        .expect("shift 0 evaluated");
+        assert_unique(&visited);
+        assert_eq!(visited.len(), 16);
+        assert_eq!(chosen, 8);
+        assert_eq!(cost.to_bits(), 0.09f32.to_bits());
+        assert_eq!(rec, Some(8));
+
+        // 3. Flat plateau hitting the `preferred + 6` boundary does NOT expand outward.
+        visited.clear();
+        let (chosen, cost, rec) = sweep_shifts(0, true, |s| {
+            visited.push(s);
+            if (4..=12).contains(&s) { 0.12 } else { 0.50 }
+        })
+        .expect("shift 0 evaluated");
+        assert_unique(&visited);
+        assert_eq!(visited.len(), 13);
+        assert_eq!(chosen, 4);
+        assert_eq!(cost.to_bits(), 0.12f32.to_bits());
+        assert_eq!(rec, Some(4));
+
+        // 4. Far spike at `shift = +31` with `preferred = 0` recovered via stride-3 + `±2` refinement
+        //    in 39 evaluations (well below 65), even with a competing coarse peak at `-15`.
+        visited.clear();
+        let (chosen, cost, rec) = sweep_shifts(0, true, |s| {
+            visited.push(s);
+            match s {
+                31 => 0.01,
+                30 | 32 => 0.20,
+                29 | 33 => 0.45,
+                -15 => 0.30,
+                -16 | -14 => 0.55,
+                _ => 1.0,
+            }
+        })
+        .expect("shift 0 evaluated");
+        assert_unique(&visited);
+        assert_eq!(visited.len(), 39);
+        assert_eq!(chosen, 31);
+        assert_eq!(cost.to_bits(), 0.01f32.to_bits());
+        assert_eq!(rec, Some(31));
     }
 
     fn load_local_soccar_meshes() -> bool {
@@ -1973,7 +3160,7 @@ mod tests {
         let promo_tape = [ctrl(1.0, 0.0, false, false); 14];
         let mut promo_ball_cache =
             ExactBallCache::new(&scratch, &promo_state, parked_ball, 14, false, false, false);
-        let promo_end = roll_fast_ground(
+        let promo_end = roll_fast_ground_mode::<false>(
             promo_init,
             &fast_cfg,
             Some(world),
@@ -2044,7 +3231,7 @@ mod tests {
         let ramp_tape = [ctrl(0.5, 0.2, false, false); 6];
         let mut ramp_ball_cache =
             ExactBallCache::new(&scratch, &ramp_state, parked_ball, 6, false, false, false);
-        let ramp_end = roll_fast_ground(
+        let ramp_end = roll_fast_ground_mode::<false>(
             ramp_init,
             &fast_cfg,
             Some(world),
@@ -2092,7 +3279,7 @@ mod tests {
         let mut rolling_cache =
             ExactBallCache::new(&scratch, &gnd_state, rolling_ball, 12, true, false, false);
         assert!(!rolling_cache.is_populated());
-        let gnd_end = roll_fast_ground(
+        let gnd_end = roll_fast_ground_mode::<false>(
             gnd_init,
             &fast_cfg,
             Some(world),
@@ -2158,7 +3345,7 @@ mod tests {
         let mut wants_t0_cache =
             ExactBallCache::new(&scratch, &gnd_state, wants_t0, 4, true, false, false);
         assert!(
-            roll_fast_ground(
+            roll_fast_ground_mode::<false>(
                 gnd_init,
                 &fast_cfg,
                 Some(world),
@@ -2183,7 +3370,7 @@ mod tests {
         let mut wants_mid_cache =
             ExactBallCache::new(&scratch, &gnd_state, wants_mid, 4, true, false, false);
         assert!(
-            roll_fast_ground(
+            roll_fast_ground_mode::<false>(
                 gnd_init,
                 &fast_cfg,
                 Some(world),
@@ -2197,5 +3384,63 @@ mod tests {
         );
         assert!(!ball_parked);
         assert!(wants_mid_cache.exact_len() <= 1);
+    }
+
+    #[test]
+    fn probe_screened_sweep_shifts_matches_exact_selection_and_limits_exact_evals() {
+        // Probe ordering flips #1 (`s = 5`) and #2 (`s = 6`) by small quantization bias, while `s = 4`
+        // shares `s = 5`'s quantized tape group. Exact re-evaluation must inspect only `{0, 5, 6}`
+        // (skipping duplicate-group `4`), pick true exact winner `6`, and match `sweep_shifts`.
+        let exact_cost = |s: i64| match s {
+            0 => 0.40,
+            4 | 5 => 0.095,
+            6 => 0.088,
+            _ => 0.50 + 0.02 * s.unsigned_abs() as f32,
+        };
+        let probe_cost = |s: i64| match s {
+            4 | 5 => (0.085, 100usize),
+            6 => (0.091, 101usize),
+            _ => (exact_cost(s) + 0.004, shift_index(s)),
+        };
+        let mut exact_visited = Vec::new();
+        let screened = sweep_shifts_screened(5, true, probe_cost, |s| {
+            exact_visited.push(s);
+            exact_cost(s)
+        })
+        .expect("shift 0 evaluated");
+        let exact_ref = sweep_shifts(5, true, exact_cost).expect("shift 0 evaluated");
+        assert_eq!(screened.0, exact_ref.0);
+        assert_eq!(screened.1.to_bits(), exact_ref.1.to_bits());
+        assert_eq!(screened.2, exact_ref.2);
+        assert_eq!(screened.0, 6);
+        assert_eq!(exact_visited.len(), 3);
+        assert_eq!(exact_visited[0], 0);
+        assert!(exact_visited.contains(&5) && exact_visited.contains(&6));
+
+        // Exact `1e-6` midpoint-rule tie-break keeps shift `0` with `recorded_shift == None`,
+        // even when probe slightly prefers shift `2`.
+        exact_visited.clear();
+        let tied = sweep_shifts_screened(
+            2,
+            true,
+            |s| match s {
+                2 => (0.015, 2),
+                0 => (0.019, 0),
+                _ => (0.5, shift_index(s)),
+            },
+            |s| {
+                exact_visited.push(s);
+                match s {
+                    0 => 0.020,
+                    2 => 0.020 - 5e-7,
+                    _ => 0.5,
+                }
+            },
+        )
+        .expect("shift 0 evaluated");
+        assert_eq!(exact_visited, [0, 2]);
+        assert_eq!(tied.0, 0);
+        assert_eq!(tied.1.to_bits(), 0.020f32.to_bits());
+        assert_eq!(tied.2, None);
     }
 }

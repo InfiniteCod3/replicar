@@ -11,7 +11,10 @@ use std::arch::is_x86_feature_detected;
 use std::f32::consts::{FRAC_PI_4, PI, SQRT_2};
 #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
 use std::{
-    arch::x86_64::{__m128, _mm_cvtepi32_ps, _mm_cvttps_epi32},
+    arch::x86_64::{
+        __m128, _mm_and_ps, _mm_cmpgt_ps, _mm_cvtepi32_ps, _mm_cvttps_epi32, _mm_or_ps,
+        _mm_set1_ps, _mm_sub_ps,
+    },
     mem::transmute,
 };
 
@@ -297,13 +300,13 @@ pub(crate) fn car_box_geometry(config: CarBodyConfig) -> (Vec3A, Vec3A) {
     (inv_inertia_local, full_half)
 }
 
-#[inline]
+#[inline(always)]
 #[must_use]
 pub(crate) fn cross_unfused(a: Vec3A, b: Vec3A) -> Vec3A {
     a.yzx() * b.zxy() - a.zxy() * b.yzx()
 }
 
-#[inline]
+#[inline(always)]
 #[must_use]
 pub(crate) fn world_inverse_inertia(basis: Mat3A, local: Vec3A) -> Mat3A {
     let mut scaled_rows = basis.transpose();
@@ -313,7 +316,7 @@ pub(crate) fn world_inverse_inertia(basis: Mat3A, local: Vec3A) -> Mat3A {
     basis * scaled_rows
 }
 
-#[inline]
+#[inline(always)]
 #[must_use]
 pub(crate) fn world_inertia_columns(rows: Mat3A) -> Mat3A {
     let a = rows.x_axis;
@@ -349,7 +352,7 @@ pub(crate) fn torque_delta_transposed(
     rows * impulse
 }
 
-#[inline]
+#[inline(always)]
 #[must_use]
 pub(crate) fn round_ties_even(x: f32) -> f32 {
     if x.abs() < MAGIC_ROUND {
@@ -365,7 +368,7 @@ pub(crate) fn round_ties_even(x: f32) -> f32 {
     }
 }
 
-#[inline]
+#[inline(always)]
 #[must_use]
 pub(crate) fn round_ties_even_vec3a(v: Vec3A) -> Vec3A {
     let limit = Vec3A::splat(MAGIC_ROUND);
@@ -383,7 +386,7 @@ pub(crate) fn round_ties_even_vec3a(v: Vec3A) -> Vec3A {
 }
 
 /// Exact asymmetric 8-bit input quantization byte matching RocketSim 0.4.0 `quantize_axis_input`.
-#[inline]
+#[inline(always)]
 #[must_use]
 pub(crate) fn quantize_axis_byte(x: f32) -> u8 {
     let clamped = x.clamp(-1.0, 1.0);
@@ -398,7 +401,7 @@ pub(crate) fn quantize_axis_byte(x: f32) -> u8 {
 }
 
 /// Exact single-axis quantization matching RocketSim 0.4.0 `quantize_axis_input`.
-#[inline]
+#[inline(always)]
 #[must_use]
 pub(crate) fn quantize_axis_input(x: f32) -> f32 {
     let byte = quantize_axis_byte(x);
@@ -410,7 +413,7 @@ pub(crate) fn quantize_axis_input(x: f32) -> f32 {
     }
 }
 
-#[inline]
+#[inline(always)]
 #[must_use]
 pub(crate) fn quantize_axis_inputs(ctrls: Vec3A) -> Vec3A {
     const UPPER_BOUND: Vec3A = Vec3A::splat(128.0);
@@ -430,14 +433,14 @@ pub(crate) fn quantize_axis_inputs(ctrls: Vec3A) -> Vec3A {
     )
 }
 
-#[inline]
+#[inline(always)]
 fn quat_length_squared(q: Vec4) -> f32 {
     let [x, y, z, w] = (q * q).to_array();
     ((x + y) + z) + w
 }
 
 #[allow(clippy::neg_cmp_op_on_partial_ord)]
-#[inline]
+#[inline(always)]
 #[must_use]
 pub(crate) fn normalize_quat(q: Quat, min_len_sq: f32) -> Quat {
     let len_sq = quat_length_squared(q.into());
@@ -501,7 +504,7 @@ pub(crate) fn bullet_quat_from_basis_columns(fwd: Vec3A, right: Vec3A, up: Vec3A
     Quat::from_xyzw(raw0 * scale, raw1 * scale, raw2 * scale, raw3 * scale)
 }
 
-#[inline]
+#[inline(always)]
 #[must_use]
 pub(crate) fn quat_from_basis_columns(fwd: Vec3A, right: Vec3A, up: Vec3A) -> Quat {
     let m00 = fwd.x;
@@ -539,7 +542,7 @@ pub(crate) fn quat_from_basis_columns(fwd: Vec3A, right: Vec3A, up: Vec3A) -> Qu
     Quat::from_xyzw(x, (m10 + m01) * s, (m20 + m02) * s, (m21 - m12) * s)
 }
 
-#[inline]
+#[inline(always)]
 #[must_use]
 pub(crate) fn basis_columns_from_quat(q: Quat) -> Mat3A {
     let quat = Vec4::from(q);
@@ -560,7 +563,7 @@ pub(crate) fn basis_columns_from_quat(q: Quat) -> Mat3A {
     )
 }
 
-#[inline]
+#[inline(always)]
 #[must_use]
 pub(crate) fn ue3_quat_axes(q: Quat) -> (Vec3A, Vec3A, Vec3A) {
     let z2 = q.z + q.z;
@@ -578,7 +581,7 @@ pub(crate) fn ue3_quat_axes(q: Quat) -> (Vec3A, Vec3A, Vec3A) {
     (fwd, right, up)
 }
 
-#[inline]
+#[inline(always)]
 #[must_use]
 pub(crate) fn ue3_quat_rotate(q: Quat, v: Vec3A) -> Vec3A {
     let qq = (q.y * q.y + q.x * q.x) + q.z * q.z;
@@ -618,13 +621,47 @@ pub(crate) fn dodge_direction(forward: Vec3A) -> Vec3A {
     )
 }
 
-#[inline]
+/// Branchless SSE2 `floor` matching `f32::floor` bit-for-bit (0-ULP, including `-0.0`,
+/// negative fractions, subnormals, exact integers, `NaN`, and `±inf`) without CRT `floorf` calls.
+#[inline(always)]
+#[must_use]
+pub(crate) fn floor_vec3a(v: Vec3A) -> Vec3A {
+    const LIMIT: Vec3A = Vec3A::splat(MAGIC_ROUND);
+    if v.abs().cmplt(LIMIT).all() {
+        #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+        {
+            // SAFETY: Guarded by `target_arch = "x86_64"` + `target_feature = "sse2"`; `[f32; 4]`
+            // and `__m128` are both 16 bytes with all bit patterns valid, and `|v| < 2^23` keeps
+            // `_mm_cvttps_epi32` strictly in `i32` range.
+            let [x, y, z, _] = unsafe {
+                let raw = transmute::<[f32; 4], __m128>(v.extend(0.0).to_array());
+                let trunc = _mm_cvtepi32_ps(_mm_cvttps_epi32(raw));
+                let adj = _mm_and_ps(_mm_cmpgt_ps(trunc, raw), _mm_set1_ps(1.0));
+                let floored = _mm_sub_ps(trunc, adj);
+                let sign = _mm_and_ps(raw, _mm_set1_ps(-0.0));
+                transmute::<__m128, [f32; 4]>(_mm_or_ps(floored, sign))
+            };
+            Vec3A::new(x, y, z)
+        }
+        #[cfg(not(all(target_arch = "x86_64", target_feature = "sse2")))]
+        {
+            v.floor()
+        }
+    } else {
+        Vec3A::new(v.x.floor(), v.y.floor(), v.z.floor())
+    }
+}
+
+#[inline(always)]
 #[must_use]
 fn truncate_scaled_velocity(scaled: Vec3A, inv_scale: f32) -> Vec3A {
     const INT_LIMIT: Vec3A = Vec3A::splat(2_147_483_648.0);
     if scaled.abs().cmplt(INT_LIMIT).all() {
         #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
         let rounded = {
+            // SAFETY: Guarded by `target_arch = "x86_64"` + `target_feature = "sse2"`; `[f32; 4]`
+            // and `__m128` are both 16 bytes with all bit patterns valid, and `|scaled| < 2^31`
+            // keeps `_mm_cvttps_epi32` strictly in `i32` range.
             let [x, y, z, _] = unsafe {
                 let v = transmute::<[f32; 4], __m128>(scaled.extend(0.0).to_array());
                 transmute::<__m128, [f32; 4]>(_mm_cvtepi32_ps(_mm_cvttps_epi32(v)))
@@ -644,13 +681,13 @@ fn truncate_scaled_velocity(scaled: Vec3A, inv_scale: f32) -> Vec3A {
     }
 }
 
-#[inline]
+#[inline(always)]
 #[must_use]
 pub(crate) fn quantize_pos_ue3(vec: Vec3A) -> Vec3A {
-    (vec * quantize::POS_SCALE + 0.5).floor() * (1.0 / quantize::POS_SCALE)
+    floor_vec3a(vec * quantize::POS_SCALE + 0.5) * (1.0 / quantize::POS_SCALE)
 }
 
-#[inline]
+#[inline(always)]
 #[must_use]
 pub(crate) fn quantize_vel_ue3(vec: Vec3A, scale: f32) -> Vec3A {
     let inv_scale = 1.0 / scale;
@@ -664,7 +701,7 @@ pub(crate) fn quantize_vel_ue3(vec: Vec3A, scale: f32) -> Vec3A {
 
 const QUAT_COMPONENT_MAX: f32 = ((1 << 18) - 1) as f32;
 
-#[inline]
+#[inline(always)]
 fn pack_quat_components(doubled: Vec3A) -> Vec3A {
     let bounded = Vec3A::select(doubled.cmpgt(Vec3A::ZERO), doubled, Vec3A::ZERO)
         .min(Vec3A::splat(QUAT_COMPONENT_MAX * 2.0));
@@ -674,7 +711,7 @@ fn pack_quat_components(doubled: Vec3A) -> Vec3A {
     (halved + INTEGER_BIAS) - INTEGER_BIAS
 }
 
-#[inline]
+#[inline(always)]
 fn quantize_quat_components(components: Vec3A) -> Vec3A {
     let v = ((components * SQRT_2) * 0.5 + 0.5) * QUAT_COMPONENT_MAX;
     let k = pack_quat_components((v + v) + 0.5);
@@ -682,7 +719,7 @@ fn quantize_quat_components(components: Vec3A) -> Vec3A {
     (r + r) * 0.707_106_77
 }
 
-#[inline]
+#[inline(always)]
 #[must_use]
 pub(crate) fn game_rb_state_quantize_quat(q_in: Quat) -> Quat {
     let q = normalize_quat(q_in, 1e-8);
@@ -715,7 +752,7 @@ pub(crate) fn game_rb_state_quantize_quat(q_in: Quat) -> Quat {
     normalize_quat(Quat::from_vec4(rotation), 1e-8)
 }
 
-#[inline]
+#[inline(always)]
 #[must_use]
 pub(crate) fn limit_length(vel: Vec3A, max: f32) -> Vec3A {
     let len_sq = vel.length_squared();
@@ -726,7 +763,7 @@ pub(crate) fn limit_length(vel: Vec3A, max: f32) -> Vec3A {
     }
 }
 
-#[inline]
+#[inline(always)]
 pub(crate) fn limit_vels(lin_vel: &mut Vec3A, ang_vel: &mut Vec3A) {
     const MAX_LIN_BT: f32 = car_consts::MAX_SPEED * UU_TO_BT;
     const MAX_LIN_BT_SQ: f32 = MAX_LIN_BT * MAX_LIN_BT;
@@ -809,6 +846,21 @@ fn integrate_orientation_fma(
     integrate_orientation_impl(basis, source, ang_vel_world, dt)
 }
 
+/// Exact inline orientation integration matching [`integrate_orientation`] bit-for-bit.
+///
+/// Intended for callers already executing inside `#[target_feature(enable = "fma")]` (or the
+/// non-FMA fallback) to eliminate per-tick feature detection, out-of-line call overhead, and
+/// VEX/SSE transitions.
+#[inline(always)]
+pub(crate) fn integrate_orientation_inline(
+    rot_mat: &mut Mat3A,
+    q_mirror: &mut Quat,
+    ang_vel_world: Vec3A,
+) {
+    let source = quat_from_basis_columns(rot_mat.x_axis, rot_mat.y_axis, rot_mat.z_axis);
+    *q_mirror = integrate_orientation_impl(rot_mat, source, ang_vel_world, TICK_TIME);
+}
+
 #[inline]
 pub(crate) fn integrate_orientation(
     rot_mat: &mut Mat3A,
@@ -817,18 +869,85 @@ pub(crate) fn integrate_orientation(
 ) {
     let source = quat_from_basis_columns(rot_mat.x_axis, rot_mat.y_axis, rot_mat.z_axis);
     #[cfg(target_arch = "x86_64")]
-    if is_x86_feature_detected!("fma") {
-        *q_mirror = unsafe { integrate_orientation_fma(rot_mat, source, ang_vel_world, TICK_TIME) };
-        return;
+    {
+        // Below `|w|^2 < 8e-4`, `cos_phase = |w| * dt * 0.5 < 2^-13`, so `step_rotation_factors`
+        // executes zero `mul_add` calls and needs neither feature detection nor FMA dispatch.
+        let angle_sq = (ang_vel_world.x * ang_vel_world.x + ang_vel_world.y * ang_vel_world.y)
+            + ang_vel_world.z * ang_vel_world.z;
+        if angle_sq >= 8.0e-4 && is_x86_feature_detected!("fma") {
+            // SAFETY: `is_x86_feature_detected!("fma")` confirmed CPU support.
+            *q_mirror =
+                unsafe { integrate_orientation_fma(rot_mat, source, ang_vel_world, TICK_TIME) };
+            return;
+        }
     }
     *q_mirror = integrate_orientation_impl(rot_mat, source, ang_vel_world, TICK_TIME);
+}
+
+/// Fast unquantized orientation integration for search/gradient probes (`|w| <= 24 rad/s`).
+///
+/// Uses degree-4 inline Taylor series for `sin(x)/x` and `cos(x)` (`x = 0.5 * |w| * dt`) and one
+/// Newton-Raphson quaternion renormalization step — zero `sqrt`, `sinf`, `cosf`, division, or
+/// out-of-line FMA call — assuming `*q_mirror` is the unit quaternion matching `*rot_mat` (as
+/// maintained by [`FreeAirCar`], `FastPlaneCar`, and `FastMeshCar`). Falls back to exact
+/// [`integrate_orientation`] if `x^2 > 0.01`, non-finite, or `*q_mirror` drifts from unit length.
+#[inline(always)]
+pub(crate) fn integrate_orientation_fast(
+    rot_mat: &mut Mat3A,
+    q_mirror: &mut Quat,
+    ang_vel_world: Vec3A,
+) {
+    const HALF_DT: f32 = 0.5 * TICK_TIME;
+    const QUARTER_DT_SQ: f32 = 0.25 * TICK_TIME * TICK_TIME;
+    const INV_6: f32 = 1.0 / 6.0;
+    const INV_24: f32 = 1.0 / 24.0;
+    const INV_120: f32 = 1.0 / 120.0;
+
+    let angle_sq = ang_vel_world.length_squared();
+    let x2 = QUARTER_DT_SQ * angle_sq;
+    if x2 > 0.01 || !x2.is_finite() {
+        integrate_orientation(rot_mat, q_mirror, ang_vel_world);
+        return;
+    }
+
+    let o = *q_mirror;
+    let f = HALF_DT * (1.0 + x2 * (-INV_6 + x2 * INV_120));
+    let c = 1.0 + x2 * (-0.5 + x2 * INV_24);
+    let a = ang_vel_world * f;
+    let o_xyz = Vec3A::new(o.x, o.y, o.z);
+    let xyz = (a * o.w + o_xyz * c) + a.cross(o_xyz);
+    let w = c * o.w - a.dot(o_xyz);
+    let p = Vec4::new(xyz.x, xyz.y, xyz.z, w);
+    let len_sq = p.length_squared();
+    if (len_sq - 1.0).abs() > 1.0e-3 || !len_sq.is_finite() {
+        integrate_orientation(rot_mat, q_mirror, ang_vel_world);
+        return;
+    }
+    let inv_len = 0.5 * (3.0 - len_sq);
+    let quat = p * inv_len;
+    let rot = Quat::from_vec4(quat);
+    *q_mirror = rot;
+
+    let q_xyz = Vec3A::from_vec4(quat);
+    let scaled = q_xyz * 2.0;
+    let squares = q_xyz * scaled;
+    let diagonal = 1.0 - (squares.yzx() + squares.zxy());
+    let products = q_xyz.xxy() * scaled.yzz();
+    let mixed = (scaled * rot.w).zyx();
+    let plus = products + mixed;
+    let minus = products - mixed;
+    *rot_mat = Mat3A::from_cols(
+        Vec3A::new(diagonal.x, plus.x, minus.y),
+        Vec3A::new(minus.x, diagonal.y, plus.z),
+        Vec3A::new(plus.y, minus.z, diagonal.z),
+    );
 }
 
 #[inline]
 fn three_wheel_position_seed(pos_bt: Vec3A) -> f32 {
     let p = pos_bt * BT_TO_UU;
-    let round = |v: f32| (v * THREE_WHEEL_SEED_SCALE + 0.5).floor() * THREE_WHEEL_SEED_INV_SCALE;
-    round(p.x).abs().max(round(p.y).abs()).max(round(p.z).abs())
+    let rounded = floor_vec3a(p * THREE_WHEEL_SEED_SCALE + 0.5) * THREE_WHEEL_SEED_INV_SCALE;
+    rounded.x.abs().max(rounded.y.abs()).max(rounded.z.abs())
 }
 
 #[inline]
@@ -883,7 +1002,7 @@ pub(crate) fn auto_flip_delta(
     torque_delta(tick_start_basis, inv_inertia_local, torque)
 }
 
-#[inline]
+#[inline(always)]
 #[must_use]
 pub(crate) fn air_control_ang_delta(
     inv_inertia_world: Mat3A,
@@ -937,6 +1056,45 @@ pub(crate) fn air_control_ang_delta(
         torque += inertia * deferred_torque;
     }
     inv_inertia_world * torque * TICK_TIME
+}
+
+/// Unquantized probe equivalent of [`air_control_ang_delta`] skipping the redundant `I^{-1} * (I * v)`
+/// 3x3 inversion round-trip (agrees to `~1e-6 rad/s` for any positive-definite inertia tensor).
+#[inline(always)]
+#[must_use]
+pub(crate) fn air_control_ang_delta_fast(
+    axes: (Vec3A, Vec3A, Vec3A),
+    ang_vel: Vec3A,
+    inputs: Vec3A,
+    pitch_scale: f32,
+    lead_torque: Vec3A,
+    deferred_torque: Vec3A,
+) -> Vec3A {
+    let (forward, right, up) = axes;
+    let pitch_input = inputs.x * pitch_scale;
+    let pitch_torque = (car_consts::air_control::TORQUE.x * -pitch_input) * ROTATOR_TO_RAD;
+    let yaw_torque = (car_consts::air_control::TORQUE.y * inputs.y) * ROTATOR_TO_RAD;
+    let roll_torque = (-car_consts::air_control::TORQUE.z * inputs.z) * ROTATOR_TO_RAD;
+
+    let control =
+        (right * pitch_torque + up * yaw_torque + forward * roll_torque) * TORQUE_UNIT_SCALE;
+
+    let damping_rad = car_consts::air_control::DAMPING * ROTATOR_TO_RAD;
+    let pitch_damp = (1.0 - pitch_input.abs()) * (right.dot(ang_vel) * damping_rad.x);
+    let yaw_damp = (1.0 - inputs.y.abs()) * (up.dot(ang_vel) * damping_rad.y);
+    let roll_damp = forward.dot(ang_vel) * damping_rad.z;
+
+    let damping = (-(right * pitch_damp) - up * yaw_damp - forward * roll_damp) * TORQUE_UNIT_SCALE;
+
+    let gate = Vec3A::splat(AIR_TORQUE_GATE);
+    let mut total = lead_torque + deferred_torque;
+    if control.abs().cmpge(gate).any() {
+        total += control;
+    }
+    if damping.abs().cmpge(gate).any() {
+        total += damping;
+    }
+    total * TICK_TIME
 }
 
 #[inline]
@@ -1035,14 +1193,12 @@ impl FreeAirCar {
 
     #[inline]
     #[must_use]
-    #[allow(dead_code)]
     pub(crate) const fn world_pos_bt(&self) -> Vec3A {
         self.pos_bt
     }
 
     #[inline]
     #[must_use]
-    #[allow(dead_code)]
     pub(crate) fn boost_amount(&self) -> f32 {
         if self.boost_amount * 100.0 == self.state.boost {
             self.boost_amount
@@ -1052,7 +1208,6 @@ impl FreeAirCar {
     }
 
     #[inline]
-    #[allow(dead_code)]
     pub(crate) fn set_boost_amount(&mut self, amount: f32) {
         self.boost_amount = amount;
     }
@@ -1064,11 +1219,51 @@ impl FreeAirCar {
         self.step_tick_with_snap(controls, None);
     }
 
+    /// Fast unquantized single-tick stepper for finite-difference / LM search probes.
+    ///
+    /// Skips UE3 pose/velocity/quaternion quantization (preserving speed clamping and inertia
+    /// updates) and uses [`integrate_orientation_fast`] with zero `sqrt`/`sin`/`cos`/FMA calls.
+    #[inline]
+    pub(crate) fn step_tick_probe(&mut self, controls: CarControls) {
+        self.step_tick_core::<false>(controls, None);
+    }
+
     /// Like [`Self::step_tick`], optionally substituting RocketSim's boost-pad grid
     /// `snapped_end_position` override (in UU) during `prepare_tick_start`.
     #[inline]
-    #[allow(dead_code)]
     pub(crate) fn step_tick_with_snap(
+        &mut self,
+        controls: CarControls,
+        snapped_end_pos: Option<Vec3A>,
+    ) {
+        #[cfg(target_arch = "x86_64")]
+        {
+            if is_x86_feature_detected!("fma") {
+                // SAFETY: `is_x86_feature_detected!("fma")` confirmed CPU support.
+                unsafe { self.step_tick_exact_fma(controls, snapped_end_pos) };
+                return;
+            }
+            self.step_tick_exact_fallback(controls, snapped_end_pos);
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        self.step_tick_core::<true>(controls, snapped_end_pos);
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "fma")]
+    fn step_tick_exact_fma(&mut self, controls: CarControls, snapped_end_pos: Option<Vec3A>) {
+        self.step_tick_core::<true>(controls, snapped_end_pos);
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[cold]
+    #[inline(never)]
+    fn step_tick_exact_fallback(&mut self, controls: CarControls, snapped_end_pos: Option<Vec3A>) {
+        self.step_tick_core::<true>(controls, snapped_end_pos);
+    }
+
+    #[inline(always)]
+    fn step_tick_core<const EXACT: bool>(
         &mut self,
         controls: CarControls,
         snapped_end_pos: Option<Vec3A>,
@@ -1087,31 +1282,47 @@ impl FreeAirCar {
 
         // 1. `prepare_tick_start`: limit in UU, quantize pose/velocities, then reproject speeds.
         let tick_start_basis = self.rot_mat;
-        let snapped_pos =
-            snapped_end_pos.unwrap_or_else(|| quantize_pos_ue3(self.pos_bt * BT_TO_UU));
-        let capped_vel_uu = limit_length(self.lin_vel * BT_TO_UU, car_consts::MAX_SPEED);
-        let capped_ang_vel = limit_length(self.ang_vel, car_consts::MAX_ANG_SPEED);
-        self.pos_bt = snapped_pos * UU_TO_BT;
-        let tick_start_vel = quantize_vel_ue3(capped_vel_uu, quantize::VEL_SCALE);
-        self.lin_vel = tick_start_vel * UU_TO_BT;
-        self.ang_vel = quantize_vel_ue3(capped_ang_vel, quantize::ANG_VEL_SCALE);
-        let q = game_rb_state_quantize_quat(quat_from_basis_columns(
-            self.rot_mat.x_axis,
-            self.rot_mat.y_axis,
-            self.rot_mat.z_axis,
-        ));
-        self.world_quat = q;
-        self.rot_mat = basis_columns_from_quat(q);
-        self.state.phys.rot_mat = self.rot_mat;
-        self.state.phys.vel = self.lin_vel * BT_TO_UU;
-        self.state.phys.ang_vel = self.ang_vel;
-        if !self.state.is_auto_flipping {
-            self.lin_vel = limit_length(self.lin_vel, car_consts::MAX_SPEED * UU_TO_BT);
-            self.ang_vel = limit_length(self.ang_vel, car_consts::MAX_ANG_SPEED);
-        }
+        let tick_start_vel = if EXACT {
+            let snapped_pos =
+                snapped_end_pos.unwrap_or_else(|| quantize_pos_ue3(self.pos_bt * BT_TO_UU));
+            let capped_vel_uu = limit_length(self.lin_vel * BT_TO_UU, car_consts::MAX_SPEED);
+            let capped_ang_vel = limit_length(self.ang_vel, car_consts::MAX_ANG_SPEED);
+            self.pos_bt = snapped_pos * UU_TO_BT;
+            let v = quantize_vel_ue3(capped_vel_uu, quantize::VEL_SCALE);
+            self.lin_vel = v * UU_TO_BT;
+            self.ang_vel = quantize_vel_ue3(capped_ang_vel, quantize::ANG_VEL_SCALE);
+            let q = game_rb_state_quantize_quat(quat_from_basis_columns(
+                self.rot_mat.x_axis,
+                self.rot_mat.y_axis,
+                self.rot_mat.z_axis,
+            ));
+            self.world_quat = q;
+            self.rot_mat = basis_columns_from_quat(q);
+            self.state.phys.rot_mat = self.rot_mat;
+            self.state.phys.vel = self.lin_vel * BT_TO_UU;
+            self.state.phys.ang_vel = self.ang_vel;
+            if !self.state.is_auto_flipping {
+                self.lin_vel = limit_length(self.lin_vel, car_consts::MAX_SPEED * UU_TO_BT);
+                self.ang_vel = limit_length(self.ang_vel, car_consts::MAX_ANG_SPEED);
+            }
+            v
+        } else {
+            if let Some(pos) = snapped_end_pos {
+                self.pos_bt = pos * UU_TO_BT;
+            }
+            limit_vels(&mut self.lin_vel, &mut self.ang_vel);
+            let v = self.lin_vel * BT_TO_UU;
+            self.state.phys.rot_mat = self.rot_mat;
+            self.state.phys.vel = v;
+            self.state.phys.ang_vel = self.ang_vel;
+            v
+        };
+        let tick_start_vel_bt = tick_start_vel * UU_TO_BT;
 
         let quantized_drive_vel = |vel_bt: Vec3A| -> Vec3A {
-            if vel_bt == tick_start_vel * UU_TO_BT {
+            if !EXACT {
+                vel_bt * BT_TO_UU
+            } else if vel_bt == tick_start_vel_bt {
                 tick_start_vel
             } else {
                 quantize_vel_ue3(vel_bt * BT_TO_UU, quantize::VEL_SCALE)
@@ -1136,8 +1347,21 @@ impl FreeAirCar {
         let mut accum_ang_vel = Vec3A::ZERO;
 
         let quant_throttle = quantize_axis_input(self.state.controls.throttle);
-        let tick_forward = ue3_quat_rotate(self.world_quat, Vec3A::X);
-        let axes = ue3_quat_axes(self.world_quat);
+        let (tick_forward, axes) = if EXACT {
+            (
+                ue3_quat_rotate(self.world_quat, Vec3A::X),
+                ue3_quat_axes(self.world_quat),
+            )
+        } else {
+            (
+                self.rot_mat.x_axis,
+                (
+                    self.rot_mat.x_axis,
+                    self.rot_mat.y_axis,
+                    self.rot_mat.z_axis,
+                ),
+            )
+        };
         let (forward_dir, right_dir, up_dir) = axes;
 
         let vel_uu = quantized_drive_vel(self.lin_vel);
@@ -1347,15 +1571,26 @@ impl FreeAirCar {
             || ((self.state.has_flipped || self.flip_clock_started)
                 && prev_flip_time < flip::PITCHLOCK_EXTRA_TIME);
         let pitch_torque_scale = if pitch_locked { 0.0 } else { 1.0 };
-        accum_ang_vel += air_control_ang_delta(
-            self.inv_inertia_world,
-            axes,
-            self.state.phys.ang_vel,
-            inputs,
-            pitch_torque_scale,
-            lead_torque,
-            flip_world_torque,
-        );
+        accum_ang_vel += if EXACT {
+            air_control_ang_delta(
+                self.inv_inertia_world,
+                axes,
+                self.state.phys.ang_vel,
+                inputs,
+                pitch_torque_scale,
+                lead_torque,
+                flip_world_torque,
+            )
+        } else {
+            air_control_ang_delta_fast(
+                axes,
+                self.state.phys.ang_vel,
+                inputs,
+                pitch_torque_scale,
+                lead_torque,
+                flip_world_torque,
+            )
+        };
 
         let throttle_scale = if self.state.is_boosting {
             1.0
@@ -1420,7 +1655,11 @@ impl FreeAirCar {
         self.lin_vel += accum_lin_vel;
         self.ang_vel += accum_ang_vel;
         self.pos_bt += self.lin_vel * TICK_TIME;
-        integrate_orientation(&mut self.rot_mat, &mut self.world_quat, self.ang_vel);
+        if EXACT {
+            integrate_orientation_inline(&mut self.rot_mat, &mut self.world_quat, self.ang_vel);
+        } else {
+            integrate_orientation_fast(&mut self.rot_mat, &mut self.world_quat, self.ang_vel);
+        }
         self.inv_inertia_world = world_inverse_inertia(self.rot_mat, self.inv_inertia_local);
 
         // 5. Post-tick update + finish_physics_tick.
@@ -1984,7 +2223,6 @@ impl BallClearance {
 /// (plus ball radius + car hitbox margin), for fast per-tick ball clearance checks during [`FreeAirCar`] rollouts.
 #[inline]
 #[must_use]
-#[allow(dead_code)]
 pub(crate) fn ball_sweep_radius_sq(ball: &BallState, steps: usize) -> f32 {
     if !ball.phys.pos.is_finite() || !ball.phys.vel.is_finite() {
         return f32::INFINITY;
@@ -2720,5 +2958,270 @@ mod tests {
             Vec3A::new(0.0, 0.0, 400.0),
             Vec3A::new(100.0, f32::INFINITY, 500.0),
         ));
+    }
+
+    #[test]
+    fn floor_vec3a_matches_f32_floor_bit_exact() {
+        let assert_floor_lane = |input: f32, got: f32, tag: &str| {
+            let expected = input.floor();
+            if expected.is_nan() {
+                assert!(
+                    got.is_nan(),
+                    "{tag}: input={input:?} (0x{:08x}) expected NaN, got {got:?}",
+                    input.to_bits()
+                );
+            } else {
+                assert_eq!(
+                    got.to_bits(),
+                    expected.to_bits(),
+                    "{tag}: input={input:?} (0x{:08x}) got={got:?} (0x{:08x}) expected={expected:?} (0x{:08x})",
+                    input.to_bits(),
+                    got.to_bits(),
+                    expected.to_bits()
+                );
+            }
+        };
+
+        let edges: [f32; 42] = [
+            0.0,
+            -0.0,
+            1.0,
+            -1.0,
+            2.0,
+            -2.0,
+            0.5,
+            -0.5,
+            1.5,
+            -1.5,
+            2.5,
+            -2.5,
+            1.0e-4,
+            -1.0e-4,
+            1.0_f32.next_down(),
+            -1.0_f32.next_down(),
+            1.0_f32.next_up(),
+            -1.0_f32.next_up(),
+            f32::from_bits(1),
+            -f32::from_bits(1),
+            f32::from_bits(0x007f_ffff),
+            -f32::from_bits(0x007f_ffff),
+            f32::MIN_POSITIVE,
+            -f32::MIN_POSITIVE,
+            4_194_303.5,
+            -4_194_303.5,
+            4_194_304.0,
+            -4_194_304.0,
+            4_194_304.5,
+            -4_194_304.5,
+            8_388_607.0,
+            -8_388_607.0,
+            8_388_607.5,
+            -8_388_607.5,
+            8_388_608.0,
+            -8_388_608.0,
+            1.0e20,
+            -1.0e20,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::NAN,
+            -f32::NAN,
+        ];
+
+        for (i, &x) in edges.iter().enumerate() {
+            let out = floor_vec3a(Vec3A::splat(x));
+            assert_floor_lane(x, out.x, &format!("splat[{i}].x"));
+            assert_floor_lane(x, out.y, &format!("splat[{i}].y"));
+            assert_floor_lane(x, out.z, &format!("splat[{i}].z"));
+        }
+
+        // Mixed-lane vectors (combining in-range fast-path values with fallback edge cases).
+        for i in 0..edges.len() {
+            let a = edges[i];
+            let b = edges[(i * 7 + 3) % edges.len()];
+            let c = edges[(i * 13 + 11) % edges.len()];
+            let out = floor_vec3a(Vec3A::new(a, b, c));
+            assert_floor_lane(a, out.x, &format!("mixed[{i}].x"));
+            assert_floor_lane(b, out.y, &format!("mixed[{i}].y"));
+            assert_floor_lane(c, out.z, &format!("mixed[{i}].z"));
+        }
+
+        // 50,000+ LCG floats spanning full in-range domain, small coordinates, fractions, and raw bits.
+        let mut rng = Lcg(0x9e37_79b9_7f4a_7c15);
+        for i in 0..20_000usize {
+            let v = match i % 4 {
+                0 => Vec3A::new(
+                    rng.f32(-8_388_608.0, 8_388_608.0),
+                    rng.f32(-8_388_608.0, 8_388_608.0),
+                    rng.f32(-8_388_608.0, 8_388_608.0),
+                ),
+                1 => Vec3A::new(
+                    rng.f32(-600_000.0, 600_000.0),
+                    rng.f32(-600_000.0, 600_000.0),
+                    rng.f32(-250_000.0, 250_000.0),
+                ),
+                2 => Vec3A::new(rng.f32(-4.0, 4.0), rng.f32(-4.0, 4.0), rng.f32(-4.0, 4.0)),
+                _ => Vec3A::new(
+                    f32::from_bits(rng.next_u32()),
+                    f32::from_bits(rng.next_u32()),
+                    f32::from_bits(rng.next_u32()),
+                ),
+            };
+            let out = floor_vec3a(v);
+            assert_floor_lane(v.x, out.x, &format!("lcg[{i}].x"));
+            assert_floor_lane(v.y, out.y, &format!("lcg[{i}].y"));
+            assert_floor_lane(v.z, out.z, &format!("lcg[{i}].z"));
+        }
+
+        // Also verify `quantize_pos_ue3` matches reference scalar `.floor()` bit-for-bit.
+        for i in 0..1_000usize {
+            let p = Vec3A::new(
+                rng.f32(-6000.0, 6000.0),
+                rng.f32(-6000.0, 6000.0),
+                rng.f32(-100.0, 2200.0),
+            );
+            let got = quantize_pos_ue3(p);
+            let scaled = p * quantize::POS_SCALE + 0.5;
+            let expected = Vec3A::new(scaled.x.floor(), scaled.y.floor(), scaled.z.floor())
+                * (1.0 / quantize::POS_SCALE);
+            assert_vec_bits(got, expected, &format!("quantize_pos_ue3[{i}]"));
+        }
+    }
+
+    #[test]
+    fn integrate_orientation_fast_matches_exact_and_falls_back() {
+        let quat_angle_rad = |a: Quat, b: Quat| -> f64 {
+            let rel = a.conjugate() * b;
+            let sin_half =
+                (f64::from(rel.x).powi(2) + f64::from(rel.y).powi(2) + f64::from(rel.z).powi(2))
+                    .sqrt();
+            2.0 * sin_half.atan2(f64::from(rel.w).abs())
+        };
+
+        let mut rng = Lcg(0xd1b5_4a32_d192_ed03);
+        let special_ws = [
+            Vec3A::ZERO,
+            Vec3A::new(1.0e-4, -2.0e-4, 1.5e-4),
+            Vec3A::new(0.02, 0.0, 0.0),
+            Vec3A::new(5.5, 0.0, 0.0),
+            Vec3A::new(3.17, -3.17, 3.17),
+        ];
+
+        for i in 0..500usize {
+            let rot = Mat3A::from_euler(
+                glam::EulerRot::ZYX,
+                rng.f32(-PI, PI),
+                rng.f32(-1.5, 1.5),
+                rng.f32(-PI, PI),
+            );
+            let w = if i < special_ws.len() {
+                special_ws[i]
+            } else {
+                let raw = Vec3A::new(rng.f32(-1.0, 1.0), rng.f32(-1.0, 1.0), rng.f32(-1.0, 1.0))
+                    .normalize_or_zero();
+                raw * rng.f32(0.0, car_consts::MAX_ANG_SPEED)
+            };
+
+            let q0 = quat_from_basis_columns(rot.x_axis, rot.y_axis, rot.z_axis);
+            let mut rot_exact = rot;
+            let mut q_exact = q0;
+            integrate_orientation(&mut rot_exact, &mut q_exact, w);
+
+            let mut rot_fast = rot;
+            let mut q_fast = q0;
+            integrate_orientation_fast(&mut rot_fast, &mut q_fast, w);
+
+            let err = quat_angle_rad(q_exact, q_fast);
+            assert!(
+                err < 1.0e-6,
+                "case {i}: err={err:.3e} rad >= 1e-6 for w={w:?}"
+            );
+            assert!((rot_fast.x_axis - rot_exact.x_axis).length() < 1.0e-5);
+            assert!((rot_fast.y_axis - rot_exact.y_axis).length() < 1.0e-5);
+            assert!((rot_fast.z_axis - rot_exact.z_axis).length() < 1.0e-5);
+        }
+
+        // Multi-step stability over 100 ticks at max angular speed.
+        let mut rot_exact = Mat3A::from_euler(glam::EulerRot::ZYX, 0.4, -0.7, 1.2);
+        let mut q_exact =
+            quat_from_basis_columns(rot_exact.x_axis, rot_exact.y_axis, rot_exact.z_axis);
+        let mut rot_fast = rot_exact;
+        let mut q_fast = q_exact;
+        let w = Vec3A::new(3.2, -2.8, 3.4);
+        for step in 0..100usize {
+            integrate_orientation(&mut rot_exact, &mut q_exact, w);
+            integrate_orientation_fast(&mut rot_fast, &mut q_fast, w);
+            assert!(
+                (Vec4::from(q_fast).length_squared() - 1.0).abs() < 1.0e-5,
+                "norm drift at step {step}"
+            );
+        }
+        assert!(quat_angle_rad(q_exact, q_fast) < 1.0e-5);
+
+        // Large |w| falls back to exact `integrate_orientation` bit-for-bit.
+        let base_rot = Mat3A::from_euler(glam::EulerRot::ZYX, 1.1, 0.5, -0.8);
+        let base_q = quat_from_basis_columns(base_rot.x_axis, base_rot.y_axis, base_rot.z_axis);
+        for big_w in [
+            Vec3A::new(30.0, 0.0, 0.0),
+            Vec3A::new(-45.0, 60.0, 80.0),
+            Vec3A::new(120.0, -90.0, 50.0),
+        ] {
+            let mut re = base_rot;
+            let mut qe = base_q;
+            integrate_orientation(&mut re, &mut qe, big_w);
+            let mut rf = base_rot;
+            let mut qf = base_q;
+            integrate_orientation_fast(&mut rf, &mut qf, big_w);
+            assert_vec_bits(rf.x_axis, re.x_axis, "fallback rot.x");
+            assert_vec_bits(rf.y_axis, re.y_axis, "fallback rot.y");
+            assert_vec_bits(rf.z_axis, re.z_axis, "fallback rot.z");
+            assert_eq!(
+                Vec4::from(qf).to_array().map(f32::to_bits),
+                Vec4::from(qe).to_array().map(f32::to_bits)
+            );
+        }
+
+        // Overflowing and non-finite angular velocities fall back without panicking.
+        for bad_w in [Vec3A::new(1.0e20, 0.0, 0.0), Vec3A::splat(f32::NAN)] {
+            let mut re = base_rot;
+            let mut qe = base_q;
+            integrate_orientation(&mut re, &mut qe, bad_w);
+            let mut rf = base_rot;
+            let mut qf = base_q;
+            integrate_orientation_fast(&mut rf, &mut qf, bad_w);
+            assert_eq!(
+                rf.x_axis.to_array().map(f32::is_nan),
+                re.x_axis.to_array().map(f32::is_nan)
+            );
+        }
+
+        // `FreeAirCar::step_tick_probe` tracks `step_tick` within < 0.5 UU over 15 ticks.
+        let mut st = CarState::DEFAULT;
+        st.phys.pos = Vec3A::new(200.0, -350.0, 900.0);
+        st.phys.vel = Vec3A::new(850.0, -420.0, 310.0);
+        st.phys.ang_vel = Vec3A::new(1.8, -2.3, 1.5);
+        st.phys.rot_mat = base_rot;
+        st.set_contact_flags(false, [false; 4]);
+        st.boost = 80.0;
+        let mut exact = FreeAirCar::new(st, Hitbox::Octane.config());
+        let mut probe = exact;
+        let ctrl = CarControls {
+            throttle: 1.0,
+            steer: 0.0,
+            pitch: 0.6,
+            yaw: -0.45,
+            roll: 0.5,
+            jump: false,
+            boost: true,
+            handbrake: false,
+        };
+        for tick in 0..15usize {
+            exact.step_tick(ctrl);
+            probe.step_tick_probe(ctrl);
+            let dist = (probe.state.phys.pos - exact.state.phys.pos).length();
+            assert!(
+                dist < 0.5,
+                "free_air probe drifted {dist} UU at tick {tick}"
+            );
+        }
     }
 }

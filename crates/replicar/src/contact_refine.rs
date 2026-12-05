@@ -17,7 +17,8 @@ use glam::{Mat3A, Quat, Vec3A};
 use replicar_format::record::{Body, Car, Controls, Frame};
 use replicar_format::{CarStatus, Team};
 use rocketsim::{
-    Arena, ArenaConfig, ArenaMemWeightMode, BallState, BoostPadConfig, CarState, DemoMode, GameMode,
+    Arena, ArenaConfig, ArenaMemWeightMode, ArenaSnapshot, BallState, BoostPadConfig, CarState,
+    DemoMode, GameMode,
 };
 
 use crate::hitbox::Hitbox;
@@ -57,6 +58,8 @@ const LM_FD_STEP: f32 = 0.08;
 const LM_GROUND_PRIOR: f32 = 0.6;
 const LM_AIR_PRIOR: f32 = 0.5;
 const LM_WORTH: f32 = 0.15;
+const LM_REL_GAIN_STOP: f64 = 0.02;
+const LM_TINY_SQ_STOP: f64 = 0.01;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize)]
 pub(crate) struct ContactRefined {
@@ -373,13 +376,20 @@ fn is_contact_interval(frames: &[Frame], p: usize, a: usize, b: usize, car_radiu
 }
 
 /// Earliest ball-contact row and post-touch ball truth update rows for touches by car `p` occurring within `[a, b]`.
-fn ball_targets(frames: &[Frame], p: usize, a: usize, b: usize) -> (Option<usize>, Vec<usize>) {
+/// Writes target row indices into reusable `out`.
+fn ball_targets_into(
+    frames: &[Frame],
+    p: usize,
+    a: usize,
+    b: usize,
+    out: &mut Vec<usize>,
+) -> Option<usize> {
+    out.clear();
     let segment = frames[a].segment;
     let tick_a = u64::from(frames[a].replay_tick);
     let tick_b = u64::from(frames[b].replay_tick);
     let scan_hi = (b + 8).min(frames.len().saturating_sub(1));
     let mut earliest_contact: Option<usize> = None;
-    let mut out = Vec::new();
     for row in a..=scan_hi {
         if frames[row].segment != segment {
             break;
@@ -408,7 +418,35 @@ fn ball_targets(frames: &[Frame], p: usize, a: usize, b: usize) -> (Option<usize
             }
         }
     }
-    (earliest_contact, out)
+    earliest_contact
+}
+
+#[inline]
+fn controls_bits_eq(a: &Controls, b: &Controls) -> bool {
+    a.throttle.to_bits() == b.throttle.to_bits()
+        && a.steer.to_bits() == b.steer.to_bits()
+        && a.pitch.to_bits() == b.pitch.to_bits()
+        && a.yaw.to_bits() == b.yaw.to_bits()
+        && a.roll.to_bits() == b.roll.to_bits()
+        && a.jump == b.jump
+        && a.boost == b.boost
+        && a.handbrake == b.handbrake
+}
+
+#[inline]
+fn first_tape_diff(a: &[Controls], b: &[Controls]) -> usize {
+    a.iter()
+        .zip(b)
+        .position(|(x, y)| !controls_bits_eq(x, y))
+        .unwrap_or_else(|| a.len().min(b.len()))
+}
+
+#[inline]
+fn ensure_snap_slot(snaps: &mut Vec<ArenaSnapshot>, idx: usize) -> &mut ArenaSnapshot {
+    if idx >= snaps.len() {
+        snaps.resize_with(idx + 1, ArenaSnapshot::new);
+    }
+    &mut snaps[idx]
 }
 
 /// Reusable output buffers for single-car full-scene rollouts.
@@ -419,7 +457,8 @@ struct RollBuf {
 }
 
 /// Cached full-scene start state and per-tick controls for rolling from `from` over `steps` ticks without
-/// repeating `restore::car_state` reconstruction on every candidate.
+/// repeating `restore::car_state` reconstruction or heap allocation on every candidate.
+#[derive(Default)]
 struct SceneSnapshot {
     cars: Vec<CarState>,
     extra_hit_deltas: Vec<Option<u64>>,
@@ -429,6 +468,149 @@ struct SceneSnapshot {
     controls: Vec<rocketsim::CarControls>,
     steps: usize,
     active_mask: u16,
+}
+
+/// Reusable per-tick `ArenaSnapshot` prefix cache (zero heap allocations after warmup).
+#[derive(Default)]
+struct ContactPrefixCache {
+    /// Arena state immediately before stepping tick `start_step + slot`.
+    /// Never cleared so inner `Vec` capacities stay allocated across intervals.
+    snaps: Vec<ArenaSnapshot>,
+    start_step: usize,
+    valid_snaps: usize,
+    tape: Vec<Controls>,
+    cars: Vec<CarState>,
+    ball: Vec<BallState>,
+    active_mask: u16,
+    steps: usize,
+    p: usize,
+}
+
+fn fill_scene_snapshot(
+    players: usize,
+    frames: &[Frame],
+    from: usize,
+    steps: usize,
+    p: usize,
+    out: &mut SceneSnapshot,
+) -> bool {
+    let Some(fr0) = frames.get(from) else {
+        return false;
+    };
+    if from + steps >= frames.len() {
+        return false;
+    }
+    let all_mask: u16 = if players <= 16 {
+        ((1u32 << players) - 1) as u16
+    } else {
+        u16::MAX
+    };
+    let active_mask = if players <= 16 && players > 1 {
+        const BALL_LINK_DIST_SQ: f32 = 650.0 * 650.0;
+        const CAR_LINK_DIST_SQ: f32 = 550.0 * 550.0;
+        let mut near_ball = [false; 16];
+        for r in from..=from + steps {
+            let fr = &frames[r];
+            let bpos = Vec3A::from(fr.state.ball.body.position);
+            for bc in &fr.game.ball_contacts {
+                if let Some(pl) = bc.player
+                    && (pl as usize) < players
+                {
+                    near_ball[pl as usize] = true;
+                }
+            }
+            for pl in 0..players {
+                if let Some(c) = car_at(frames, r, pl)
+                    && Vec3A::from(c.body.position).distance_squared(bpos) < BALL_LINK_DIST_SQ
+                {
+                    near_ball[pl] = true;
+                }
+            }
+        }
+        let mut mask: u16 = 1u16 << p;
+        loop {
+            let mut added = false;
+            let active_ball =
+                (0..players).any(|a_pl| (mask & (1u16 << a_pl)) != 0 && near_ball[a_pl]);
+            for pl in 0..players {
+                if (mask & (1u16 << pl)) != 0 {
+                    continue;
+                }
+                let linked = (active_ball && near_ball[pl])
+                    || (from..=from + steps).any(|r| {
+                        let Some(co) = car_at(frames, r, pl) else {
+                            return false;
+                        };
+                        let po = Vec3A::from(co.body.position);
+                        (0..players).any(|a_pl| {
+                            (mask & (1u16 << a_pl)) != 0
+                                && car_at(frames, r, a_pl).is_some_and(|ca| {
+                                    po.distance_squared(Vec3A::from(ca.body.position))
+                                        < CAR_LINK_DIST_SQ
+                                })
+                        })
+                    });
+                if linked {
+                    mask |= 1u16 << pl;
+                    added = true;
+                }
+            }
+            if !added {
+                break;
+            }
+        }
+        mask
+    } else {
+        all_mask
+    };
+
+    out.cars.clear();
+    out.extra_hit_deltas.clear();
+    for pl in 0..players {
+        let Some(car) = car_at(frames, from, pl) else {
+            return false;
+        };
+        if players <= 16 && (active_mask & (1u16 << pl)) == 0 {
+            out.cars.push(CarState::DEFAULT);
+            out.extra_hit_deltas.push(None);
+            continue;
+        }
+        let Ok(state) = restore::car_state(car) else {
+            return false;
+        };
+        let delta = state
+            .last_extra_hit_tick
+            .and_then(|t| fr0.sim_tick.checked_sub(t));
+        out.cars.push(state);
+        out.extra_hit_deltas.push(delta);
+    }
+    out.ball = BallState {
+        phys: restore::phys(&fr0.state.ball.body),
+        tick_count_since_kickoff: fr0.state.ball.ticks_since_kickoff,
+        ..BallState::default()
+    };
+
+    out.controls.clear();
+    out.controls.reserve(steps * players);
+    for step in 0..steps {
+        let Some(fr) = frames.get(from + step) else {
+            return false;
+        };
+        for pl in 0..players {
+            let Some(car) = fr.state.cars.get(pl).and_then(Option::as_ref) else {
+                return false;
+            };
+            if players <= 16 && (active_mask & (1u16 << pl)) == 0 {
+                out.controls.push(rocketsim::CarControls::default());
+            } else {
+                out.controls.push(restore::controls(&car.controls));
+            }
+        }
+    }
+    out.sim_tick = fr0.sim_tick;
+    out.steps = steps;
+    out.active_mask = active_mask;
+    true
 }
 
 struct SubsetScratch {
@@ -476,7 +658,238 @@ impl SubsetScratch {
     }
 }
 
-/// Full-scene RocketSim scratch arena with lazy active-car subset arenas.
+struct SelectedScratch<'a> {
+    arena: &'a mut Arena,
+    tick: &'a mut u64,
+    l2g: Option<&'a [usize]>,
+    g2l: [u8; 16],
+    players: usize,
+}
+
+impl SelectedScratch<'_> {
+    fn seed(&mut self, snap: &SceneSnapshot, p: usize, start_p: Option<(CarState, Option<u64>)>) {
+        *self.tick = self.arena.tick_count();
+        self.arena.clear_persistent_manifolds();
+        if let Some(l2g) = self.l2g {
+            for (li, &pl) in l2g.iter().enumerate() {
+                let (mut state, delta) = if pl == p
+                    && let Some(ov) = start_p
+                {
+                    ov
+                } else {
+                    (snap.cars[pl], snap.extra_hit_deltas[pl])
+                };
+                state.last_extra_hit_tick = delta.and_then(|d| self.tick.checked_sub(d));
+                self.arena.reset_car_transient_contacts(li);
+                self.arena.seed_car_state(li, state);
+            }
+            self.arena.set_ball_state(snap.ball);
+            for li in 0..l2g.len() {
+                self.arena.refresh_car_sticky_gate(li);
+            }
+        } else {
+            for pl in 0..self.players {
+                let (mut state, delta) = if pl == p
+                    && let Some(ov) = start_p
+                {
+                    ov
+                } else {
+                    (snap.cars[pl], snap.extra_hit_deltas[pl])
+                };
+                state.last_extra_hit_tick = delta.and_then(|d| self.tick.checked_sub(d));
+                self.arena.reset_car_transient_contacts(pl);
+                self.arena.seed_car_state(pl, state);
+            }
+            self.arena.set_ball_state(snap.ball);
+            for pl in 0..self.players {
+                self.arena.refresh_car_sticky_gate(pl);
+            }
+        }
+    }
+
+    #[inline]
+    fn restore(&mut self, arena_snap: &ArenaSnapshot) {
+        self.arena.restore_snapshot(arena_snap);
+        *self.tick = self.arena.tick_count();
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn step_range<const PROBE: bool>(
+        &mut self,
+        snap: &SceneSnapshot,
+        from_step: usize,
+        to_step: usize,
+        p: usize,
+        orig_hit_p: Option<u64>,
+        tape_p: Option<&[Controls]>,
+        cars_out: &mut Vec<CarState>,
+        ball_out: &mut Vec<BallState>,
+        mut save_snaps: Option<(&mut Vec<ArenaSnapshot>, usize, usize)>,
+    ) {
+        let players = self.players;
+        if let Some(l2g) = self.l2g {
+            let local_p = usize::from(self.g2l[p]);
+            for step in from_step..to_step {
+                let base = step * players;
+                for (li, &pl) in l2g.iter().enumerate() {
+                    let ctl = if pl == p
+                        && let Some(tape) = tape_p
+                    {
+                        restore::controls(&tape[step])
+                    } else {
+                        snap.controls[base + pl]
+                    };
+                    self.arena.set_car_controls(li, ctl);
+                }
+                if PROBE {
+                    self.arena.step_tick_probe();
+                } else {
+                    self.arena.step_tick();
+                }
+                *self.tick += 1;
+                let mut st = *self.arena.get_car_state(local_p);
+                st.last_extra_hit_tick = restore::rebase_last_extra_hit(
+                    st.last_extra_hit_tick,
+                    *self.tick,
+                    snap.sim_tick + step as u64 + 1,
+                    orig_hit_p,
+                );
+                cars_out.push(st);
+                ball_out.push(*self.arena.get_ball_state());
+                if let Some((snaps, start_step, save_end)) = save_snaps.as_mut()
+                    && step + 1 < *save_end
+                {
+                    self.arena
+                        .save_snapshot(ensure_snap_slot(snaps, step + 1 - *start_step));
+                }
+            }
+        } else {
+            for step in from_step..to_step {
+                let base = step * players;
+                for pl in 0..players {
+                    let ctl = if pl == p
+                        && let Some(tape) = tape_p
+                    {
+                        restore::controls(&tape[step])
+                    } else {
+                        snap.controls[base + pl]
+                    };
+                    self.arena.set_car_controls(pl, ctl);
+                }
+                if PROBE {
+                    self.arena.step_tick_probe();
+                } else {
+                    self.arena.step_tick();
+                }
+                *self.tick += 1;
+                let mut st = *self.arena.get_car_state(p);
+                st.last_extra_hit_tick = restore::rebase_last_extra_hit(
+                    st.last_extra_hit_tick,
+                    *self.tick,
+                    snap.sim_tick + step as u64 + 1,
+                    orig_hit_p,
+                );
+                cars_out.push(st);
+                ball_out.push(*self.arena.get_ball_state());
+                if let Some((snaps, start_step, save_end)) = save_snaps.as_mut()
+                    && step + 1 < *save_end
+                {
+                    self.arena
+                        .save_snapshot(ensure_snap_slot(snaps, step + 1 - *start_step));
+                }
+            }
+        }
+    }
+}
+
+fn select_scratch<'a>(
+    full_arena: &'a mut Arena,
+    full_tick: &'a mut u64,
+    subsets: &'a mut HashMap<u16, SubsetScratch>,
+    hitboxes: &[Hitbox],
+    teams: &[Team],
+    players: usize,
+    active_mask: u16,
+) -> SelectedScratch<'a> {
+    let all_mask: u16 = if players <= 16 {
+        ((1u32 << players) - 1) as u16
+    } else {
+        u16::MAX
+    };
+    if players <= 16 && active_mask != all_mask && active_mask != 0 {
+        let sub = subsets
+            .entry(active_mask)
+            .or_insert_with(|| SubsetScratch::new(active_mask, hitboxes, teams));
+        let g2l = sub.global_to_local;
+        let l2g: &'a [usize] = &sub.local_to_global;
+        SelectedScratch {
+            arena: &mut sub.arena,
+            tick: &mut sub.tick,
+            l2g: Some(l2g),
+            g2l,
+            players,
+        }
+    } else {
+        SelectedScratch {
+            arena: full_arena,
+            tick: full_tick,
+            l2g: None,
+            g2l: [0; 16],
+            players,
+        }
+    }
+}
+
+fn roll_from_prefix_cache<const PROBE: bool>(
+    sel: &mut SelectedScratch<'_>,
+    cache: &ContactPrefixCache,
+    snap: &SceneSnapshot,
+    steps: usize,
+    p: usize,
+    tape_p: &[Controls],
+    out: &mut RollBuf,
+) -> bool {
+    if steps > snap.steps || steps > cache.steps || tape_p.len() < steps {
+        return false;
+    }
+    debug_assert_eq!(cache.active_mask, snap.active_mask);
+    debug_assert_eq!(cache.p, p);
+    out.cars.clear();
+    out.ball.clear();
+    if steps == 0 {
+        return true;
+    }
+    let raw_diff = first_tape_diff(&cache.tape[..steps], &tape_p[..steps]);
+    if raw_diff == steps {
+        out.cars.extend_from_slice(&cache.cars[..steps]);
+        out.ball.extend_from_slice(&cache.ball[..steps]);
+        return true;
+    }
+    if raw_diff < cache.start_step || cache.valid_snaps == 0 {
+        return false;
+    }
+    let resume_step = raw_diff.min(cache.start_step + cache.valid_snaps - 1);
+    out.cars.reserve(steps);
+    out.ball.reserve(steps);
+    out.cars.extend_from_slice(&cache.cars[..resume_step]);
+    out.ball.extend_from_slice(&cache.ball[..resume_step]);
+    sel.restore(&cache.snaps[resume_step - cache.start_step]);
+    sel.step_range::<PROBE>(
+        snap,
+        resume_step,
+        steps,
+        p,
+        snap.cars[p].last_extra_hit_tick,
+        Some(tape_p),
+        &mut out.cars,
+        &mut out.ball,
+        None,
+    );
+    true
+}
+
+/// Full-scene RocketSim scratch arena with lazy active-car subset arenas and reusable
+/// `ArenaSnapshot` prefix caches (`exact_cache` for `step_tick`, `probe_cache` for FD `step_tick_probe`).
 struct SceneScratch {
     arena: Arena,
     hitboxes: Vec<Hitbox>,
@@ -484,6 +897,9 @@ struct SceneScratch {
     subsets: HashMap<u16, SubsetScratch>,
     players: usize,
     tick: u64,
+    exact_cache: ContactPrefixCache,
+    probe_cache: ContactPrefixCache,
+    tmp_snap: SceneSnapshot,
 }
 
 impl SceneScratch {
@@ -514,122 +930,13 @@ impl SceneScratch {
             subsets: HashMap::new(),
             players: hitboxes.len(),
             tick: restore::EXTRA_HIT_WARMUP_TICKS,
+            exact_cache: ContactPrefixCache::default(),
+            probe_cache: ContactPrefixCache::default(),
+            tmp_snap: SceneSnapshot::default(),
         }
     }
 
-    fn snapshot(
-        &self,
-        frames: &[Frame],
-        from: usize,
-        steps: usize,
-        p: usize,
-    ) -> Option<SceneSnapshot> {
-        let fr0 = frames.get(from)?;
-        if from + steps >= frames.len() {
-            return None;
-        }
-        let all_mask: u16 = if self.players <= 16 {
-            ((1u32 << self.players) - 1) as u16
-        } else {
-            u16::MAX
-        };
-        let active_mask = if self.players <= 16 && self.players > 1 {
-            const BALL_LINK_DIST_SQ: f32 = 650.0 * 650.0;
-            const CAR_LINK_DIST_SQ: f32 = 550.0 * 550.0;
-            let mut near_ball = [false; 16];
-            for r in from..=from + steps {
-                let fr = &frames[r];
-                let bpos = Vec3A::from(fr.state.ball.body.position);
-                for bc in &fr.game.ball_contacts {
-                    if let Some(pl) = bc.player
-                        && (pl as usize) < self.players
-                    {
-                        near_ball[pl as usize] = true;
-                    }
-                }
-                for pl in 0..self.players {
-                    if let Some(c) = car_at(frames, r, pl)
-                        && Vec3A::from(c.body.position).distance_squared(bpos) < BALL_LINK_DIST_SQ
-                    {
-                        near_ball[pl] = true;
-                    }
-                }
-            }
-            let mut mask: u16 = 1u16 << p;
-            loop {
-                let mut added = false;
-                let active_ball =
-                    (0..self.players).any(|a_pl| (mask & (1u16 << a_pl)) != 0 && near_ball[a_pl]);
-                for pl in 0..self.players {
-                    if (mask & (1u16 << pl)) != 0 {
-                        continue;
-                    }
-                    let linked = (active_ball && near_ball[pl])
-                        || (from..=from + steps).any(|r| {
-                            let Some(co) = car_at(frames, r, pl) else {
-                                return false;
-                            };
-                            let po = Vec3A::from(co.body.position);
-                            (0..self.players).any(|a_pl| {
-                                (mask & (1u16 << a_pl)) != 0
-                                    && car_at(frames, r, a_pl).is_some_and(|ca| {
-                                        po.distance_squared(Vec3A::from(ca.body.position))
-                                            < CAR_LINK_DIST_SQ
-                                    })
-                            })
-                        });
-                    if linked {
-                        mask |= 1u16 << pl;
-                        added = true;
-                    }
-                }
-                if !added {
-                    break;
-                }
-            }
-            mask
-        } else {
-            all_mask
-        };
-        let mut cars = Vec::with_capacity(self.players);
-        let mut extra_hit_deltas = Vec::with_capacity(self.players);
-        for pl in 0..self.players {
-            let car = car_at(frames, from, pl)?;
-            if self.players <= 16 && (active_mask & (1u16 << pl)) == 0 {
-                cars.push(CarState::DEFAULT);
-                extra_hit_deltas.push(None);
-                continue;
-            }
-            let state = restore::car_state(car).ok()?;
-            let delta = state
-                .last_extra_hit_tick
-                .and_then(|t| fr0.sim_tick.checked_sub(t));
-            cars.push(state);
-            extra_hit_deltas.push(delta);
-        }
-        let mut ball = BallState::default();
-        ball.phys = restore::phys(&fr0.state.ball.body);
-        ball.tick_count_since_kickoff = fr0.state.ball.ticks_since_kickoff;
-
-        let mut controls = Vec::with_capacity(steps * self.players);
-        for step in 0..steps {
-            let fr = frames.get(from + step)?;
-            for pl in 0..self.players {
-                let ctl = fr.state.cars.get(pl)?.as_ref()?.controls;
-                controls.push(restore::controls(&ctl));
-            }
-        }
-        Some(SceneSnapshot {
-            cars,
-            extra_hit_deltas,
-            sim_tick: fr0.sim_tick,
-            ball,
-            controls,
-            steps,
-            active_mask,
-        })
-    }
-
+    #[cfg(test)]
     fn roll_snapshot_into(
         &mut self,
         snap: &SceneSnapshot,
@@ -647,136 +954,40 @@ impl SceneScratch {
         {
             return false;
         }
-        let all_mask: u16 = if self.players <= 16 {
-            ((1u32 << self.players) - 1) as u16
-        } else {
-            u16::MAX
-        };
-        let players = self.players;
         let orig_hit_p = start_p.map_or(snap.cars[p].last_extra_hit_tick, |(c, _)| {
             c.last_extra_hit_tick
         });
-        if self.players <= 16 && snap.active_mask != all_mask && snap.active_mask != 0 {
-            let hitboxes = &self.hitboxes;
-            let teams = &self.teams;
-            let sub = self
-                .subsets
-                .entry(snap.active_mask)
-                .or_insert_with(|| SubsetScratch::new(snap.active_mask, hitboxes, teams));
-            let local_p = usize::from(sub.global_to_local[p]);
-            let l2g = &sub.local_to_global;
-            sub.arena.clear_persistent_manifolds();
-            for (li, &pl) in l2g.iter().enumerate() {
-                let (mut state, delta) = if pl == p
-                    && let Some(ov) = start_p
-                {
-                    ov
-                } else {
-                    (snap.cars[pl], snap.extra_hit_deltas[pl])
-                };
-                state.last_extra_hit_tick = delta.and_then(|d| sub.tick.checked_sub(d));
-                sub.arena.reset_car_transient_contacts(li);
-                sub.arena.seed_car_state(li, state);
-            }
-            sub.arena.set_ball_state(snap.ball);
-            for li in 0..l2g.len() {
-                sub.arena.refresh_car_sticky_gate(li);
-            }
-            out.cars.clear();
-            out.ball.clear();
-            out.cars.reserve(steps);
-            out.ball.reserve(steps);
-            for step in 0..steps {
-                let base = step * players;
-                for (li, &pl) in l2g.iter().enumerate() {
-                    let ctl = if pl == p
-                        && let Some(tape) = tape_p
-                    {
-                        restore::controls(&tape[step])
-                    } else {
-                        snap.controls[base + pl]
-                    };
-                    sub.arena.set_car_controls(li, ctl);
-                }
-                sub.arena.step_tick();
-                sub.tick += 1;
-                let mut st = *sub.arena.get_car_state(local_p);
-                st.last_extra_hit_tick = restore::rebase_last_extra_hit(
-                    st.last_extra_hit_tick,
-                    sub.tick,
-                    snap.sim_tick + step as u64 + 1,
-                    orig_hit_p,
-                );
-                out.cars.push(st);
-                out.ball.push(*sub.arena.get_ball_state());
-            }
-            return true;
-        }
-        self.arena.clear_persistent_manifolds();
-        for pl in 0..self.players {
-            let (mut state, delta) = if pl == p
-                && let Some(ov) = start_p
-            {
-                ov
-            } else {
-                (snap.cars[pl], snap.extra_hit_deltas[pl])
-            };
-            state.last_extra_hit_tick = delta.and_then(|d| self.tick.checked_sub(d));
-            self.arena.reset_car_transient_contacts(pl);
-            self.arena.seed_car_state(pl, state);
-        }
-        self.arena.set_ball_state(snap.ball);
-        for pl in 0..self.players {
-            self.arena.refresh_car_sticky_gate(pl);
-        }
+        let mut sel = select_scratch(
+            &mut self.arena,
+            &mut self.tick,
+            &mut self.subsets,
+            &self.hitboxes,
+            &self.teams,
+            self.players,
+            snap.active_mask,
+        );
+        sel.seed(snap, p, start_p);
         out.cars.clear();
         out.ball.clear();
         out.cars.reserve(steps);
         out.ball.reserve(steps);
-        for step in 0..steps {
-            let base = step * players;
-            for pl in 0..players {
-                let ctl = if pl == p
-                    && let Some(tape) = tape_p
-                {
-                    restore::controls(&tape[step])
-                } else {
-                    snap.controls[base + pl]
-                };
-                self.arena.set_car_controls(pl, ctl);
-            }
-            self.arena.step_tick();
-            self.tick += 1;
-            let mut st = *self.arena.get_car_state(p);
-            st.last_extra_hit_tick = restore::rebase_last_extra_hit(
-                st.last_extra_hit_tick,
-                self.tick,
-                snap.sim_tick + step as u64 + 1,
-                orig_hit_p,
-            );
-            out.cars.push(st);
-            out.ball.push(*self.arena.get_ball_state());
-        }
+        sel.step_range::<false>(
+            snap,
+            0,
+            steps,
+            p,
+            orig_hit_p,
+            tape_p,
+            &mut out.cars,
+            &mut out.ball,
+            None,
+        );
         true
     }
 
-    fn roll_snapshot(
-        &mut self,
-        snap: &SceneSnapshot,
-        steps: usize,
-        p: usize,
-        start_p: Option<(CarState, Option<u64>)>,
-        tape_p: Option<&[Controls]>,
-    ) -> Option<(Vec<CarState>, Vec<BallState>)> {
-        let mut out = RollBuf {
-            cars: Vec::with_capacity(steps),
-            ball: Vec::with_capacity(steps),
-        };
-        self.roll_snapshot_into(snap, steps, p, start_p, tape_p, &mut out)
-            .then_some((out.cars, out.ball))
-    }
-
-    fn roll(
+    /// Zero-allocation snapshot + full-scene exact rollout into reusable `out`.
+    #[allow(clippy::too_many_arguments)]
+    fn roll_into(
         &mut self,
         frames: &[Frame],
         from: usize,
@@ -784,12 +995,24 @@ impl SceneScratch {
         p: usize,
         start_p: Option<&Car>,
         tape_p: Option<&[Controls]>,
-    ) -> Option<(Vec<CarState>, Vec<BallState>)> {
-        let snap = self.snapshot(frames, from, steps, p)?;
-        let fr0 = frames.get(from)?;
+        out: &mut RollBuf,
+    ) -> bool {
+        if !fill_scene_snapshot(self.players, frames, from, steps, p, &mut self.tmp_snap) {
+            return false;
+        }
+        if let Some(tape) = tape_p
+            && tape.len() < steps
+        {
+            return false;
+        }
+        let Some(fr0) = frames.get(from) else {
+            return false;
+        };
         let ov = match start_p {
             Some(car) => {
-                let state = restore::car_state(car).ok()?;
+                let Ok(state) = restore::car_state(car) else {
+                    return false;
+                };
                 let delta = state
                     .last_extra_hit_tick
                     .and_then(|t| fr0.sim_tick.checked_sub(t));
@@ -797,7 +1020,234 @@ impl SceneScratch {
             }
             None => None,
         };
-        self.roll_snapshot(&snap, steps, p, ov, tape_p)
+        let orig_hit_p = ov.map_or(self.tmp_snap.cars[p].last_extra_hit_tick, |(c, _)| {
+            c.last_extra_hit_tick
+        });
+        let mut sel = select_scratch(
+            &mut self.arena,
+            &mut self.tick,
+            &mut self.subsets,
+            &self.hitboxes,
+            &self.teams,
+            self.players,
+            self.tmp_snap.active_mask,
+        );
+        sel.seed(&self.tmp_snap, p, ov);
+        out.cars.clear();
+        out.ball.clear();
+        out.cars.reserve(steps);
+        out.ball.reserve(steps);
+        sel.step_range::<false>(
+            &self.tmp_snap,
+            0,
+            steps,
+            p,
+            orig_hit_p,
+            tape_p,
+            &mut out.cars,
+            &mut out.ball,
+            None,
+        );
+        true
+    }
+
+    /// Seeds the target arena once for `snap`, rolls `tape_p` with exact `step_tick()`, and saves
+    /// per-tick `ArenaSnapshot`s for ticks `0..save_snaps_len.clamp(1, steps)` in `exact_cache`.
+    fn seed_and_cache_exact(
+        &mut self,
+        snap: &SceneSnapshot,
+        steps: usize,
+        save_snaps_len: usize,
+        p: usize,
+        tape_p: &[Controls],
+        out: &mut RollBuf,
+    ) -> bool {
+        if steps == 0 || steps > snap.steps || tape_p.len() < steps {
+            return false;
+        }
+        let save_end = save_snaps_len.clamp(1, steps);
+        let mut sel = select_scratch(
+            &mut self.arena,
+            &mut self.tick,
+            &mut self.subsets,
+            &self.hitboxes,
+            &self.teams,
+            self.players,
+            snap.active_mask,
+        );
+        sel.seed(snap, p, None);
+        let ec = &mut self.exact_cache;
+        ec.start_step = 0;
+        ec.valid_snaps = save_end;
+        ec.active_mask = snap.active_mask;
+        ec.steps = steps;
+        ec.p = p;
+        ec.tape.clear();
+        ec.tape.extend_from_slice(&tape_p[..steps]);
+        ec.cars.clear();
+        ec.ball.clear();
+        ec.cars.reserve(steps);
+        ec.ball.reserve(steps);
+        sel.arena.save_snapshot(ensure_snap_slot(&mut ec.snaps, 0));
+        sel.step_range::<false>(
+            snap,
+            0,
+            steps,
+            p,
+            snap.cars[p].last_extra_hit_tick,
+            Some(&ec.tape[..steps]),
+            &mut ec.cars,
+            &mut ec.ball,
+            Some((&mut ec.snaps, 0, save_end)),
+        );
+        out.cars.clear();
+        out.ball.clear();
+        out.cars.extend_from_slice(&ec.cars);
+        out.ball.extend_from_slice(&ec.ball);
+        true
+    }
+
+    /// Updates `exact_cache` in place for `tape_p` starting from its deepest matching tick snapshot.
+    fn sync_exact_cache(
+        &mut self,
+        snap: &SceneSnapshot,
+        steps: usize,
+        save_snaps_len: usize,
+        p: usize,
+        tape_p: &[Controls],
+    ) {
+        if steps == 0
+            || steps > snap.steps
+            || tape_p.len() < steps
+            || self.exact_cache.valid_snaps == 0
+        {
+            return;
+        }
+        debug_assert_eq!(self.exact_cache.steps, steps);
+        let save_end = save_snaps_len.clamp(1, steps);
+        let raw_diff = first_tape_diff(&self.exact_cache.tape[..steps], &tape_p[..steps]);
+        if raw_diff == steps && self.exact_cache.valid_snaps >= save_end {
+            return;
+        }
+        let resume_step = raw_diff.min(self.exact_cache.valid_snaps - 1);
+        let mut sel = select_scratch(
+            &mut self.arena,
+            &mut self.tick,
+            &mut self.subsets,
+            &self.hitboxes,
+            &self.teams,
+            self.players,
+            snap.active_mask,
+        );
+        let ec = &mut self.exact_cache;
+        ec.tape[raw_diff..steps].copy_from_slice(&tape_p[raw_diff..steps]);
+        ec.cars.truncate(resume_step);
+        ec.ball.truncate(resume_step);
+        sel.restore(&ec.snaps[resume_step]);
+        sel.step_range::<false>(
+            snap,
+            resume_step,
+            steps,
+            p,
+            snap.cars[p].last_extra_hit_tick,
+            Some(&ec.tape[..steps]),
+            &mut ec.cars,
+            &mut ec.ball,
+            Some((&mut ec.snaps, 0, save_end)),
+        );
+        ec.valid_snaps = save_end;
+    }
+
+    /// Builds a matching unquantized `step_tick_probe()` baseline and prefix snapshots over
+    /// `[min_lo, max_hi)` from `exact_cache.snaps[min_lo]` for unbiased FD Jacobian columns.
+    fn build_probe_cache(&mut self, snap: &SceneSnapshot, min_lo: usize, max_hi: usize) {
+        let steps = self.exact_cache.steps;
+        if steps == 0 || self.exact_cache.valid_snaps == 0 {
+            self.probe_cache.valid_snaps = 0;
+            return;
+        }
+        let min_lo = min_lo.min(self.exact_cache.valid_snaps - 1);
+        let save_end = max_hi.clamp(min_lo + 1, steps);
+        let mut sel = select_scratch(
+            &mut self.arena,
+            &mut self.tick,
+            &mut self.subsets,
+            &self.hitboxes,
+            &self.teams,
+            self.players,
+            snap.active_mask,
+        );
+        let ec = &self.exact_cache;
+        let pc = &mut self.probe_cache;
+        pc.start_step = min_lo;
+        pc.valid_snaps = save_end - min_lo;
+        pc.active_mask = ec.active_mask;
+        pc.steps = steps;
+        pc.p = ec.p;
+        pc.tape.clear();
+        pc.tape.extend_from_slice(&ec.tape[..steps]);
+        pc.cars.clear();
+        pc.ball.clear();
+        pc.cars.reserve(steps);
+        pc.ball.reserve(steps);
+        pc.cars.extend_from_slice(&ec.cars[..min_lo]);
+        pc.ball.extend_from_slice(&ec.ball[..min_lo]);
+        sel.restore(&ec.snaps[min_lo]);
+        sel.arena.save_snapshot(ensure_snap_slot(&mut pc.snaps, 0));
+        sel.step_range::<true>(
+            snap,
+            min_lo,
+            steps,
+            ec.p,
+            snap.cars[ec.p].last_extra_hit_tick,
+            Some(&pc.tape[..steps]),
+            &mut pc.cars,
+            &mut pc.ball,
+            Some((&mut pc.snaps, min_lo, save_end)),
+        );
+    }
+
+    /// Exact `step_tick()` rollout resuming from `exact_cache`'s deepest matching tick snapshot.
+    fn roll_exact_cached(
+        &mut self,
+        snap: &SceneSnapshot,
+        steps: usize,
+        p: usize,
+        tape_p: &[Controls],
+        out: &mut RollBuf,
+    ) -> bool {
+        let mut sel = select_scratch(
+            &mut self.arena,
+            &mut self.tick,
+            &mut self.subsets,
+            &self.hitboxes,
+            &self.teams,
+            self.players,
+            snap.active_mask,
+        );
+        roll_from_prefix_cache::<false>(&mut sel, &self.exact_cache, snap, steps, p, tape_p, out)
+    }
+
+    /// Unquantized `step_tick_probe()` rollout (LM FD Jacobian columns ONLY), resuming from
+    /// `probe_cache`'s deepest matching tick snapshot.
+    fn roll_probe_cached(
+        &mut self,
+        snap: &SceneSnapshot,
+        steps: usize,
+        p: usize,
+        tape_p: &[Controls],
+        out: &mut RollBuf,
+    ) -> bool {
+        let mut sel = select_scratch(
+            &mut self.arena,
+            &mut self.tick,
+            &mut self.subsets,
+            &self.hitboxes,
+            &self.teams,
+            self.players,
+            snap.active_mask,
+        );
+        roll_from_prefix_cache::<true>(&mut sel, &self.probe_cache, snap, steps, p, tape_p, out)
     }
 }
 
@@ -827,6 +1277,7 @@ pub(crate) fn refine_contacts(
 fn place_contact_updates(frames: &mut [Frame], scratch: &mut SceneScratch) -> usize {
     let players = scratch.players;
     let mut total_moved = 0;
+    let mut roll_buf = RollBuf::default();
     for p in 0..players {
         let updates = update_rows(frames, p);
         if updates.len() < 3 {
@@ -852,9 +1303,7 @@ fn place_contact_updates(frames: &mut [Frame], scratch: &mut SceneScratch) -> us
             contact[i] = is_c;
             eligible[i] = true;
             if is_c {
-                let (et, bts) = ball_targets(frames, p, a, b);
-                earliest_touch[i] = et;
-                b_targets[i] = bts;
+                earliest_touch[i] = ball_targets_into(frames, p, a, b, &mut b_targets[i]);
             }
         }
         let free: Vec<bool> = (0..updates.len())
@@ -880,9 +1329,11 @@ fn place_contact_updates(frames: &mut [Frame], scratch: &mut SceneScratch) -> us
             if !scene_ok(frames, a, max_end.min(frames.len() - 1), 0, players) {
                 continue;
             }
-            let Some((cs, bs)) = scratch.roll(frames, a, max_end - a, p, None, None) else {
+            if !scratch.roll_into(frames, a, max_end - a, p, None, None, &mut roll_buf) {
                 continue;
-            };
+            }
+            let cs = &roll_buf.cars;
+            let bs = &roll_buf.ball;
             let before = &cs[b - a - 2];
             let row = car_at(frames, b - 1, p).expect("scene_ok");
             if (before.phys.pos - Vec3A::from(row.body.position)).length() >= CONSISTENT_POS
@@ -961,11 +1412,19 @@ fn place_contact_updates(frames: &mut [Frame], scratch: &mut SceneScratch) -> us
                         moved.internals = there.internals;
                         moved.boost = there.boost;
                     }
-                    let Some((cs, bs)) =
-                        scratch.roll(frames, from, longest_end - from, p, Some(&moved), None)
-                    else {
+                    if !scratch.roll_into(
+                        frames,
+                        from,
+                        longest_end - from,
+                        p,
+                        Some(&moved),
+                        None,
+                        &mut roll_buf,
+                    ) {
                         continue;
-                    };
+                    }
+                    let cs = &roll_buf.cars;
+                    let bs = &roll_buf.ball;
                     let mut b_cost = 0.0f32;
                     for &be in bts {
                         if be > from && be - from <= bs.len() {
@@ -1056,7 +1515,7 @@ fn place_contact_updates(frames: &mut [Frame], scratch: &mut SceneScratch) -> us
             }
         }
         if moves.iter().any(|&m| m != 0) {
-            rewrite_contact_moves(frames, p, &updates, &mut moves, scratch);
+            rewrite_contact_moves(frames, p, &updates, &mut moves, scratch, &mut roll_buf);
             total_moved += moves.iter().filter(|&&m| m != 0).count();
         }
     }
@@ -1069,6 +1528,7 @@ fn rewrite_contact_moves(
     updates: &[usize],
     moves: &mut [i64],
     scratch: &mut SceneScratch,
+    roll_buf: &mut RollBuf,
 ) {
     let cars: Vec<Car> = updates
         .iter()
@@ -1112,10 +1572,11 @@ fn rewrite_contact_moves(
                 whole = false;
                 break;
             }
-            let Some((cs, _)) = scratch.roll(frames, from, to - from, p, Some(&start), None) else {
+            if !scratch.roll_into(frames, from, to - from, p, Some(&start), None, roll_buf) {
                 whole = false;
                 break;
-            };
+            }
+            let cs = &roll_buf.cars;
             let (orig_to, orig_la) =
                 orig_ground_transitions(frames, p, start.internals.is_on_ground, from, to);
             let (sim_to, sim_la) =
@@ -1231,71 +1692,84 @@ fn air_press(frames: &[Frame], p: usize, r: usize) -> bool {
             || (after.internals.has_double_jumped && !here.internals.has_double_jumped))
 }
 
-fn edges(frames: &[Frame], p: usize, a: usize, b: usize) -> Vec<(usize, Edge)> {
-    (a..b)
-        .filter_map(|r| {
-            if air_press(frames, p, r) {
-                return Some((r, Edge::Air));
-            }
-            let (before, here, after) = (
-                car_at(frames, r.checked_sub(1)?, p)?,
-                car_at(frames, r, p)?,
-                car_at(frames, r + 1, p)?,
-            );
-            let press = here.controls.jump
-                && !before.controls.jump
-                && here.internals.is_on_ground
-                && !here.internals.is_jumping
-                && after.internals.is_jumping;
-            let release = !here.controls.jump && before.controls.jump && here.internals.is_jumping;
-            (press || release).then_some((r, Edge::Jump))
-        })
-        .collect()
+fn edges_into(frames: &[Frame], p: usize, a: usize, b: usize, out: &mut Vec<(usize, Edge)>) {
+    out.clear();
+    for r in a..b {
+        if air_press(frames, p, r) {
+            out.push((r, Edge::Air));
+            continue;
+        }
+        let Some(prev_r) = r.checked_sub(1) else {
+            continue;
+        };
+        let (Some(before), Some(here), Some(after)) = (
+            car_at(frames, prev_r, p),
+            car_at(frames, r, p),
+            car_at(frames, r + 1, p),
+        ) else {
+            continue;
+        };
+        let press = here.controls.jump
+            && !before.controls.jump
+            && here.internals.is_on_ground
+            && !here.internals.is_jumping
+            && after.internals.is_jumping;
+        let release = !here.controls.jump && before.controls.jump && here.internals.is_jumping;
+        if press || release {
+            out.push((r, Edge::Jump));
+        }
+    }
 }
 
-fn moved_air_press(
+fn write_moved_air_press(
     tape: &[Controls],
+    int_len: usize,
     at: usize,
     to: usize,
     before: Controls,
     after: Controls,
-) -> Vec<Controls> {
-    let mut moved = tape.to_vec();
+    out: &mut Vec<Controls>,
+) {
+    out.clear();
+    out.extend_from_slice(tape);
     let released = |mut c: Controls| {
         c.jump = false;
         c
     };
     if to > at {
         let fill = released(if at == 0 { before } else { tape[at - 1] });
-        for slot in &mut moved[at..to] {
+        for slot in &mut out[at..to] {
             *slot = fill;
         }
     } else {
-        let fill = released(tape.get(at + 1).copied().unwrap_or(after));
-        for slot in &mut moved[to + 1..=at] {
+        let fill = released(if at + 1 < int_len {
+            tape[at + 1]
+        } else {
+            after
+        });
+        for slot in &mut out[to + 1..=at] {
             *slot = fill;
         }
         if to > 0 {
-            moved[to - 1].jump = false;
+            out[to - 1].jump = false;
         }
     }
-    moved[to] = tape[at];
-    moved
+    out[to] = tape[at];
 }
 
-fn moved_jump_edge(tape: &[Controls], at: usize, to: usize) -> Vec<Controls> {
+fn write_moved_jump_edge(tape: &[Controls], at: usize, to: usize, out: &mut Vec<Controls>) {
     let after = tape[at].jump;
-    let mut moved = tape.to_vec();
+    out.clear();
+    out.extend_from_slice(tape);
     if to > at {
-        for slot in &mut moved[at..to] {
+        for slot in &mut out[at..to] {
             slot.jump = !after;
         }
     } else {
-        for slot in &mut moved[to..at] {
+        for slot in &mut out[to..at] {
             slot.jump = after;
         }
     }
-    moved
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1380,9 +1854,10 @@ enum AnalogMode {
     Air,
 }
 
-/// Builds a modified tape applying `params` (`dim <= 6`) to either ground `(steer, throttle)` or airborne
+/// Writes a modified tape applying `params` (`dim <= 6`) to either ground `(steer, throttle)` or airborne
 /// `(pitch, yaw, roll)` over `span_lo..span_hi` while preserving rising jump and dodge press ticks.
-fn apply_analog(
+#[allow(clippy::too_many_arguments)]
+fn apply_analog_into(
     base: &[Controls],
     span_lo: usize,
     span_hi: usize,
@@ -1390,8 +1865,10 @@ fn apply_analog(
     params: &[f32; 6],
     dim: usize,
     prev_jump0: bool,
-) -> Vec<Controls> {
-    let mut out = base.to_vec();
+    out: &mut Vec<Controls>,
+) {
+    out.clear();
+    out.extend_from_slice(base);
     let mid = span_lo + (span_hi.saturating_sub(span_lo)) / 2;
     for step in span_lo..span_hi {
         let c = &mut out[step];
@@ -1428,6 +1905,22 @@ fn apply_analog(
             }
         }
     }
+}
+
+#[cfg(test)]
+fn apply_analog(
+    base: &[Controls],
+    span_lo: usize,
+    span_hi: usize,
+    mode: AnalogMode,
+    params: &[f32; 6],
+    dim: usize,
+    prev_jump0: bool,
+) -> Vec<Controls> {
+    let mut out = Vec::with_capacity(base.len());
+    apply_analog_into(
+        base, span_lo, span_hi, mode, params, dim, prev_jump0, &mut out,
+    );
     out
 }
 
@@ -1478,15 +1971,208 @@ fn ground_seq_matches(orig_ground: &[bool], cs: &[CarState]) -> bool {
             .all(|(&g, s)| s.is_on_ground() == g)
 }
 
-/// Evaluates the full-scene LM residual vector (12 car + 9*ball_targets + `dim` prior), balanced across
-/// position, velocity, geodesic orientation, angular velocity, and post-touch ball state (pos, vel, spin).
-fn lm_residual(
+/// Reusable scratch buffers for `refine_contact_analog` (zero per-interval heap allocations after warmup).
+#[derive(Default)]
+struct LmScratch {
+    seed_tape: Vec<Controls>,
+    cur_tape: Vec<Controls>,
+    pert_tape: Vec<Controls>,
+    cand_tape: Vec<Controls>,
+    broyden_tape: Vec<Controls>,
+    cur_buf: RollBuf,
+    trial_buf: RollBuf,
+    cur_r: Vec<f32>,
+    probe_base_r: Vec<f32>,
+    trial_r: Vec<f32>,
+    jac: Vec<[f64; 6]>,
+    broyden_scales: Vec<f64>,
+}
+
+#[inline]
+fn axis_crossed_clamp(old: f32, new: f32) -> bool {
+    (old.abs() >= 1.0 - 1e-6) != (new.abs() >= 1.0 - 1e-6)
+}
+
+/// Computes the zero-effect column mask for a Good Broyden rank-1 update after an accepted LM step
+/// `params -> cand`. Returns `None` to trigger a fresh FD Jacobian if any control axis crosses
+/// `[-1, 1]` saturation or a previously masked column wakes up.
+#[allow(clippy::too_many_arguments)]
+fn contact_broyden_step_mask(
+    ctx: &LmCtx<'_>,
+    seed_tape: &[Controls],
+    cur_tape: &[Controls],
+    cand_tape: &[Controls],
+    params: &[f32; 6],
+    cand: &[f32; 6],
+    zero_phys_mask: u8,
+    scratch: &mut Vec<Controls>,
+) -> Option<u8> {
+    for step in ctx.span_lo..ctx.span_hi {
+        let co = &cur_tape[step];
+        let cn = &cand_tape[step];
+        match ctx.mode {
+            AnalogMode::Ground => {
+                if axis_crossed_clamp(co.steer, cn.steer)
+                    || axis_crossed_clamp(co.throttle, cn.throttle)
+                {
+                    return None;
+                }
+            }
+            AnalogMode::Air => {
+                let prev_j = if step == 0 {
+                    ctx.prev_jump0
+                } else {
+                    seed_tape[step - 1].jump
+                };
+                if seed_tape[step].jump && !prev_j {
+                    continue;
+                }
+                if axis_crossed_clamp(co.pitch, cn.pitch)
+                    || axis_crossed_clamp(co.yaw, cn.yaw)
+                    || axis_crossed_clamp(co.roll, cn.roll)
+                {
+                    return None;
+                }
+            }
+        }
+    }
+    let mut mask = zero_phys_mask;
+    for k in 0..ctx.dim {
+        if cand[k].to_bits() == params[k].to_bits() || (mask & (1u8 << k)) != 0 {
+            continue;
+        }
+        let mut p_single = *params;
+        p_single[k] = cand[k];
+        apply_analog_into(
+            seed_tape,
+            ctx.span_lo,
+            ctx.span_hi,
+            ctx.mode,
+            &p_single,
+            ctx.dim,
+            ctx.prev_jump0,
+            scratch,
+        );
+        if !controls_differ(scratch, cur_tape, ctx.span_lo, ctx.span_hi) {
+            mask |= 1u8 << k;
+        }
+    }
+    let any_masked_moved =
+        (0..ctx.dim).any(|k| (mask & (1u8 << k)) != 0 && cand[k].to_bits() != params[k].to_bits());
+    if any_masked_moved {
+        let mut p_masked = *cand;
+        for k in 0..ctx.dim {
+            if (mask & (1u8 << k)) != 0 {
+                p_masked[k] = params[k];
+            }
+        }
+        apply_analog_into(
+            seed_tape,
+            ctx.span_lo,
+            ctx.span_hi,
+            ctx.mode,
+            &p_masked,
+            ctx.dim,
+            ctx.prev_jump0,
+            scratch,
+        );
+        if controls_differ(scratch, cand_tape, ctx.span_lo, ctx.span_hi) {
+            return None;
+        }
+    }
+    Some(mask)
+}
+
+/// Safeguarded Good Broyden rank-1 update over the `phys_rows` physics rows of `jac` (leaving the
+/// exact linear prior rows `phys_rows..m` untouched). Leaves `jac` unmodified on small step norm
+/// or any non-finite value.
+#[allow(clippy::too_many_arguments)]
+fn contact_broyden_update_physics(
+    jac: &mut [[f64; 6]],
+    phys_rows: usize,
+    dim: usize,
+    s: &[f32; 6],
+    zero_phys_mask: u8,
+    r_old: &[f32],
+    r_new: &[f32],
+    scales: &mut Vec<f64>,
+) -> bool {
+    if dim == 0
+        || dim > 6
+        || phys_rows == 0
+        || jac.len() < phys_rows
+        || r_old.len() < phys_rows
+        || r_new.len() < phys_rows
+    {
+        return false;
+    }
+    let mut s_eff = [0.0f64; 6];
+    let mut s_norm2 = 0.0f64;
+    for k in 0..dim {
+        let sk = f64::from(s[k]);
+        if !sk.is_finite() {
+            return false;
+        }
+        if (zero_phys_mask & (1u8 << k)) == 0 {
+            s_eff[k] = sk;
+            s_norm2 += sk * sk;
+        }
+    }
+    if !s_norm2.is_finite() || s_norm2 <= 1e-10 {
+        return false;
+    }
+    let inv_s_norm2 = 1.0 / s_norm2;
+    if !inv_s_norm2.is_finite() {
+        return false;
+    }
+    scales.clear();
+    scales.reserve(phys_rows);
+    for row in 0..phys_rows {
+        let ro = f64::from(r_old[row]);
+        let rn = f64::from(r_new[row]);
+        if !ro.is_finite() || !rn.is_finite() {
+            return false;
+        }
+        let mut js = 0.0f64;
+        for (k, &sk) in s_eff[..dim].iter().enumerate() {
+            if sk != 0.0 {
+                js += jac[row][k] * sk;
+            }
+        }
+        let scale = ((rn - ro) - js) * inv_s_norm2;
+        if !scale.is_finite() {
+            return false;
+        }
+        for (k, &sk) in s_eff[..dim].iter().enumerate() {
+            if sk != 0.0 && !(jac[row][k] + scale * sk).is_finite() {
+                return false;
+            }
+        }
+        scales.push(scale);
+    }
+    for (row, &scale) in scales.iter().enumerate() {
+        for (k, &sk) in s_eff[..dim].iter().enumerate() {
+            if sk != 0.0 {
+                jac[row][k] += scale * sk;
+            }
+        }
+    }
+    true
+}
+
+/// Evaluates the full-scene LM residual vector (12 car + 9*ball_targets + `dim` prior) into `out`,
+/// balanced across position, velocity, geodesic orientation, angular velocity, and post-touch ball
+/// state (pos, vel, spin).
+fn lm_residual_into(
     ctx: &LmCtx<'_>,
     cs: &[CarState],
     bs: &[BallState],
     params: &[f32; 6],
-) -> Option<Vec<f32>> {
-    let end = cs.get(ctx.int_len - 1)?;
+    out: &mut Vec<f32>,
+) -> bool {
+    let Some(end) = cs.get(ctx.int_len - 1) else {
+        return false;
+    };
     let dp = (end.phys.pos - Vec3A::from(ctx.target.body.position)) * 1.5;
     let dv = (end.phys.vel - Vec3A::from(ctx.target.body.velocity)) * 0.15;
     let dr = ctx
@@ -1498,8 +2184,9 @@ fn lm_residual(
         if n > 5.5 { w * (5.5 / n) } else { w }
     };
     let dw = (sim_ang - Vec3A::from(ctx.target.body.angular_velocity)) * 4.0;
-    let mut r = Vec::with_capacity(12 + ctx.bts.len() * 9 + ctx.dim);
-    r.extend_from_slice(&[
+    out.clear();
+    out.reserve(12 + ctx.bts.len() * 9 + ctx.dim);
+    out.extend_from_slice(&[
         dp.x, dp.y, dp.z, dv.x, dv.y, dv.z, dr.x, dr.y, dr.z, dw.x, dw.y, dw.z,
     ]);
     for &be in ctx.bts {
@@ -1509,36 +2196,53 @@ fn lm_residual(
             let bp = (sb.phys.pos - Vec3A::from(tb.position)) * (BALL_POS_WEIGHT * 1.5);
             let bv = (sb.phys.vel - Vec3A::from(tb.velocity)) * (BALL_VEL_WEIGHT * 1.5);
             let ba = (sb.phys.ang_vel - Vec3A::from(tb.angular_velocity)) * (BALL_ANG_WEIGHT * 1.5);
-            r.extend_from_slice(&[bp.x, bp.y, bp.z, bv.x, bv.y, bv.z, ba.x, ba.y, ba.z]);
+            out.extend_from_slice(&[bp.x, bp.y, bp.z, bv.x, bv.y, bv.z, ba.x, ba.y, ba.z]);
         }
     }
     for &p in params.iter().take(ctx.dim) {
-        r.push(ctx.prior_w * p);
+        out.push(ctx.prior_w * p);
     }
-    r.iter().all(|v| v.is_finite()).then_some(r)
+    out.iter().all(|v| v.is_finite())
 }
 
 /// Regularized full-scene LM fitting of ground `(steer, throttle)` or airborne `(pitch, yaw, roll)` over
-/// `ctx.span_lo..ctx.span_hi`, with active flip-cancel half-space seeding and dead-zone FD sign flip.
+/// `ctx.span_lo..ctx.span_hi`, with active flip-cancel half-space seeding, dead-zone FD sign flip,
+/// `step_tick_probe()` finite-difference Jacobians (with matching `probe_base` and prefix snapshots),
+/// exact `step_tick()` trial acceptance, and safeguarded Good Broyden rank-1 Jacobian reuse.
+///
+/// On `Some(new_joint)`, the accepted tape is left in `lm.cand_tape` and exact states in `lm.cur_buf.cars`.
 fn refine_contact_analog(
     scratch: &mut SceneScratch,
     ctx: &LmCtx<'_>,
     base_tape: &[Controls],
     cur_joint: f32,
-) -> Option<(Vec<Controls>, Vec<CarState>, f32)> {
+    lm: &mut LmScratch,
+) -> Option<f32> {
     if ctx.span_hi <= ctx.span_lo || ctx.span_hi - ctx.span_lo < 2 || ctx.span_hi > ctx.int_len {
         return None;
     }
     let mut params = [0.0f32; 6];
-    let mut seed_tape = base_tape.to_vec();
-    let (mut cur_cs, mut cur_bs) =
-        scratch.roll_snapshot(ctx.snap, ctx.roll_steps, ctx.p, None, Some(&seed_tape))?;
-    let mut cur_r = lm_residual(ctx, &cur_cs, &cur_bs, &params)?;
-    let mut cur_sq: f64 = cur_r.iter().map(|&v| f64::from(v) * f64::from(v)).sum();
-    let mut scratch_buf = RollBuf {
-        cars: Vec::with_capacity(ctx.roll_steps),
-        ball: Vec::with_capacity(ctx.roll_steps),
-    };
+    lm.seed_tape.clear();
+    lm.seed_tape.extend_from_slice(base_tape);
+    if !scratch.roll_exact_cached(
+        ctx.snap,
+        ctx.roll_steps,
+        ctx.p,
+        &lm.seed_tape,
+        &mut lm.cur_buf,
+    ) {
+        return None;
+    }
+    if !lm_residual_into(
+        ctx,
+        &lm.cur_buf.cars,
+        &lm.cur_buf.ball,
+        &params,
+        &mut lm.cur_r,
+    ) {
+        return None;
+    }
+    let mut cur_sq: f64 = lm.cur_r.iter().map(|&v| f64::from(v) * f64::from(v)).sum();
 
     // Probe the active flip-cancel half-space only over actively-flipping ticks so pre-flip pitch is preserved.
     if matches!(ctx.mode, AnalogMode::Air)
@@ -1547,30 +2251,30 @@ fn refine_contact_analog(
     {
         let cancel_sign = ctx.cancel_rel_y.signum();
         for mag in [0.5_f32, 1.0_f32] {
-            let mut probe = base_tape.to_vec();
+            lm.pert_tape.clear();
+            lm.pert_tape.extend_from_slice(base_tape);
             for step in ctx.cancel_lo..ctx.span_hi {
                 let prev_j = if step == 0 {
                     ctx.prev_jump0
                 } else {
                     base_tape[step - 1].jump
                 };
-                if probe[step].jump && !prev_j {
+                if lm.pert_tape[step].jump && !prev_j {
                     continue;
                 }
-                probe[step].pitch = cancel_sign * mag;
+                lm.pert_tape[step].pitch = cancel_sign * mag;
             }
-            if scratch.roll_snapshot_into(
+            if scratch.roll_exact_cached(
                 ctx.snap,
                 ctx.roll_steps,
                 ctx.p,
-                None,
-                Some(&probe),
-                &mut scratch_buf,
-            ) && flags(&scratch_buf.cars[ctx.int_len - 1]) == ctx.end_flags
-                && flip_dir_ok(&scratch_buf.cars[ctx.int_len - 1], ctx.target)
-                && ground_seq_matches(ctx.orig_ground, &scratch_buf.cars[..ctx.int_len])
+                &lm.pert_tape,
+                &mut lm.trial_buf,
+            ) && flags(&lm.trial_buf.cars[ctx.int_len - 1]) == ctx.end_flags
+                && flip_dir_ok(&lm.trial_buf.cars[ctx.int_len - 1], ctx.target)
+                && ground_seq_matches(ctx.orig_ground, &lm.trial_buf.cars[..ctx.int_len])
                 && ball_guard_ok(
-                    &scratch_buf.ball,
+                    &lm.trial_buf.ball,
                     ctx.orig_ball_end,
                     ctx.orig_ball_err,
                     ctx.bts,
@@ -1578,185 +2282,371 @@ fn refine_contact_analog(
                     ctx.a,
                     ctx.int_len,
                 )
-                && let Some(pr) = lm_residual(ctx, &scratch_buf.cars, &scratch_buf.ball, &params)
+                && lm_residual_into(
+                    ctx,
+                    &lm.trial_buf.cars,
+                    &lm.trial_buf.ball,
+                    &params,
+                    &mut lm.trial_r,
+                )
             {
-                let sq: f64 = pr.iter().map(|&v| f64::from(v) * f64::from(v)).sum();
+                let sq: f64 = lm
+                    .trial_r
+                    .iter()
+                    .map(|&v| f64::from(v) * f64::from(v))
+                    .sum();
                 if sq < cur_sq {
-                    seed_tape = probe;
-                    std::mem::swap(&mut cur_cs, &mut scratch_buf.cars);
-                    std::mem::swap(&mut cur_bs, &mut scratch_buf.ball);
-                    cur_r = pr;
+                    std::mem::swap(&mut lm.seed_tape, &mut lm.pert_tape);
+                    std::mem::swap(&mut lm.cur_buf, &mut lm.trial_buf);
+                    std::mem::swap(&mut lm.cur_r, &mut lm.trial_r);
                     cur_sq = sq;
                 }
             }
         }
     }
 
-    let mut lambda = 0.5f64;
-
-    let iters = if ctx.bts.is_empty() {
-        LM_ITERS
-    } else {
-        LM_ITERS + 2
-    };
-    for _ in 0..iters {
-        let cur_tape = apply_analog(
-            &seed_tape,
-            ctx.span_lo,
-            ctx.span_hi,
-            ctx.mode,
-            &params,
-            ctx.dim,
-            ctx.prev_jump0,
-        );
-        let m = cur_r.len();
-        let mut jac = vec![[0.0f64; 6]; m];
-        for k in 0..ctx.dim {
-            // Try inward FD step; if base controls are saturated or in a dead flip half-space, flip sign.
-            let mut h = if params[k] > 0.5 {
-                -LM_FD_STEP
-            } else {
-                LM_FD_STEP
-            };
-            let mut tried_flip = false;
-            loop {
-                let mut p_pert = params;
-                p_pert[k] = (p_pert[k] + h).clamp(-2.0, 2.0);
-                let dh = p_pert[k] - params[k];
-                let tape_pert = apply_analog(
-                    &seed_tape,
-                    ctx.span_lo,
-                    ctx.span_hi,
-                    ctx.mode,
-                    &p_pert,
-                    ctx.dim,
-                    ctx.prev_jump0,
-                );
-                let mut col_sq = 0.0f64;
-                if dh.abs() >= 1e-4
-                    && controls_differ(&tape_pert, &cur_tape, ctx.span_lo, ctx.span_hi)
-                    && scratch.roll_snapshot_into(
-                        ctx.snap,
-                        ctx.roll_steps,
-                        ctx.p,
-                        None,
-                        Some(&tape_pert),
-                        &mut scratch_buf,
-                    )
-                    && let Some(pr) =
-                        lm_residual(ctx, &scratch_buf.cars, &scratch_buf.ball, &p_pert)
-                {
-                    let phys_rows = m.saturating_sub(ctx.dim);
-                    for row in 0..m {
-                        let g = f64::from(pr[row] - cur_r[row]) / f64::from(dh);
-                        jac[row][k] = g;
-                        if row < phys_rows {
-                            col_sq += g * g;
-                        }
-                    }
-                }
-                if col_sq > 1e-8 || tried_flip {
-                    break;
-                }
-                tried_flip = true;
-                h = -h;
-            }
-        }
-        let mut jt_j = [[0.0f64; 6]; 6];
-        let mut jt_r = [0.0f64; 6];
-        for row in 0..m {
-            let rv = f64::from(cur_r[row]);
-            for i in 0..ctx.dim {
-                let ji = jac[row][i];
-                jt_r[i] -= ji * rv;
-                for j in 0..ctx.dim {
-                    jt_j[i][j] += ji * jac[row][j];
-                }
-            }
-        }
-        for i in 0..ctx.dim {
-            jt_j[i][i] += lambda * jt_j[i][i].max(1.0);
-        }
-        let Some(step) = solve_small(jt_j, jt_r, ctx.dim) else {
-            lambda *= 4.0;
-            continue;
-        };
-        let mut cand = params;
-        let mut step_sq = 0.0f64;
-        for i in 0..ctx.dim {
-            let delta = (step[i] as f32).clamp(-0.6, 0.6);
-            cand[i] = (cand[i] + delta).clamp(-2.0, 2.0);
-            step_sq += f64::from(delta) * f64::from(delta);
-        }
-        if step_sq < 1e-6 {
-            break;
-        }
-        let cand_tape = apply_analog(
-            &seed_tape,
-            ctx.span_lo,
-            ctx.span_hi,
-            ctx.mode,
-            &cand,
-            ctx.dim,
-            ctx.prev_jump0,
-        );
-        if !scratch.roll_snapshot_into(
-            ctx.snap,
-            ctx.roll_steps,
-            ctx.p,
-            None,
-            Some(&cand_tape),
-            &mut scratch_buf,
-        ) {
-            lambda *= 4.0;
-            continue;
-        }
-        if flags(&scratch_buf.cars[ctx.int_len - 1]) != ctx.end_flags
-            || !flip_dir_ok(&scratch_buf.cars[ctx.int_len - 1], ctx.target)
-            || !ground_seq_matches(ctx.orig_ground, &scratch_buf.cars[..ctx.int_len])
-            || !ball_guard_ok(
-                &scratch_buf.ball,
-                ctx.orig_ball_end,
-                ctx.orig_ball_err,
-                ctx.bts,
-                ctx.frames,
-                ctx.a,
-                ctx.int_len,
-            )
-        {
-            lambda *= 4.0;
-            continue;
-        }
-        let Some(cr) = lm_residual(ctx, &scratch_buf.cars, &scratch_buf.ball, &cand) else {
-            lambda *= 4.0;
-            continue;
-        };
-        let cand_sq: f64 = cr.iter().map(|&v| f64::from(v) * f64::from(v)).sum();
-        if cand_sq < cur_sq {
-            params = cand;
-            std::mem::swap(&mut cur_cs, &mut scratch_buf.cars);
-            std::mem::swap(&mut cur_bs, &mut scratch_buf.ball);
-            cur_r = cr;
-            cur_sq = cand_sq;
-            lambda = (lambda * 0.4).max(1e-3);
-            if step_sq < 1e-4 {
-                break;
-            }
-        } else {
-            lambda = (lambda * 4.0).min(1e4);
-        }
-    }
-
-    let final_tape = apply_analog(
-        &seed_tape,
+    apply_analog_into(
+        &lm.seed_tape,
         ctx.span_lo,
         ctx.span_hi,
         ctx.mode,
         &params,
         ctx.dim,
         ctx.prev_jump0,
+        &mut lm.cur_tape,
     );
-    let end = &cur_cs[ctx.int_len - 1];
+
+    let mut lambda = 0.5f64;
+    let iters = if ctx.bts.is_empty() {
+        LM_ITERS
+    } else {
+        LM_ITERS + 2
+    };
+    let max_broyden_refreshes = if ctx.bts.is_empty() { 1 } else { 2 };
+    let mut jac_valid = false;
+    let mut jac_is_broyden = false;
+    let mut broyden_refreshes = 0usize;
+    let mut zero_phys_mask = 0u8;
+
+    if cur_sq >= LM_TINY_SQ_STOP {
+        for iter in 0..iters {
+            let m = lm.cur_r.len();
+            let phys_rows = m.saturating_sub(ctx.dim);
+            if !jac_valid {
+                scratch.sync_exact_cache(
+                    ctx.snap,
+                    ctx.roll_steps,
+                    ctx.int_len,
+                    ctx.p,
+                    &lm.cur_tape,
+                );
+                lm.jac.resize(m, [0.0f64; 6]);
+                // 0 = lazy uninitialized, 1 = `step_tick_probe()` ready, 2 = exact `step_tick()` fallback.
+                let mut probe_mode: u8 = if ctx.dim >= 2 { 0 } else { 2 };
+                zero_phys_mask = 0;
+                for k in 0..ctx.dim {
+                    for row in 0..m {
+                        lm.jac[row][k] = 0.0;
+                    }
+                    // Try inward FD step; if base controls are saturated or in a dead flip half-space, flip sign.
+                    let mut h = if params[k] > 0.5 {
+                        -LM_FD_STEP
+                    } else {
+                        LM_FD_STEP
+                    };
+                    let mut tried_flip = false;
+                    let col_sq = loop {
+                        let mut p_pert = params;
+                        p_pert[k] = (p_pert[k] + h).clamp(-2.0, 2.0);
+                        let dh = p_pert[k] - params[k];
+                        apply_analog_into(
+                            &lm.seed_tape,
+                            ctx.span_lo,
+                            ctx.span_hi,
+                            ctx.mode,
+                            &p_pert,
+                            ctx.dim,
+                            ctx.prev_jump0,
+                            &mut lm.pert_tape,
+                        );
+                        let mut col_sq = 0.0f64;
+                        if dh.abs() >= 1e-4
+                            && controls_differ(
+                                &lm.pert_tape,
+                                &lm.cur_tape,
+                                ctx.span_lo,
+                                ctx.span_hi,
+                            )
+                        {
+                            if probe_mode == 0 {
+                                if k + 1 >= ctx.dim {
+                                    probe_mode = 2;
+                                } else {
+                                    scratch.build_probe_cache(ctx.snap, ctx.span_lo, ctx.span_hi);
+                                    if lm_residual_into(
+                                        ctx,
+                                        &scratch.probe_cache.cars,
+                                        &scratch.probe_cache.ball,
+                                        &params,
+                                        &mut lm.probe_base_r,
+                                    ) && lm.probe_base_r.len() == m
+                                    {
+                                        probe_mode = 1;
+                                    } else {
+                                        probe_mode = 2;
+                                    }
+                                }
+                            }
+                            let rolled = if probe_mode == 1 {
+                                scratch.roll_probe_cached(
+                                    ctx.snap,
+                                    ctx.roll_steps,
+                                    ctx.p,
+                                    &lm.pert_tape,
+                                    &mut lm.trial_buf,
+                                )
+                            } else {
+                                scratch.roll_exact_cached(
+                                    ctx.snap,
+                                    ctx.roll_steps,
+                                    ctx.p,
+                                    &lm.pert_tape,
+                                    &mut lm.trial_buf,
+                                )
+                            };
+                            if rolled
+                                && lm_residual_into(
+                                    ctx,
+                                    &lm.trial_buf.cars,
+                                    &lm.trial_buf.ball,
+                                    &p_pert,
+                                    &mut lm.trial_r,
+                                )
+                            {
+                                let base_r: &[f32] = if probe_mode == 1 {
+                                    &lm.probe_base_r
+                                } else {
+                                    &lm.cur_r
+                                };
+                                for row in 0..m {
+                                    let g =
+                                        f64::from(lm.trial_r[row] - base_r[row]) / f64::from(dh);
+                                    lm.jac[row][k] = g;
+                                    if row < phys_rows {
+                                        col_sq += g * g;
+                                    }
+                                }
+                            }
+                        }
+                        if col_sq > 1e-8 || tried_flip {
+                            break col_sq;
+                        }
+                        tried_flip = true;
+                        h = -h;
+                    };
+                    if col_sq <= 1e-8 {
+                        zero_phys_mask |= 1u8 << k;
+                    }
+                }
+                jac_valid = true;
+                jac_is_broyden = false;
+            }
+            let mut jt_j = [[0.0f64; 6]; 6];
+            let mut jt_r = [0.0f64; 6];
+            for row in 0..m {
+                let rv = f64::from(lm.cur_r[row]);
+                for i in 0..ctx.dim {
+                    let ji = lm.jac[row][i];
+                    jt_r[i] -= ji * rv;
+                    for j in 0..ctx.dim {
+                        jt_j[i][j] += ji * lm.jac[row][j];
+                    }
+                }
+            }
+            for i in 0..ctx.dim {
+                jt_j[i][i] += lambda * jt_j[i][i].max(1.0);
+            }
+            let Some(step) = solve_small(jt_j, jt_r, ctx.dim) else {
+                if jac_is_broyden && broyden_refreshes < max_broyden_refreshes {
+                    jac_valid = false;
+                    jac_is_broyden = false;
+                    broyden_refreshes += 1;
+                    continue;
+                }
+                if jac_is_broyden {
+                    jac_valid = false;
+                    jac_is_broyden = false;
+                }
+                lambda *= 4.0;
+                if lambda > 1e4 {
+                    break;
+                }
+                continue;
+            };
+            let mut cand = params;
+            let mut step_sq = 0.0f64;
+            for i in 0..ctx.dim {
+                let delta = (step[i] as f32).clamp(-0.6, 0.6);
+                cand[i] = (cand[i] + delta).clamp(-2.0, 2.0);
+                step_sq += f64::from(delta) * f64::from(delta);
+            }
+            if step_sq < 1e-6 {
+                if jac_is_broyden && broyden_refreshes < max_broyden_refreshes {
+                    jac_valid = false;
+                    jac_is_broyden = false;
+                    broyden_refreshes += 1;
+                    continue;
+                }
+                break;
+            }
+            apply_analog_into(
+                &lm.seed_tape,
+                ctx.span_lo,
+                ctx.span_hi,
+                ctx.mode,
+                &cand,
+                ctx.dim,
+                ctx.prev_jump0,
+                &mut lm.cand_tape,
+            );
+            let trial_ok = scratch.roll_exact_cached(
+                ctx.snap,
+                ctx.roll_steps,
+                ctx.p,
+                &lm.cand_tape,
+                &mut lm.trial_buf,
+            ) && flags(&lm.trial_buf.cars[ctx.int_len - 1]) == ctx.end_flags
+                && flip_dir_ok(&lm.trial_buf.cars[ctx.int_len - 1], ctx.target)
+                && ground_seq_matches(ctx.orig_ground, &lm.trial_buf.cars[..ctx.int_len])
+                && ball_guard_ok(
+                    &lm.trial_buf.ball,
+                    ctx.orig_ball_end,
+                    ctx.orig_ball_err,
+                    ctx.bts,
+                    ctx.frames,
+                    ctx.a,
+                    ctx.int_len,
+                )
+                && lm_residual_into(
+                    ctx,
+                    &lm.trial_buf.cars,
+                    &lm.trial_buf.ball,
+                    &cand,
+                    &mut lm.trial_r,
+                );
+            let cand_sq: f64 = if trial_ok {
+                lm.trial_r
+                    .iter()
+                    .map(|&v| f64::from(v) * f64::from(v))
+                    .sum()
+            } else {
+                f64::INFINITY
+            };
+            if cand_sq < cur_sq {
+                let actual_red = cur_sq - cand_sq;
+                let rel_gain = actual_red / cur_sq.max(1e-12);
+                let refresh_broyden_tiny = jac_is_broyden
+                    && !ctx.bts.is_empty()
+                    && rel_gain < LM_REL_GAIN_STOP
+                    && cand_sq >= LM_TINY_SQ_STOP
+                    && step_sq >= 1e-4
+                    && broyden_refreshes < max_broyden_refreshes
+                    && iter + 1 < iters;
+                let stop_after = step_sq < 1e-4
+                    || cand_sq < LM_TINY_SQ_STOP
+                    || (rel_gain < LM_REL_GAIN_STOP && !refresh_broyden_tiny);
+                if refresh_broyden_tiny {
+                    jac_valid = false;
+                    jac_is_broyden = false;
+                    broyden_refreshes += 1;
+                } else if iter + 1 < iters && !stop_after {
+                    let mut actual_step = [0.0f32; 6];
+                    for k in 0..ctx.dim {
+                        actual_step[k] = cand[k] - params[k];
+                    }
+                    let mut pred_red = 0.0f64;
+                    for row in 0..m {
+                        let rv = f64::from(lm.cur_r[row]);
+                        let mut js = 0.0f64;
+                        for k in 0..ctx.dim {
+                            js += lm.jac[row][k] * f64::from(actual_step[k]);
+                        }
+                        pred_red += rv * rv - (rv + js) * (rv + js);
+                    }
+                    let rho = if pred_red.is_finite() && pred_red > 1e-9 {
+                        actual_red / pred_red
+                    } else {
+                        0.0
+                    };
+                    if rho > 0.25
+                        && let Some(step_mask) = contact_broyden_step_mask(
+                            ctx,
+                            &lm.seed_tape,
+                            &lm.cur_tape,
+                            &lm.cand_tape,
+                            &params,
+                            &cand,
+                            zero_phys_mask,
+                            &mut lm.broyden_tape,
+                        )
+                        && contact_broyden_update_physics(
+                            &mut lm.jac,
+                            phys_rows,
+                            ctx.dim,
+                            &actual_step,
+                            step_mask,
+                            &lm.cur_r,
+                            &lm.trial_r,
+                            &mut lm.broyden_scales,
+                        )
+                    {
+                        jac_valid = true;
+                        jac_is_broyden = true;
+                    } else {
+                        jac_valid = false;
+                        jac_is_broyden = false;
+                    }
+                } else {
+                    jac_valid = false;
+                    jac_is_broyden = false;
+                }
+                params = cand;
+                std::mem::swap(&mut lm.cur_buf, &mut lm.trial_buf);
+                std::mem::swap(&mut lm.cur_r, &mut lm.trial_r);
+                std::mem::swap(&mut lm.cur_tape, &mut lm.cand_tape);
+                cur_sq = cand_sq;
+                lambda = (lambda * 0.4).max(1e-3);
+                if stop_after {
+                    break;
+                }
+            } else if jac_is_broyden && broyden_refreshes < max_broyden_refreshes {
+                jac_valid = false;
+                jac_is_broyden = false;
+                broyden_refreshes += 1;
+            } else {
+                if jac_is_broyden {
+                    jac_valid = false;
+                    jac_is_broyden = false;
+                }
+                lambda *= 4.0;
+                if lambda > 1e4 {
+                    break;
+                }
+            }
+        }
+    }
+
+    apply_analog_into(
+        &lm.seed_tape,
+        ctx.span_lo,
+        ctx.span_hi,
+        ctx.mode,
+        &params,
+        ctx.dim,
+        ctx.prev_jump0,
+        &mut lm.cand_tape,
+    );
+    let end = &lm.cur_buf.cars[ctx.int_len - 1];
     let new_car = car_error(end, ctx.target);
     let new_lin = linear_error(end, ctx.target);
     let new_rot = ctx
@@ -1764,12 +2654,16 @@ fn refine_contact_analog(
         .map_or(0.0, |tr| rot_err_vec(end.phys.rot_mat, tr).length());
     let mut new_ball = 0.0f32;
     for &be in ctx.bts {
-        if be > ctx.a && be - ctx.a <= cur_bs.len() {
-            new_ball += ball_error(&cur_bs[be - ctx.a - 1], &ctx.frames[be].state.ball.body);
+        if be > ctx.a && be - ctx.a <= lm.cur_buf.ball.len() {
+            new_ball += ball_error(
+                &lm.cur_buf.ball[be - ctx.a - 1],
+                &ctx.frames[be].state.ball.body,
+            );
         }
     }
     let new_joint = new_car + new_ball;
-    let (sim_to, sim_la) = sim_ground_transitions(ctx.start_ground, &cur_cs[..ctx.int_len]);
+    let (sim_to, sim_la) =
+        sim_ground_transitions(ctx.start_ground, &lm.cur_buf.cars[..ctx.int_len]);
     let lin_slack = if ctx.bts.is_empty() { 0.05 } else { 0.20 };
     let rot_slack = if ctx.bts.is_empty() { 0.01 } else { 0.03 };
     if new_car.is_finite()
@@ -1780,9 +2674,9 @@ fn refine_contact_analog(
         && flags(end) == ctx.end_flags
         && flip_dir_ok(end, ctx.target)
         && (sim_to, sim_la) == ctx.orig_transitions
-        && ground_seq_matches(ctx.orig_ground, &cur_cs[..ctx.int_len])
+        && ground_seq_matches(ctx.orig_ground, &lm.cur_buf.cars[..ctx.int_len])
         && ball_guard_ok(
-            &cur_bs,
+            &lm.cur_buf.ball,
             ctx.orig_ball_end,
             ctx.orig_ball_err,
             ctx.bts,
@@ -1795,7 +2689,7 @@ fn refine_contact_analog(
         && new_rot <= ctx.orig_rot_rad + rot_slack
         && new_joint < cur_joint - LM_WORTH
     {
-        Some((final_tape, cur_cs, new_joint))
+        Some(new_joint)
     } else {
         None
     }
@@ -1812,6 +2706,26 @@ fn place_contact_controls(
     let mut changes_moved = 0;
     let mut analog_fitted = 0;
 
+    let mut snap = SceneSnapshot::default();
+    let mut bts: Vec<usize> = Vec::with_capacity(4);
+    let mut tape: Vec<Controls> = Vec::with_capacity(LONGEST + 8);
+    let mut tried_tape: Vec<Controls> = Vec::with_capacity(LONGEST + 8);
+    let mut best_tape: Vec<Controls> = Vec::with_capacity(LONGEST + 8);
+    let mut best_cs: Vec<CarState> = Vec::with_capacity(LONGEST + 8);
+    let mut base_buf = RollBuf {
+        cars: Vec::with_capacity(LONGEST + 8),
+        ball: Vec::with_capacity(LONGEST + 8),
+    };
+    let mut trial_buf = RollBuf {
+        cars: Vec::with_capacity(LONGEST + 8),
+        ball: Vec::with_capacity(LONGEST + 8),
+    };
+    let mut found_edges: Vec<(usize, Edge)> = Vec::with_capacity(8);
+    let mut places: Vec<usize> = Vec::with_capacity(8);
+    let mut step2_ground: Vec<bool> = Vec::with_capacity(LONGEST);
+    let mut orig_ground: Vec<bool> = Vec::with_capacity(LONGEST);
+    let mut lm_scratch = LmScratch::default();
+
     for p in 0..players {
         let updates = update_rows(frames, p);
         for pair in updates.windows(2) {
@@ -1825,7 +2739,7 @@ fn place_contact_controls(
             {
                 continue;
             }
-            let (_, bts) = ball_targets(frames, p, a, b);
+            let _ = ball_targets_into(frames, p, a, b, &mut bts);
             let max_end = bts.iter().copied().max().unwrap_or(b).max(b);
             if !scene_ok(frames, a, max_end, 0, players) {
                 continue;
@@ -1837,24 +2751,28 @@ fn place_contact_controls(
             let boost_ok = no_boost_pickup(frames, p, a, b);
             let orig_transitions =
                 orig_ground_transitions(frames, p, start.internals.is_on_ground, a, b);
-            let Some(snap) = scratch.snapshot(frames, a, roll_steps, p) else {
-                continue;
-            };
-            let mut tape: Vec<Controls> = (a..max_end)
-                .map(|r| car_at(frames, r, p).expect("scene_ok").controls)
-                .collect();
-            let Some((mut cs, bs)) = scratch.roll_snapshot(&snap, roll_steps, p, None, Some(&tape))
-            else {
-                continue;
-            };
-            let before_row = car_at(frames, b - 1, p).expect("scene_ok");
-            let consist_err =
-                (cs[int_len - 2].phys.pos - Vec3A::from(before_row.body.position)).length();
-            if consist_err >= CONSISTENT_POS || flags(&cs[int_len - 2]) != car_flags(before_row) {
+            if !fill_scene_snapshot(players, frames, a, roll_steps, p, &mut snap) {
                 continue;
             }
-            let end_flags = flags(&cs[int_len - 1]);
-            if end_flags != car_flags(&target) || !flip_dir_ok(&cs[int_len - 1], &target) {
+            tape.clear();
+            for r in a..max_end {
+                tape.push(car_at(frames, r, p).expect("scene_ok").controls);
+            }
+            if !scratch.seed_and_cache_exact(&snap, roll_steps, int_len, p, &tape, &mut base_buf) {
+                continue;
+            }
+            let before_row = car_at(frames, b - 1, p).expect("scene_ok");
+            let consist_err = (base_buf.cars[int_len - 2].phys.pos
+                - Vec3A::from(before_row.body.position))
+            .length();
+            if consist_err >= CONSISTENT_POS
+                || flags(&base_buf.cars[int_len - 2]) != car_flags(before_row)
+            {
+                continue;
+            }
+            let end_flags = flags(&base_buf.cars[int_len - 1]);
+            if end_flags != car_flags(&target) || !flip_dir_ok(&base_buf.cars[int_len - 1], &target)
+            {
                 continue;
             }
             let joint_cost = |cs: &[CarState], bs: &[BallState]| -> f32 {
@@ -1867,20 +2785,21 @@ fn place_contact_controls(
                 c
             };
             let target_rot = body_rot(&target.body);
-            let orig_car_err = car_error(&cs[int_len - 1], &target);
-            let orig_lin_err = linear_error(&cs[int_len - 1], &target);
+            let orig_car_err = car_error(&base_buf.cars[int_len - 1], &target);
+            let orig_lin_err = linear_error(&base_buf.cars[int_len - 1], &target);
             let orig_rot_rad = target_rot.map_or(0.0, |tr| {
-                rot_err_vec(cs[int_len - 1].phys.rot_mat, tr).length()
+                rot_err_vec(base_buf.cars[int_len - 1].phys.rot_mat, tr).length()
             });
             let mut orig_ball_err = 0.0f32;
             for &be in &bts {
-                if be > a && be - a <= bs.len() {
-                    orig_ball_err += ball_error(&bs[be - a - 1], &frames[be].state.ball.body);
+                if be > a && be - a <= base_buf.ball.len() {
+                    orig_ball_err +=
+                        ball_error(&base_buf.ball[be - a - 1], &frames[be].state.ball.body);
                 }
             }
-            let orig_ball_end = bs[int_len - 1];
-            let orig_boost_err = (cs[int_len - 1].boost - target.boost).abs();
-            let mut best_cost = joint_cost(&cs, &bs);
+            let orig_ball_end = base_buf.ball[int_len - 1];
+            let orig_boost_err = (base_buf.cars[int_len - 1].boost - target.boost).abs();
+            let mut best_cost = joint_cost(&base_buf.cars, &base_buf.ball);
             if !orig_car_err.is_finite()
                 || !orig_lin_err.is_finite()
                 || !orig_ball_err.is_finite()
@@ -1890,17 +2809,16 @@ fn place_contact_controls(
                 continue;
             }
             let mut modified = false;
-            let mut trial_buf = RollBuf {
-                cars: Vec::with_capacity(roll_steps),
-                ball: Vec::with_capacity(roll_steps),
-            };
 
             // 1. Jump/dodge edge timing inside [a, b].
-            let found_edges = edges(frames, p, a, b);
+            edges_into(frames, p, a, b, &mut found_edges);
             if !found_edges.is_empty() && best_cost >= PRESS_WORTH {
                 let before = car_at(frames, a - 1, p).expect("scene_ok").controls;
-                let mut places: Vec<usize> = found_edges.iter().map(|(r, _)| r - a).collect();
-                for (k, (_, edge)) in found_edges.iter().enumerate() {
+                places.clear();
+                for &(r, _) in &found_edges {
+                    places.push(r - a);
+                }
+                for (k, &(_, edge)) in found_edges.iter().enumerate() {
                     let at = places[k];
                     let lo = if k == 0 { 0 } else { places[k - 1] + 1 }
                         .max(at.saturating_sub(PRESS_REACH));
@@ -1910,26 +2828,29 @@ fn place_contact_controls(
                         places[k + 1]
                     }
                     .min(at + PRESS_REACH + 1);
-                    let mut best: Option<(usize, f32, Vec<Controls>, Vec<CarState>)> = None;
+                    let mut best_meta: Option<(usize, f32)> = None;
                     let mut threshold = best_cost - PRESS_WORTH;
                     for to in lo..hi {
                         if to == at {
                             continue;
                         }
-                        let mut tried = tape.clone();
-                        let sub = match edge {
-                            Edge::Air => {
-                                moved_air_press(&tape[..int_len], at, to, before, target.controls)
-                            }
-                            Edge::Jump => moved_jump_edge(&tape[..int_len], at, to),
-                        };
-                        tried[..int_len].copy_from_slice(&sub);
-                        if !scratch.roll_snapshot_into(
+                        match edge {
+                            Edge::Air => write_moved_air_press(
+                                &tape,
+                                int_len,
+                                at,
+                                to,
+                                before,
+                                target.controls,
+                                &mut tried_tape,
+                            ),
+                            Edge::Jump => write_moved_jump_edge(&tape, at, to, &mut tried_tape),
+                        }
+                        if !scratch.roll_exact_cached(
                             &snap,
                             roll_steps,
                             p,
-                            None,
-                            Some(&tried),
+                            &tried_tape,
                             &mut trial_buf,
                         ) {
                             continue;
@@ -1964,16 +2885,21 @@ fn place_contact_controls(
                         let cost = raw + UPDATE_PRICE * to.abs_diff(at) as f32;
                         if cost.is_finite() && cost < threshold {
                             threshold = cost;
-                            best = Some((to, raw, tried, trial_buf.cars.clone()));
+                            best_meta = Some((to, raw));
+                            best_tape.clear();
+                            best_tape.extend_from_slice(&tried_tape);
+                            best_cs.clear();
+                            best_cs.extend_from_slice(&trial_buf.cars);
                         }
                     }
-                    if let Some((to, raw_cost, tried, rcs)) = best {
+                    if let Some((to, raw_cost)) = best_meta {
                         places[k] = to;
-                        tape = tried;
-                        cs = rcs;
+                        std::mem::swap(&mut tape, &mut best_tape);
+                        std::mem::swap(&mut base_buf.cars, &mut best_cs);
                         best_cost = raw_cost;
                         modified = true;
                         presses_moved += 1;
+                        scratch.sync_exact_cache(&snap, roll_steps, int_len, p, &tape);
                     }
                 }
             }
@@ -1992,18 +2918,13 @@ fn place_contact_controls(
                     &[Channel::Steer, Channel::Throttle, Channel::Handbrake]
                 };
                 for _ in 0..CHANGE_MOVES {
-                    let step2_ground: Vec<bool> =
-                        cs[..int_len].iter().map(CarState::is_on_ground).collect();
-                    let mut best: Option<(f32, Vec<Controls>, Vec<CarState>)> = None;
-                    let mut try_candidate = |ch: Channel, tried: Vec<Controls>| {
-                        if !scratch.roll_snapshot_into(
-                            &snap,
-                            roll_steps,
-                            p,
-                            None,
-                            Some(&tried),
-                            &mut trial_buf,
-                        ) {
+                    step2_ground.clear();
+                    for s in &base_buf.cars[..int_len] {
+                        step2_ground.push(s.is_on_ground());
+                    }
+                    let mut best_cand_cost: Option<f32> = None;
+                    let mut try_candidate = |ch: Channel, tried: &[Controls]| {
+                        if !scratch.roll_exact_cached(&snap, roll_steps, p, tried, &mut trial_buf) {
                             return;
                         }
                         if flags(&trial_buf.cars[int_len - 1]) != end_flags
@@ -2042,9 +2963,13 @@ fn place_contact_controls(
                         let cost = joint_cost(&trial_buf.cars, &trial_buf.ball);
                         if cost.is_finite()
                             && cost < best_cost - CHANGE_WORTH
-                            && best.as_ref().is_none_or(|(other, _, _)| cost < *other)
+                            && best_cand_cost.is_none_or(|other| cost < other)
                         {
-                            best = Some((cost, tried, trial_buf.cars.clone()));
+                            best_cand_cost = Some(cost);
+                            best_tape.clear();
+                            best_tape.extend_from_slice(tried);
+                            best_cs.clear();
+                            best_cs.extend_from_slice(&trial_buf.cars);
                         }
                     };
                     for &ch in channels {
@@ -2063,21 +2988,22 @@ fn place_contact_controls(
                                 if to == at {
                                     continue;
                                 }
-                                let mut tried = tape.clone();
+                                tried_tape.clear();
+                                tried_tape.extend_from_slice(&tape);
                                 let (range, src) = if to > at {
                                     (at..to, tape[at - 1])
                                 } else {
                                     (to..at, tape[at])
                                 };
                                 for r in range {
-                                    ch.copy_from(&mut tried[r], &src);
+                                    ch.copy_from(&mut tried_tape[r], &src);
                                 }
-                                try_candidate(ch, tried);
+                                try_candidate(ch, &tried_tape);
                             }
                         }
                     }
                     if boost_ok {
-                        let diff = cs[int_len - 1].boost - target.boost;
+                        let diff = base_buf.cars[int_len - 1].boost - target.boost;
                         let want_on = diff > 0.25 && tape[..int_len].iter().all(|c| !c.boost);
                         let want_off = diff < -0.25 && tape[..int_len].iter().all(|c| c.boost);
                         if want_on || want_off {
@@ -2091,24 +3017,26 @@ fn place_contact_controls(
                                     && pos + width == int_len
                                     && width < 12;
                                 if !risky_tail {
-                                    let mut tried = tape.clone();
-                                    for slot in &mut tried[pos..pos + width] {
+                                    tried_tape.clear();
+                                    tried_tape.extend_from_slice(&tape);
+                                    for slot in &mut tried_tape[pos..pos + width] {
                                         slot.boost = want_on;
                                     }
-                                    try_candidate(Channel::Boost, tried);
+                                    try_candidate(Channel::Boost, &tried_tape);
                                 }
                                 pos += step;
                             }
                         }
                     }
-                    let Some((cost, tried, rcs)) = best else {
+                    let Some(cost) = best_cand_cost else {
                         break;
                     };
-                    tape = tried;
-                    cs = rcs;
+                    std::mem::swap(&mut tape, &mut best_tape);
+                    std::mem::swap(&mut base_buf.cars, &mut best_cs);
                     best_cost = cost;
                     modified = true;
                     changes_moved += 1;
+                    scratch.sync_exact_cache(&snap, roll_steps, int_len, p, &tape);
                 }
             }
 
@@ -2125,13 +3053,16 @@ fn place_contact_controls(
                                   cancel_rel_y: f32,
                                   tape: &mut Vec<Controls>,
                                   cs: &mut Vec<CarState>,
-                                  best_cost: &mut f32| {
+                                  best_cost: &mut f32,
+                                  sync_after: bool| {
                     let span = span_hi.saturating_sub(span_lo);
                     if span < 2 || *best_cost < LM_TRIGGER {
                         return;
                     }
-                    let orig_ground: Vec<bool> =
-                        cs[..int_len].iter().map(CarState::is_on_ground).collect();
+                    orig_ground.clear();
+                    for s in &cs[..int_len] {
+                        orig_ground.push(s.is_on_ground());
+                    }
                     let (dim, prior_w) = match mode {
                         AnalogMode::Ground => (if span >= 4 { 4 } else { 2 }, LM_GROUND_PRIOR),
                         AnalogMode::Air => (if span >= 6 { 6 } else { 3 }, LM_AIR_PRIOR),
@@ -2164,14 +3095,17 @@ fn place_contact_controls(
                         orig_rot_rad,
                         orig_ball_err,
                     };
-                    if let Some((lm_tape, lm_cs, lm_joint)) =
-                        refine_contact_analog(scratch, &ctx, tape, *best_cost)
+                    if let Some(lm_joint) =
+                        refine_contact_analog(scratch, &ctx, tape, *best_cost, &mut lm_scratch)
                     {
-                        *tape = lm_tape;
-                        *cs = lm_cs;
+                        std::mem::swap(tape, &mut lm_scratch.cand_tape);
+                        std::mem::swap(cs, &mut lm_scratch.cur_buf.cars);
                         *best_cost = lm_joint;
                         modified = true;
                         analog_fitted += 1;
+                        if sync_after {
+                            scratch.sync_exact_cache(&snap, roll_steps, int_len, p, tape);
+                        }
                     }
                 };
 
@@ -2203,11 +3137,12 @@ fn place_contact_controls(
                         int_len,
                         0.0,
                         &mut tape,
-                        &mut cs,
+                        &mut base_buf.cars,
                         &mut best_cost,
+                        false,
                     );
                 } else if !start.internals.is_on_ground && !target.internals.is_on_ground {
-                    let (cl, cy) = cancel_span(&cs, 0, int_len);
+                    let (cl, cy) = cancel_span(&base_buf.cars, 0, int_len);
                     run_lm(
                         AnalogMode::Air,
                         0,
@@ -2215,15 +3150,16 @@ fn place_contact_controls(
                         cl,
                         cy,
                         &mut tape,
-                        &mut cs,
+                        &mut base_buf.cars,
                         &mut best_cost,
+                        false,
                     );
                 } else if !start.internals.is_on_ground && target.internals.is_on_ground {
-                    let air_end = cs[..int_len]
+                    let air_end = base_buf.cars[..int_len]
                         .iter()
                         .take_while(|s| !s.is_on_ground())
                         .count();
-                    let (cl, cy) = cancel_span(&cs, 0, air_end);
+                    let (cl, cy) = cancel_span(&base_buf.cars, 0, air_end);
                     run_lm(
                         AnalogMode::Air,
                         0,
@@ -2231,12 +3167,13 @@ fn place_contact_controls(
                         cl,
                         cy,
                         &mut tape,
-                        &mut cs,
+                        &mut base_buf.cars,
                         &mut best_cost,
+                        false,
                     );
                 } else if start.internals.is_on_ground && !target.internals.is_on_ground {
                     if !start.internals.is_jumping {
-                        let gnd_end = cs[..int_len]
+                        let gnd_end = base_buf.cars[..int_len]
                             .iter()
                             .take_while(|s| s.is_on_ground())
                             .count();
@@ -2247,15 +3184,16 @@ fn place_contact_controls(
                             gnd_end,
                             0.0,
                             &mut tape,
-                            &mut cs,
+                            &mut base_buf.cars,
                             &mut best_cost,
+                            true,
                         );
                     }
-                    let air_start = cs[..int_len]
+                    let air_start = base_buf.cars[..int_len]
                         .iter()
                         .position(|s| !s.is_on_ground())
                         .unwrap_or(int_len);
-                    let (cl, cy) = cancel_span(&cs, air_start, int_len);
+                    let (cl, cy) = cancel_span(&base_buf.cars, air_start, int_len);
                     run_lm(
                         AnalogMode::Air,
                         air_start,
@@ -2263,8 +3201,9 @@ fn place_contact_controls(
                         cl,
                         cy,
                         &mut tape,
-                        &mut cs,
+                        &mut base_buf.cars,
                         &mut best_cost,
+                        false,
                     );
                 }
             }
@@ -2280,7 +3219,7 @@ fn place_contact_controls(
                     car.previous_controls = *controls;
                 }
             }
-            for (step, state) in cs.iter().enumerate().take(int_len) {
+            for (step, state) in base_buf.cars.iter().enumerate().take(int_len) {
                 let new = crate::convert::car(state);
                 let Some(Some(car)) = frames[a + step + 1].state.cars.get_mut(p) else {
                     continue;
@@ -2442,5 +3381,160 @@ mod tests {
 
         state.phys.ang_vel = Vec3A::new(0.0, 2.0, 0.0);
         assert!((ball_error(&state, &target) - 2.0 * BALL_ANG_WEIGHT).abs() < 1e-5);
+    }
+
+    #[test]
+    fn contact_prefix_resume_matches_full_rollout_bit_exact() {
+        let mut cfg = ArenaConfig::new(GameMode::TheVoid);
+        cfg.mutators.demo_mode = DemoMode::Disabled;
+        cfg.mutators.boost_pads_enabled = false;
+        let mut arena = Arena::new_with_config(cfg);
+        for _ in 0..restore::EXTRA_HIT_WARMUP_TICKS {
+            arena.step_tick();
+        }
+        arena.add_car(rocketsim::Team::Blue, Hitbox::Octane.config());
+        arena.add_car(rocketsim::Team::Orange, Hitbox::Dominus.config());
+        let mut scratch = SceneScratch {
+            arena,
+            hitboxes: vec![Hitbox::Octane, Hitbox::Dominus],
+            teams: vec![Team::Blue, Team::Orange],
+            subsets: HashMap::new(),
+            players: 2,
+            tick: restore::EXTRA_HIT_WARMUP_TICKS,
+            exact_cache: ContactPrefixCache::default(),
+            probe_cache: ContactPrefixCache::default(),
+            tmp_snap: SceneSnapshot::default(),
+        };
+        let steps = 24usize;
+        let int_len = 16usize;
+        let mut c0 = CarState::DEFAULT;
+        c0.phys.pos = Vec3A::new(-180.0, 0.0, 300.0);
+        c0.phys.vel = Vec3A::new(1100.0, 0.0, 40.0);
+        c0.phys.rot_mat = Mat3A::IDENTITY;
+        c0.boost = 80.0;
+        let mut c1 = CarState::DEFAULT;
+        c1.phys.pos = Vec3A::new(260.0, 25.0, 300.0);
+        c1.phys.vel = Vec3A::new(-1050.0, -20.0, 40.0);
+        c1.phys.rot_mat = Mat3A::from_rotation_z(std::f32::consts::PI);
+        c1.boost = 60.0;
+        let mut ball = BallState::default();
+        ball.phys.pos = Vec3A::new(0.0, 0.0, 300.0);
+        ball.phys.vel = Vec3A::new(0.0, 30.0, 50.0);
+
+        let base_tape = vec![
+            Controls {
+                pitch: -0.1,
+                yaw: 0.15,
+                boost: true,
+                ..Controls::default()
+            };
+            steps
+        ];
+        let other_ctl = rocketsim::CarControls {
+            pitch: 0.1,
+            yaw: -0.15,
+            boost: true,
+            ..rocketsim::CarControls::default()
+        };
+        let mut controls = Vec::with_capacity(steps * 2);
+        for c in &base_tape {
+            controls.push(restore::controls(c));
+            controls.push(other_ctl);
+        }
+        let snap = SceneSnapshot {
+            cars: vec![c0, c1],
+            extra_hit_deltas: vec![None, None],
+            sim_tick: 400,
+            ball,
+            controls,
+            steps,
+            active_mask: 0b11,
+        };
+        let mut base_buf = RollBuf::default();
+        assert!(scratch.seed_and_cache_exact(&snap, steps, int_len, 0, &base_tape, &mut base_buf));
+        assert!(
+            (base_buf.ball[steps - 1].phys.vel - ball.phys.vel).length() > 100.0,
+            "expected multi-car + ball collision"
+        );
+        let mut cached = RollBuf::default();
+        let mut fresh = RollBuf::default();
+        for diff_at in [0usize, 1, 5, 11, int_len - 1, steps] {
+            let mut cand = base_tape.clone();
+            for row in cand.iter_mut().take(int_len).skip(diff_at) {
+                row.yaw = -0.3;
+                row.roll = 0.2;
+            }
+            assert!(scratch.roll_exact_cached(&snap, steps, 0, &cand, &mut cached));
+            assert!(scratch.roll_snapshot_into(&snap, steps, 0, None, Some(&cand), &mut fresh));
+            for k in 0..steps {
+                assert_eq!(
+                    cached.cars[k].phys.pos.to_array().map(f32::to_bits),
+                    fresh.cars[k].phys.pos.to_array().map(f32::to_bits),
+                    "diff={diff_at} car[{k}].pos"
+                );
+                assert_eq!(
+                    cached.cars[k].phys.vel.to_array().map(f32::to_bits),
+                    fresh.cars[k].phys.vel.to_array().map(f32::to_bits),
+                    "diff={diff_at} car[{k}].vel"
+                );
+                assert_eq!(
+                    cached.cars[k].last_extra_hit_tick, fresh.cars[k].last_extra_hit_tick,
+                    "diff={diff_at} car[{k}].last_extra_hit_tick"
+                );
+                assert_eq!(
+                    cached.ball[k].phys.pos.to_array().map(f32::to_bits),
+                    fresh.ball[k].phys.pos.to_array().map(f32::to_bits),
+                    "diff={diff_at} ball[{k}].pos"
+                );
+                assert_eq!(
+                    cached.ball[k].phys.vel.to_array().map(f32::to_bits),
+                    fresh.ball[k].phys.vel.to_array().map(f32::to_bits),
+                    "diff={diff_at} ball[{k}].vel"
+                );
+            }
+        }
+        // Verify `sync_exact_cache` and `build_probe_cache` + `roll_probe_cached` mid-span resume.
+        let mut updated = base_tape;
+        for row in &mut updated[6..12] {
+            row.pitch = 0.35;
+        }
+        scratch.sync_exact_cache(&snap, steps, int_len, 0, &updated);
+        scratch.build_probe_cache(&snap, 4, int_len);
+        let mut pert = updated;
+        for row in &mut pert[10..int_len] {
+            row.roll = -0.25;
+        }
+        assert!(scratch.roll_probe_cached(&snap, steps, 0, &pert, &mut cached));
+        let snap4 = scratch.exact_cache.snaps[4].clone();
+        scratch.arena.restore_snapshot(&snap4);
+        for step in 4..steps {
+            scratch
+                .arena
+                .set_car_controls(0, restore::controls(&pert[step]));
+            scratch.arena.set_car_controls(1, other_ctl);
+            scratch.arena.step_tick_probe();
+            assert_eq!(
+                cached.cars[step].phys.pos.to_array().map(f32::to_bits),
+                scratch
+                    .arena
+                    .get_car_state(0)
+                    .phys
+                    .pos
+                    .to_array()
+                    .map(f32::to_bits),
+                "probe car[{step}].pos"
+            );
+            assert_eq!(
+                cached.ball[step].phys.vel.to_array().map(f32::to_bits),
+                scratch
+                    .arena
+                    .get_ball_state()
+                    .phys
+                    .vel
+                    .to_array()
+                    .map(f32::to_bits),
+                "probe ball[{step}].vel"
+            );
+        }
     }
 }

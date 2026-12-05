@@ -888,7 +888,7 @@ pub(crate) fn car(c: &CarState) -> Car {
 
 /// Rounds of the press pass and the update pass (`refine`). After the first, a pass searches only where rows
 /// changed, so the later rounds are cheap.
-const REFINE_ROUNDS: usize = 5;
+const REFINE_ROUNDS: usize = 3;
 
 /// The `state` group: the simulation's state, each player's car status.
 fn state(simulated: &SimulatedFrame) -> State {

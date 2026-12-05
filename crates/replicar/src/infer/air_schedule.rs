@@ -5,13 +5,15 @@ use std::collections::HashMap;
 
 use glam::{Mat3A, Vec3A};
 use replicar_format::{FrameIndex, PlayerIndex};
-use rocketsim::{Arena, BallState, CarBodyConfig, CarControls, CarState};
+use rocketsim::{Arena, BallState, CarBodyConfig, CarControls, CarState, GameMode};
 
 use super::PressInFlight;
 use super::fits::{prepare_ball_mode, seed_car};
 use crate::air::{self, AirControls};
 use crate::decode::{CarLife, GameState, NetworkCar, NetworkFrame};
 use crate::fast_air::{FreeAirCar, in_free_air_oriented};
+use crate::fast_mesh::{FastMeshCar, SoccarStaticWorld, soccar_static_world};
+use crate::fast_plane::{FastPlaneCar, FastPlaneConfig, select_plane_for_pos};
 use crate::hitbox::Hitbox;
 use crate::update_ticks::{UpdateTicks, Withheld, quaternion};
 
@@ -22,6 +24,11 @@ const ROTATION_TOLERANCE_DEGREES: f32 = 3.0;
 const ANGULAR_VELOCITY_TOLERANCE: f32 = 0.5;
 /// The end update is looked for this many frames ahead.
 const MAX_FRAMES_AHEAD: usize = 24;
+/// Maximum segment count across the 2..=90 tick span (`90.div_ceil(4) = 23`).
+const MAX_SEGMENTS: usize = 24;
+/// Segment cap on the stepped flip BVP (leaves all spans `<= 32` ticks untouched while capping
+/// sparse 33..=90 tick spans at 24 DOF for 6 end constraints).
+const MAX_FLIP_SEGMENTS: u32 = 8;
 /// Span solve refinements for the prior.
 const SPAN_REFINEMENTS: usize = 1;
 /// Shifts of a flip's start tried on the flip path, in order: beyond three ticks they are rare and cost 20% of a
@@ -29,6 +36,13 @@ const SPAN_REFINEMENTS: usize = 1;
 const FLIP_START_SHIFTS: [i32; 7] = [0, -1, 1, -2, 2, -3, 3];
 /// RocketSim's maximum angular speed of a car (rad/s), applied to a flipping car's end state.
 const MAX_ANGULAR_SPEED: f32 = 5.5;
+/// Normalized residual slack allowing tiny quantization bumps before pruning worse flip-start directions.
+const SHIFT_PRUNE_SLACK: f32 = 0.15;
+/// Normalized residual floor above which `±2, ±3` shifts are skipped when neither `-1` nor `+1` drops error by 10%.
+const SHIFT_BAILOUT_ERR: f32 = 15.0;
+/// Free-flight single-segment residual thresholds before running the optional 2-segment retry on 2..=4 tick spans.
+const FREE_RETRY_ROT_DEGREES: f32 = 0.50;
+const FREE_RETRY_OMEGA: f32 = 0.08;
 
 /// A car's air controls tick by tick until `end_tick`: (first sim tick, controls), in order.
 #[derive(Debug, Clone, PartialEq)]
@@ -52,6 +66,28 @@ pub struct AirScheduleQuery<'q> {
     pub hitbox: Hitbox,
     /// The current sim tick.
     pub now: u64,
+}
+
+#[derive(Clone, Copy)]
+struct FlipFastCtx<'a> {
+    cfg: &'a FastPlaneConfig,
+    world: Option<&'a SoccarStaticWorld>,
+}
+
+#[inline]
+fn is_soccar_fast_arena(scratch: &Arena) -> bool {
+    scratch.game_mode() == GameMode::Soccar
+        && scratch.num_cars() == 1
+        && !scratch.mutator_config().boost_pads_enabled
+}
+
+#[inline]
+fn clamp_omega(mut omega: Vec3A) -> Vec3A {
+    let speed = omega.length();
+    if speed > MAX_ANGULAR_SPEED {
+        omega *= MAX_ANGULAR_SPEED / speed;
+    }
+    omega
 }
 
 /// A car's position, rotation, angular velocity, and optional linear velocity updated at `frame`.
@@ -80,11 +116,12 @@ fn rotation_at(car: &NetworkCar, frame: usize) -> Option<(Mat3A, Vec3A, Vec3A, O
 
 /// The air schedule from the car's update at `query.index` to its next update with a rotation and angular
 /// velocity, with the shift of a flip's start the solution chose. A car in free flight uses the analytic
-/// model; a flipping car or one with a pending press (`press`) uses RocketSim itself in `scratch` (refused
-/// without one), trying shifts of the flip's start: the first that reaches the end state, else the closest.
-/// Refused on the ground, below `MIN_Z`, for a span across a dodge (other than the pending press), a frame out
-/// of play or a withheld frame, for a span outside 2-90 ticks, and when the solution does not reach the end
-/// state (a contact, a wall, an unseen flip).
+/// model; a flipping car or one with a pending press (`press`) uses pure-Rust [`FreeAirCar`] /
+/// [`FastPlaneCar`] / [`FastMeshCar`] with `scratch` fallback (refused without `scratch`), trying shifts
+/// of the flip's start outward with directional pruning: the first that reaches the end state, else the
+/// closest. Refused on the ground, below `MIN_Z`, for a span across a dodge (other than the pending
+/// press), a frame out of play or a withheld frame, for a span outside 2-90 ticks, and when the solution
+/// does not reach the end state (a contact, a wall, an unseen flip).
 pub(super) fn plan(
     frames: &[NetworkFrame],
     ticks: &UpdateTicks,
@@ -190,17 +227,20 @@ pub(super) fn plan(
     let deferred_press =
         !state.is_flipping && press.is_some_and(|p| p.start_tick > now + u64::from(total));
     if deferred_press {
-        let (segments, solved, rot_error, omega_error) =
+        let (seg_buf, seg_len, solved, rot_error, omega_error) =
             solve_free_flight(rot_a, omega_a, rot_b, omega_b, total, lock, tolerance);
         if rot_error <= tolerance && omega_error <= ANGULAR_VELOCITY_TOLERANCE {
-            return Some((build_schedule(player, now, total, &segments, &solved), 0));
+            return Some((
+                build_schedule(player, now, total, &seg_buf[..seg_len], &solved),
+                0,
+            ));
         }
         if press.is_some_and(|p| p.start_tick > now + u64::from(total) + 3) {
             return None;
         }
     }
 
-    let (segments, solved, rot_error, omega_error, shift) = match scratch {
+    let (seg_buf, seg_len, solved, rot_error, omega_error, shift) = match scratch {
         Some((soccar_scratch, soccar_parked)) if state.is_flipping || press.is_some() => {
             // Finite-difference step crossing ~5 asymmetric-int8 quantization steps in RocketSim.
             const FLIP_DIFF: f32 = 0.04;
@@ -209,9 +249,16 @@ pub(super) fn plan(
             let base_throttle = state.controls.throttle;
             prepare_ball_mode(soccar_scratch, soccar_parked, None);
             let parked: Option<BallState> = None;
+            let fast_cfg = FastPlaneConfig::for_config(hitbox_config);
+            let fast_ctx = is_soccar_fast_arena(soccar_scratch).then(|| FlipFastCtx {
+                cfg: &fast_cfg,
+                world: soccar_static_world(),
+            });
             // Segments of about four ticks; at least two so 6 DOF can satisfy 6 end conditions.
-            let parts = total.div_ceil(4).max(2);
-            let segments = split_segments(total, parts);
+            let parts = total.div_ceil(4).clamp(2, MAX_FLIP_SEGMENTS);
+            let mut seg_buf = [0u32; MAX_SEGMENTS];
+            let seg_len = split_segments_into(total, parts, &mut seg_buf);
+            let segments = &seg_buf[..seg_len];
             let constant = (!state.is_flipping)
                 .then(|| air::solve_span(rot_a, omega_a, omega_b, total, SPAN_REFINEMENTS));
             let boost_steady = end_boost_fresh.is_none_or(|b| b <= state.boost + 1.0);
@@ -225,13 +272,16 @@ pub(super) fn plan(
             } else {
                 None
             };
-            let mut shift_order: Vec<i32> = Vec::with_capacity(8);
+            let mut shift_order = [0i32; 8];
+            let mut shift_len = 0usize;
             if let Some(off) = zdamp_shift {
-                shift_order.push(off);
+                shift_order[shift_len] = off;
+                shift_len += 1;
             }
             for &off in &FLIP_START_SHIFTS {
-                if !shift_order.contains(&off) {
-                    shift_order.push(off);
+                if !shift_order[..shift_len].contains(&off) {
+                    shift_order[shift_len] = off;
+                    shift_len += 1;
                 }
             }
             let check_press_lin = press.is_some()
@@ -241,8 +291,14 @@ pub(super) fn plan(
                 && vel_b.is_some();
             let mut lin_at_zero: Option<f32> = None;
             let mut zero_within = false;
+            let mut shift_err: [Option<f32>; 7] = [None; 7];
+            let mut shift_lin: [Option<f32>; 7] = [None; 7];
+            let mut pruned_neg = false;
+            let mut pruned_pos = false;
+            let mut prior_buf = [AirControls::default(); MAX_SEGMENTS];
+            let mut bounds_buf = [(-1.0f32, 1.0f32); MAX_SEGMENTS * 3];
             let mut best: Option<(Vec<AirControls>, f32, f32, i32, f32)> = None;
-            for offset in shift_order {
+            for &offset in &shift_order[..shift_len] {
                 if zero_within {
                     let max_off = if lin_at_zero.is_some_and(|l0| l0 >= 6.0) {
                         2
@@ -251,6 +307,68 @@ pub(super) fn plan(
                     };
                     if offset.abs() > max_off {
                         continue;
+                    }
+                    if offset == -2
+                        && let (Some(l0), Some(lm1)) = (shift_lin[3], shift_lin[2])
+                        && lm1 >= l0
+                    {
+                        continue;
+                    }
+                    if offset == 2
+                        && let (Some(l0), Some(lp1)) = (shift_lin[3], shift_lin[4])
+                        && lp1 >= l0
+                    {
+                        continue;
+                    }
+                } else {
+                    if (offset == -2 || offset == 2)
+                        && let Some(e0) = shift_err[3]
+                        && e0 > SHIFT_BAILOUT_ERR
+                        && shift_err[2].is_none_or(|e| e > e0 * 0.90)
+                        && shift_err[4].is_none_or(|e| e > e0 * 0.90)
+                    {
+                        pruned_neg = true;
+                        pruned_pos = true;
+                        continue;
+                    }
+                    if offset == -2 {
+                        if pruned_neg {
+                            continue;
+                        }
+                        if let (Some(e0), Some(em1)) = (shift_err[3], shift_err[2])
+                            && em1 > e0 + SHIFT_PRUNE_SLACK
+                        {
+                            pruned_neg = true;
+                            continue;
+                        }
+                    } else if offset == 2 {
+                        if pruned_pos {
+                            continue;
+                        }
+                        if let (Some(e0), Some(ep1)) = (shift_err[3], shift_err[4])
+                            && ep1 > e0 + SHIFT_PRUNE_SLACK
+                        {
+                            pruned_pos = true;
+                            continue;
+                        }
+                    } else if offset == -3 {
+                        if pruned_neg {
+                            continue;
+                        }
+                        if let (Some(em1), Some(em2)) = (shift_err[2], shift_err[1])
+                            && em2 > em1 + SHIFT_PRUNE_SLACK
+                        {
+                            continue;
+                        }
+                    } else if offset == 3 {
+                        if pruned_pos {
+                            continue;
+                        }
+                        if let (Some(ep1), Some(ep2)) = (shift_err[4], shift_err[5])
+                            && ep2 > ep1 + SHIFT_PRUNE_SLACK
+                        {
+                            continue;
+                        }
                     }
                 }
                 let mut start = *state;
@@ -272,8 +390,17 @@ pub(super) fn plan(
                 }
                 // Flip-aware prior & bounds: keep pitch inside the active cancel half-space on flipping segments
                 // so LM can never drift onto the zero-gradient opposite-sign plateau.
-                let (prior, bounds) =
-                    flip_prior_and_bounds(&start, now, press, press_tick, &segments, constant);
+                flip_prior_and_bounds_into(
+                    &start,
+                    now,
+                    press,
+                    press_tick,
+                    segments,
+                    constant,
+                    &mut prior_buf,
+                    &mut bounds_buf,
+                );
+                let initial = FlipStepState::new_with_fast(start, now, hitbox_config, fast_ctx);
                 let mut last_scratch_seq = 0u64;
                 let mut step_seg = |st: &mut FlipStepState, controls: AirControls, n: u32| {
                     flip_step_segment(
@@ -281,6 +408,7 @@ pub(super) fn plan(
                         &mut last_scratch_seq,
                         parked.as_ref(),
                         hitbox_config,
+                        fast_ctx,
                         st,
                         press,
                         press_tick,
@@ -290,24 +418,33 @@ pub(super) fn plan(
                     )
                 };
                 let (solved, rot_error, omega_error) = air::solve_bvp_stepped_bounded(
-                    FlipStepState::new(start, now),
+                    initial.clone(),
                     &mut step_seg,
                     rot_b,
                     omega_b,
-                    &segments,
-                    &prior,
+                    segments,
+                    &prior_buf[..seg_len],
                     FLIP_DIFF,
-                    Some(&bounds),
+                    Some(&bounds_buf[..seg_len * 3]),
                 );
                 let within = rot_error <= tolerance && omega_error <= ANGULAR_VELOCITY_TOLERANCE;
+                let norm_err = rot_error / tolerance + omega_error / ANGULAR_VELOCITY_TOLERANCE;
+                if (-3..=3).contains(&offset) {
+                    shift_err[(offset + 3) as usize] = Some(if norm_err.is_finite() {
+                        norm_err
+                    } else {
+                        f32::INFINITY
+                    });
+                }
                 let cand_lin = if check_press_lin && within {
-                    let mut st = FlipStepState::new(start, now);
-                    for (ctrl, &n) in solved.iter().zip(&segments) {
+                    let mut st = initial;
+                    for (ctrl, &n) in solved.iter().zip(segments) {
                         let _ = flip_step_segment(
                             soccar_scratch,
                             &mut last_scratch_seq,
                             parked.as_ref(),
                             hitbox_config,
+                            fast_ctx,
                             &mut st,
                             press,
                             press_tick,
@@ -321,6 +458,9 @@ pub(super) fn plan(
                 } else {
                     f32::INFINITY
                 };
+                if (-3..=3).contains(&offset) && within && cand_lin.is_finite() {
+                    shift_lin[(offset + 3) as usize] = Some(cand_lin);
+                }
                 if offset == 0 && within && cand_lin.is_finite() {
                     lin_at_zero = Some(cand_lin);
                 }
@@ -336,8 +476,7 @@ pub(super) fn plan(
                         } else {
                             (within && !b_within)
                                 || (within == b_within
-                                    && rot_error / tolerance
-                                        + omega_error / ANGULAR_VELOCITY_TOLERANCE
+                                    && norm_err
                                         < b.1 / tolerance + b.2 / ANGULAR_VELOCITY_TOLERANCE)
                         }
                     });
@@ -347,18 +486,23 @@ pub(super) fn plan(
                 if within {
                     if check_press_lin && offset == 0 && cand_lin >= 2.0 {
                         zero_within = true;
-                    } else if !zero_within {
+                    } else if !zero_within
+                        || (cand_lin.is_finite()
+                            && cand_lin < 1.5
+                            && lin_at_zero
+                                .is_some_and(|l0| cand_lin < l0 - 1.5 && cand_lin < l0 * 0.70))
+                    {
                         break;
                     }
                 }
             }
             let (solved, rot_error, omega_error, shift, _) = best?;
-            (segments, solved, rot_error, omega_error, shift)
+            (seg_buf, seg_len, solved, rot_error, omega_error, shift)
         }
         _ => {
-            let (segments, solved, rot_error, omega_error) =
+            let (seg_buf, seg_len, solved, rot_error, omega_error) =
                 solve_free_flight(rot_a, omega_a, rot_b, omega_b, total, lock, tolerance);
-            (segments, solved, rot_error, omega_error, 0)
+            (seg_buf, seg_len, solved, rot_error, omega_error, 0)
         }
     };
     // Written so that a NaN solution is refused too.
@@ -366,15 +510,19 @@ pub(super) fn plan(
         return None;
     }
     Some((
-        build_schedule(player, now, total, &segments, &solved),
+        build_schedule(player, now, total, &seg_buf[..seg_len], &solved),
         shift,
     ))
 }
 
-fn split_segments(total: u32, parts: u32) -> Vec<u32> {
-    (0..parts)
-        .map(|i| total * (i + 1) / parts - total * i / parts)
-        .collect()
+#[inline]
+fn split_segments_into(total: u32, parts: u32, out: &mut [u32; MAX_SEGMENTS]) -> usize {
+    let len = parts as usize;
+    debug_assert!(len <= MAX_SEGMENTS);
+    for i in 0..parts {
+        out[i as usize] = total * (i + 1) / parts - total * i / parts;
+    }
+    len
 }
 
 fn build_schedule(
@@ -407,24 +555,40 @@ fn solve_free_flight(
     total: u32,
     lock: u32,
     tolerance: f32,
-) -> (Vec<u32>, Vec<AirControls>, f32, f32) {
+) -> ([u32; MAX_SEGMENTS], usize, Vec<AirControls>, f32, f32) {
     let parts = total.div_ceil(4).max(1);
-    let segments = split_segments(total, parts);
+    let mut seg_buf = [0u32; MAX_SEGMENTS];
+    let seg_len = split_segments_into(total, parts, &mut seg_buf);
     let constant = air::solve_span(rot_a, omega_a, omega_b, total, SPAN_REFINEMENTS);
-    let prior = vec![constant; segments.len()];
-    let (solved, rot_error, omega_error) =
-        air::solve_bvp(rot_a, omega_a, rot_b, omega_b, &segments, &prior, lock);
+    let prior = [constant; MAX_SEGMENTS];
+    let (solved, rot_error, omega_error) = air::solve_bvp(
+        rot_a,
+        omega_a,
+        rot_b,
+        omega_b,
+        &seg_buf[..seg_len],
+        &prior[..seg_len],
+        lock,
+    );
     if parts == 1
         && total >= 2
         && (!rot_error.is_finite()
-            || rot_error > 0.25f32.to_radians()
+            || rot_error > FREE_RETRY_ROT_DEGREES.to_radians()
             || !omega_error.is_finite()
-            || omega_error > 0.04)
+            || omega_error > FREE_RETRY_OMEGA)
     {
-        let segs2 = split_segments(total, 2);
-        let prior2 = vec![constant; 2];
-        let (solved2, rot2, omega2) =
-            air::solve_bvp(rot_a, omega_a, rot_b, omega_b, &segs2, &prior2, lock);
+        let mut segs2 = [0u32; MAX_SEGMENTS];
+        let segs2_len = split_segments_into(total, 2, &mut segs2);
+        let prior2 = [constant; 2];
+        let (solved2, rot2, omega2) = air::solve_bvp(
+            rot_a,
+            omega_a,
+            rot_b,
+            omega_b,
+            &segs2[..segs2_len],
+            &prior2,
+            lock,
+        );
         if rot2.is_finite() && omega2.is_finite() {
             let within1 = rot_error <= tolerance && omega_error <= ANGULAR_VELOCITY_TOLERANCE;
             let within2 = rot2 <= tolerance && omega2 <= ANGULAR_VELOCITY_TOLERANCE;
@@ -435,24 +599,28 @@ fn solve_free_flight(
                         || rot2 / tolerance + omega2 / ANGULAR_VELOCITY_TOLERANCE
                             < rot_error / tolerance + omega_error / ANGULAR_VELOCITY_TOLERANCE));
             if better {
-                return (segs2, solved2, rot2, omega2);
+                return (segs2, segs2_len, solved2, rot2, omega2);
             }
         }
     }
-    (segments, solved, rot_error, omega_error)
+    (seg_buf, seg_len, solved, rot_error, omega_error)
 }
 
-/// Per-segment prior and parameter bounds for a flipping car or pending dodge press: in segments where flip
-/// torque acts (and pitch remains locked after flip torque until `0.95 s`), seed and bound pitch into the active
-/// cancel half-space so the Jacobian never hits the dead opposite-sign plateau.
-fn flip_prior_and_bounds(
+/// Fills per-segment prior and parameter bounds for a flipping car or pending dodge press into
+/// caller-owned stack buffers: in segments where flip torque acts (and pitch remains locked after
+/// flip torque until `0.95 s`), seed and bound pitch into the active cancel half-space so the
+/// Jacobian never hits the dead opposite-sign plateau.
+#[allow(clippy::too_many_arguments)]
+fn flip_prior_and_bounds_into(
     start: &CarState,
     now: u64,
     press: Option<PressInFlight>,
     press_tick: Option<u64>,
     segments: &[u32],
     free_prior: Option<AirControls>,
-) -> (Vec<AirControls>, Vec<(f32, f32)>) {
+    prior: &mut [AirControls; MAX_SEGMENTS],
+    bounds: &mut [(f32, f32); MAX_SEGMENTS * 3],
+) {
     const TORQUE_TIME: f32 = rocketsim::consts::car::flip::TORQUE_TIME;
     const LOCK_END_TIME: f32 = TORQUE_TIME + rocketsim::consts::car::flip::PITCHLOCK_EXTRA_TIME;
     let half_bounds = |sign: f32| -> (f32, f32) {
@@ -464,8 +632,6 @@ fn flip_prior_and_bounds(
             (-1.0, 1.0)
         }
     };
-    let mut prior = Vec::with_capacity(segments.len());
-    let mut bounds = Vec::with_capacity(segments.len() * 3);
     if start.is_flipping {
         let sign = if start.flip_rel_torque.y != 0.0 {
             start.flip_rel_torque.y.signum()
@@ -473,24 +639,27 @@ fn flip_prior_and_bounds(
             0.0
         };
         let mut elapsed = 0u32;
-        for &n in segments {
+        for (i, &n) in segments.iter().enumerate() {
             let t0 = start.flip_time + elapsed as f32 / 120.0;
             elapsed += n;
             let t1 = start.flip_time + elapsed as f32 / 120.0;
             let active_cancel = sign != 0.0 && t0 < TORQUE_TIME && t1 < LOCK_END_TIME;
-            prior.push(AirControls {
+            prior[i] = AirControls {
                 pitch: if active_cancel { 0.5 * sign } else { 0.0 },
                 yaw: 0.0,
                 roll: 0.0,
-            });
+            };
             let pitch_bounds = if active_cancel {
                 half_bounds(sign)
             } else {
                 (-1.0, 1.0)
             };
-            bounds.extend_from_slice(&[pitch_bounds, (-1.0, 1.0), (-1.0, 1.0)]);
+            let b = i * 3;
+            bounds[b] = pitch_bounds;
+            bounds[b + 1] = (-1.0, 1.0);
+            bounds[b + 2] = (-1.0, 1.0);
         }
-        return (prior, bounds);
+        return;
     }
     let cancel_sign = press.map_or(0.0, |p| {
         if p.pitch.abs() > 0.1 {
@@ -501,7 +670,7 @@ fn flip_prior_and_bounds(
     });
     let before_ctrl = free_prior.unwrap_or_default();
     let mut tick = now;
-    for &n in segments {
+    for (i, &n) in segments.iter().enumerate() {
         let seg_start = tick;
         let seg_end = tick + u64::from(n);
         tick = seg_end;
@@ -509,37 +678,96 @@ fn flip_prior_and_bounds(
         let touches_after = press_tick.is_some_and(|at| seg_end > at);
         let within_lock = press_tick
             .is_some_and(|at| (seg_end.saturating_sub(at)) as f32 / 120.0 < LOCK_END_TIME);
-        if touches_after {
-            prior.push(AirControls {
+        prior[i] = if touches_after {
+            AirControls {
                 pitch: 0.5 * cancel_sign,
                 yaw: 0.0,
                 roll: 0.0,
-            });
+            }
         } else {
-            prior.push(before_ctrl);
-        }
+            before_ctrl
+        };
         let pitch_bounds = if strictly_after && cancel_sign != 0.0 && within_lock {
             half_bounds(cancel_sign)
         } else {
             (-1.0, 1.0)
         };
-        bounds.extend_from_slice(&[pitch_bounds, (-1.0, 1.0), (-1.0, 1.0)]);
+        let b = i * 3;
+        bounds[b] = pitch_bounds;
+        bounds[b + 1] = (-1.0, 1.0);
+        bounds[b + 2] = (-1.0, 1.0);
     }
-    (prior, bounds)
+}
+
+/// Active pure-Rust bit-exact stepper carried across BVP segments and Jacobian rewinds.
+#[derive(Clone, Copy)]
+enum FlipFast {
+    Air(FreeAirCar),
+    Plane(FastPlaneCar),
+    Mesh(FastMeshCar),
+}
+
+impl FlipFast {
+    #[inline]
+    fn init_air(
+        car: &CarState,
+        flip_clock_started: bool,
+        hitbox_config: CarBodyConfig,
+    ) -> Option<Self> {
+        (FreeAirCar::can_start(car)
+            && in_free_air_oriented(car.phys.pos, car.phys.rot_mat, &hitbox_config))
+        .then(|| {
+            Self::Air(FreeAirCar::with_flip_clock_started(
+                *car,
+                hitbox_config,
+                flip_clock_started,
+            ))
+        })
+    }
+
+    #[inline]
+    fn init_surface(
+        car: &CarState,
+        flip_clock_started: bool,
+        ctx: FlipFastCtx<'_>,
+    ) -> Option<Self> {
+        let derived_clock = car.flip_time > 0.0 || car.is_flipping || car.has_flipped;
+        if flip_clock_started != derived_clock || !FastPlaneCar::can_start(car) {
+            return None;
+        }
+        if ctx.cfg.within_plane_margin()
+            && let Some(plane) = select_plane_for_pos(car.phys.pos)
+        {
+            return Some(Self::Plane(FastPlaneCar::new(*car, ctx.cfg, plane)));
+        }
+        FastMeshCar::new_refreshed(*car, ctx.cfg, ctx.world?).map(Self::Mesh)
+    }
+
+    #[inline]
+    fn init(
+        car: &CarState,
+        flip_clock_started: bool,
+        hitbox_config: CarBodyConfig,
+        fast_ctx: Option<FlipFastCtx<'_>>,
+    ) -> Option<Self> {
+        Self::init_air(car, flip_clock_started, hitbox_config)
+            .or_else(|| fast_ctx.and_then(|ctx| Self::init_surface(car, flip_clock_started, ctx)))
+    }
 }
 
 /// State threaded across consecutive BVP segments in [`flip_step_segment`], preserving RocketSim 0.4.0's
-/// `flip_clock_started` bit and reusing the active [`FreeAirCar`] or `scratch` arena without re-seeding.
+/// `flip_clock_started` bit and reusing the active [`FlipFast`] stepper or `scratch` arena without re-seeding.
 #[derive(Clone)]
 struct FlipStepState {
     car: CarState,
     tick: u64,
     flip_clock_started: bool,
-    fast: Option<FreeAirCar>,
+    fast: Option<FlipFast>,
     scratch_seq: Option<u64>,
 }
 
 impl FlipStepState {
+    #[cfg(test)]
     fn new(car: CarState, tick: u64) -> Self {
         let flip_clock_started = car.flip_time > 0.0 || car.is_flipping || car.has_flipped;
         Self {
@@ -550,18 +778,39 @@ impl FlipStepState {
             scratch_seq: None,
         }
     }
+
+    fn new_with_fast(
+        car: CarState,
+        tick: u64,
+        hitbox_config: CarBodyConfig,
+        fast_ctx: Option<FlipFastCtx<'_>>,
+    ) -> Self {
+        let flip_clock_started = car.flip_time > 0.0 || car.is_flipping || car.has_flipped;
+        let fast = FlipFast::init(&car, flip_clock_started, hitbox_config, fast_ctx);
+        Self {
+            car,
+            tick,
+            flip_clock_started,
+            fast,
+            scratch_seq: None,
+        }
+    }
 }
 
 /// Steps one segment of a flipping car from `state`, updating `state` in place and returning the end
-/// rotation and angular velocity limited to RocketSim's maximum. Uses pure-Rust [`FreeAirCar`] when the
-/// entire segment stays strictly inside the Soccar free-air interior, falling back to `scratch` otherwise
-/// while preserving `flip_clock_started` across segments and Jacobian rewinds.
+/// rotation and angular velocity limited to RocketSim's maximum.
+///
+/// Uses pure-Rust [`FreeAirCar`] when strictly inside the Soccar free-air interior, promotes to
+/// [`FastPlaneCar`] / [`FastMeshCar`] on single-car padless Soccar arenas when `parked.is_none()`
+/// (covering low-floor, wall, ceiling, ramp, and backwall flips without touching Bullet), and falls
+/// back to `scratch` otherwise while preserving `flip_clock_started` across segments and Jacobian rewinds.
 #[allow(clippy::too_many_arguments)]
 fn flip_step_segment(
     scratch: &mut Arena,
     last_scratch_seq: &mut u64,
     parked: Option<&BallState>,
     hitbox_config: CarBodyConfig,
+    fast_ctx: Option<FlipFastCtx<'_>>,
     state: &mut FlipStepState,
     press: Option<PressInFlight>,
     press_tick: Option<u64>,
@@ -569,56 +818,137 @@ fn flip_step_segment(
     controls: AirControls,
     n: u32,
 ) -> (Mat3A, Vec3A) {
-    let ctrl_at = |tick: u64| {
-        let mut c = CarControls {
-            pitch: controls.pitch,
-            yaw: controls.yaw,
-            roll: controls.roll,
-            boost: base_boost,
-            throttle: base_throttle,
-            ..CarControls::default()
-        };
-        if let (Some(d), Some(at)) = (press, press_tick)
-            && tick == at
-        {
-            c.jump = true;
-            c.pitch = d.pitch;
-            c.yaw = d.yaw;
-            c.roll = 0.0;
-        }
-        c
+    let const_ctrl = CarControls {
+        pitch: controls.pitch,
+        yaw: controls.yaw,
+        roll: controls.roll,
+        boost: base_boost,
+        throttle: base_throttle,
+        ..CarControls::default()
+    };
+    let press_in_seg = press.zip(press_tick).and_then(|(d, at)| {
+        let start_t = state.tick + 1;
+        let end_t = state.tick + u64::from(n);
+        (at >= start_t && at <= end_t).then_some((
+            at,
+            CarControls {
+                jump: true,
+                pitch: d.pitch,
+                yaw: d.yaw,
+                roll: 0.0,
+                boost: base_boost,
+                throttle: base_throttle,
+                ..CarControls::default()
+            },
+        ))
+    });
+    let ctrl_for = |tick: u64| match press_in_seg {
+        Some((at, pc)) if tick == at => pc,
+        _ => const_ctrl,
     };
 
-    let fast_init = state.fast.or_else(|| {
-        (FreeAirCar::can_start(&state.car)
-            && in_free_air_oriented(state.car.phys.pos, state.car.phys.rot_mat, &hitbox_config))
-        .then(|| {
-            FreeAirCar::with_flip_clock_started(state.car, hitbox_config, state.flip_clock_started)
-        })
-    });
-    if let Some(mut fast) = fast_init {
-        let mut tick = state.tick;
-        let mut all_free = true;
-        for _ in 0..n {
-            tick += 1;
-            fast.step_tick(ctrl_at(tick));
-            if !in_free_air_oriented(fast.state.phys.pos, fast.state.phys.rot_mat, &hitbox_config) {
-                all_free = false;
-                break;
+    if parked.is_none() {
+        // Tier 1: certified free-air stepper (zero raycasts / SAT).
+        let air_init = match state.fast {
+            Some(FlipFast::Air(fast)) => Some(fast),
+            None => match FlipFast::init_air(&state.car, state.flip_clock_started, hitbox_config) {
+                Some(FlipFast::Air(fast)) => Some(fast),
+                _ => None,
+            },
+            Some(FlipFast::Plane(_) | FlipFast::Mesh(_)) => None,
+        };
+        if let Some(mut fast) = air_init {
+            let mut tick = state.tick;
+            let mut all_free = true;
+            for _ in 0..n {
+                tick += 1;
+                fast.step_tick(ctrl_for(tick));
+                if !in_free_air_oriented(
+                    fast.state.phys.pos,
+                    fast.state.phys.rot_mat,
+                    &hitbox_config,
+                ) {
+                    all_free = false;
+                    break;
+                }
+            }
+            if all_free {
+                state.car = fast.state;
+                state.tick = tick;
+                state.flip_clock_started = fast.flip_clock_started();
+                state.fast = Some(FlipFast::Air(fast));
+                state.scratch_seq = None;
+                return (state.car.phys.rot_mat, clamp_omega(state.car.phys.ang_vel));
             }
         }
-        if all_free {
-            state.car = fast.state;
-            state.tick = tick;
-            state.flip_clock_started = fast.flip_clock_started();
-            state.fast = Some(fast);
-            state.scratch_seq = None;
-            let mut omega = state.car.phys.ang_vel;
-            let speed = omega.length();
-            if speed > MAX_ANGULAR_SPEED {
-                omega *= MAX_ANGULAR_SPEED / speed;
+
+        // Tier 2: pure-Rust single-plane / full-arena Soccar mesh stepper (avoids Bullet on low,
+        // wall, ceiling, ramp, and backwall flips).
+        if let Some(ctx) = fast_ctx {
+            let surface_init = match state.fast {
+                Some(s @ (FlipFast::Plane(_) | FlipFast::Mesh(_))) => Some(s),
+                _ => FlipFast::init_surface(&state.car, state.flip_clock_started, ctx),
+            };
+            if let Some(mut stepper) = surface_init {
+                let mut tick = state.tick;
+                let mut clock_started = state.flip_clock_started;
+                let mut all_ok = true;
+                for _ in 0..n {
+                    tick += 1;
+                    let c = ctrl_for(tick);
+                    match &mut stepper {
+                        FlipFast::Plane(plane) => {
+                            let prev = *plane;
+                            if !plane.step_tick(ctx.cfg, c) {
+                                if let Some(w) = ctx.world
+                                    && FastMeshCar::can_start(&prev.state)
+                                {
+                                    let mut mesh = FastMeshCar::new_from_plane(prev);
+                                    if mesh.step_tick(ctx.cfg, w, c) {
+                                        stepper = FlipFast::Mesh(mesh);
+                                    } else {
+                                        all_ok = false;
+                                        break;
+                                    }
+                                } else {
+                                    all_ok = false;
+                                    break;
+                                }
+                            }
+                        }
+                        FlipFast::Mesh(mesh) => {
+                            if !ctx.world.is_some_and(|w| mesh.step_tick(ctx.cfg, w, c)) {
+                                all_ok = false;
+                                break;
+                            }
+                        }
+                        FlipFast::Air(_) => {
+                            all_ok = false;
+                            break;
+                        }
+                    }
+                    let cur = match &stepper {
+                        FlipFast::Plane(p) => &p.state,
+                        FlipFast::Mesh(m) => &m.state,
+                        FlipFast::Air(a) => &a.state,
+                    };
+                    if cur.is_flipping || cur.has_flipped {
+                        clock_started = true;
+                    }
+                }
+                if all_ok {
+                    state.car = match stepper {
+                        FlipFast::Plane(p) => p.state,
+                        FlipFast::Mesh(m) => m.state,
+                        FlipFast::Air(a) => a.state,
+                    };
+                    state.tick = tick;
+                    state.flip_clock_started = clock_started;
+                    state.fast = Some(stepper);
+                    state.scratch_seq = None;
+                    return (state.car.phys.rot_mat, clamp_omega(state.car.phys.ang_vel));
+                }
             }
-            return (state.car.phys.rot_mat, omega);
         }
     }
 
@@ -644,7 +974,7 @@ fn flip_step_segment(
     }
     for _ in 0..n {
         state.tick += 1;
-        scratch.set_car_controls(0, ctrl_at(state.tick));
+        scratch.set_car_controls(0, ctrl_for(state.tick));
         scratch.step_tick();
         let cur = scratch.get_car_state(0);
         if cur.is_flipping || cur.has_flipped {
@@ -655,12 +985,7 @@ fn flip_step_segment(
     state.car = *scratch.get_car_state(0);
     state.fast = None;
     state.scratch_seq = Some(*last_scratch_seq);
-    let mut omega = state.car.phys.ang_vel;
-    let speed = omega.length();
-    if speed > MAX_ANGULAR_SPEED {
-        omega *= MAX_ANGULAR_SPEED / speed;
-    }
-    (state.car.phys.rot_mat, omega)
+    (state.car.phys.rot_mat, clamp_omega(state.car.phys.ang_vel))
 }
 
 /// Calibrates an ongoing flip's `flip_time` (in integer ticks) from RocketSim's vertical flip-damping clock
@@ -812,7 +1137,7 @@ fn calibrate_flip_time_zdamp(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rocketsim::{ArenaConfig, GameMode, Team};
+    use rocketsim::{ArenaConfig, ArenaMemWeightMode, BoostPadConfig, Team};
 
     /// `calibrate_flip_time_zdamp` recovers exact positive and negative tick offsets of `flip_time` against live
     /// RocketSim across the `Z_DAMP_START = 0.15 s` boundary.
@@ -958,20 +1283,11 @@ mod tests {
                 }
                 if seg_idx == 1 {
                     let s = truth.get_car_state(0);
-                    let mut w = s.phys.ang_vel;
-                    let sp = w.length();
-                    if sp > MAX_ANGULAR_SPEED {
-                        w *= MAX_ANGULAR_SPEED / sp;
-                    }
-                    seg1_end_truth = (s.phys.rot_mat, w);
+                    seg1_end_truth = (s.phys.rot_mat, clamp_omega(s.phys.ang_vel));
                 }
             }
             let truth_end = *truth.get_car_state(0);
-            let mut truth_w = truth_end.phys.ang_vel;
-            let sp = truth_w.length();
-            if sp > MAX_ANGULAR_SPEED {
-                truth_w *= MAX_ANGULAR_SPEED / sp;
-            }
+            let truth_w = clamp_omega(truth_end.phys.ang_vel);
             assert!(
                 truth_end.is_flipping && truth_end.has_flipped,
                 "{label}: expected dodge in segment 2"
@@ -995,6 +1311,7 @@ mod tests {
                     &mut seq,
                     None,
                     hitbox_config,
+                    None,
                     &mut st,
                     press,
                     press_tick,
@@ -1027,6 +1344,7 @@ mod tests {
                     &mut seq,
                     None,
                     hitbox_config,
+                    None,
                     &mut rewound,
                     press,
                     press_tick,
@@ -1041,5 +1359,238 @@ mod tests {
             );
             assert_eq!(rewound_out.1, truth_w, "{label}: rewound omega mismatch");
         }
+    }
+
+    /// `flip_step_segment`'s pure-Rust `FreeAirCar`, `FastPlaneCar`, and `FastMeshCar` tiers
+    /// match `Arena::step_tick()` bit-for-bit without advancing the Bullet scratch arena (`seq == 0`).
+    #[test]
+    fn flip_step_segment_fast_paths_match_arena_step_tick() {
+        use std::path::{Path, PathBuf};
+
+        let hitbox_config = Hitbox::Octane.config();
+        let fast_cfg = FastPlaneConfig::for_config(hitbox_config);
+        let run_case = |label: &str,
+                        arena_mode: GameMode,
+                        fast_ctx: Option<FlipFastCtx<'_>>,
+                        start: CarState,
+                        segs: &[(AirControls, u32)],
+                        base_boost: bool,
+                        base_throttle: f32|
+         -> (Option<FlipFast>, u64) {
+            let make_arena = || {
+                let mut cfg = ArenaConfig::new(arena_mode);
+                cfg.rng_seed = Some(0);
+                if arena_mode == GameMode::Soccar {
+                    cfg.mem_weight_mode = ArenaMemWeightMode::Balanced;
+                    cfg.mutators.boost_pads_enabled = false;
+                    cfg.custom_boost_pads = Some(vec![BoostPadConfig {
+                        pos: Vec3A::new(0.0, 0.0, -10_000.0),
+                        is_big: false,
+                    }]);
+                }
+                let mut a = Arena::new_with_config(cfg);
+                a.add_car(Team::Blue, hitbox_config);
+                let mut ball = BallState::default();
+                ball.phys.pos = Vec3A::new(5200.0, 5600.0, 1800.0);
+                a.set_ball_state(ball);
+                a.sleep_ball();
+                a
+            };
+
+            let mut truth = make_arena();
+            truth.clear_persistent_manifolds();
+            truth.reset_car_transient_contacts(0);
+            truth.seed_car_state(0, start);
+            truth.refresh_car_sticky_gate(0);
+            for &(ctrl, n) in segs {
+                for _ in 0..n {
+                    truth.set_car_controls(
+                        0,
+                        CarControls {
+                            pitch: ctrl.pitch,
+                            yaw: ctrl.yaw,
+                            roll: ctrl.roll,
+                            boost: base_boost,
+                            throttle: base_throttle,
+                            ..CarControls::default()
+                        },
+                    );
+                    truth.step_tick();
+                }
+            }
+            let truth_end = *truth.get_car_state(0);
+            let truth_w = clamp_omega(truth_end.phys.ang_vel);
+
+            let mut scratch = make_arena();
+            let mut seq = 0u64;
+            let mut st = FlipStepState::new_with_fast(start, 0, hitbox_config, fast_ctx);
+            let mut out = (Mat3A::IDENTITY, Vec3A::ZERO);
+            for &(ctrl, n) in segs {
+                out = flip_step_segment(
+                    &mut scratch,
+                    &mut seq,
+                    None,
+                    hitbox_config,
+                    fast_ctx,
+                    &mut st,
+                    None,
+                    None,
+                    (base_boost, base_throttle),
+                    ctrl,
+                    n,
+                );
+            }
+            assert_eq!(
+                out.0.x_axis.to_array().map(f32::to_bits),
+                truth_end.phys.rot_mat.x_axis.to_array().map(f32::to_bits),
+                "{label}: rot.x mismatch"
+            );
+            assert_eq!(
+                out.0.y_axis.to_array().map(f32::to_bits),
+                truth_end.phys.rot_mat.y_axis.to_array().map(f32::to_bits),
+                "{label}: rot.y mismatch"
+            );
+            assert_eq!(
+                out.0.z_axis.to_array().map(f32::to_bits),
+                truth_end.phys.rot_mat.z_axis.to_array().map(f32::to_bits),
+                "{label}: rot.z mismatch"
+            );
+            assert_eq!(
+                out.1.to_array().map(f32::to_bits),
+                truth_w.to_array().map(f32::to_bits),
+                "{label}: omega mismatch"
+            );
+            assert_eq!(
+                st.car.phys.pos.to_array().map(f32::to_bits),
+                truth_end.phys.pos.to_array().map(f32::to_bits),
+                "{label}: pos mismatch"
+            );
+            assert_eq!(
+                st.car.phys.vel.to_array().map(f32::to_bits),
+                truth_end.phys.vel.to_array().map(f32::to_bits),
+                "{label}: vel mismatch"
+            );
+            (st.fast, seq)
+        };
+
+        let segs = [
+            (
+                AirControls {
+                    pitch: 0.6,
+                    yaw: 0.3,
+                    roll: -0.4,
+                },
+                4u32,
+            ),
+            (
+                AirControls {
+                    pitch: 0.2,
+                    yaw: -0.5,
+                    roll: 0.25,
+                },
+                4u32,
+            ),
+        ];
+
+        // 1. Interior free-air active flip with boost (`FreeAirCar` tier, always runs).
+        let mut air_start = CarState::DEFAULT;
+        air_start.set_contact_flags(false, [false; 4]);
+        air_start.phys.pos = Vec3A::new(0.0, 0.0, 650.0);
+        air_start.phys.vel = Vec3A::new(800.0, -250.0, 120.0);
+        air_start.phys.rot_mat = Mat3A::IDENTITY;
+        air_start.phys.ang_vel = Vec3A::new(0.4, 2.5, -0.8);
+        air_start.boost = 45.0;
+        air_start.has_jumped = true;
+        air_start.has_flipped = true;
+        air_start.is_flipping = true;
+        air_start.flip_time = 0.14;
+        air_start.flip_rel_torque = Vec3A::new(0.3, 0.95, 0.0);
+        let (fast, seq) = run_case(
+            "free_air_active_flip",
+            GameMode::TheVoid,
+            None,
+            air_start,
+            &segs,
+            true,
+            1.0,
+        );
+        assert!(matches!(fast, Some(FlipFast::Air(_))));
+        assert_eq!(seq, 0);
+
+        // 2. Low-floor (`FastPlaneCar`) and near-backwall (`FastMeshCar`) flips when Soccar meshes exist.
+        let meshes = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../collision_meshes");
+        let alt_meshes = Path::new(r"C:\stainless2\collision_meshes");
+        let mesh_dir: PathBuf = if meshes.join("soccar").is_dir() {
+            meshes
+        } else if alt_meshes.join("soccar").is_dir() {
+            alt_meshes.to_path_buf()
+        } else {
+            return;
+        };
+        crate::Meshes::load(&mesh_dir).expect("meshes");
+        let world = soccar_static_world().expect("soccar static world");
+        let ctx = Some(FlipFastCtx {
+            cfg: &fast_cfg,
+            world: Some(world),
+        });
+
+        let mut low_start = CarState::DEFAULT;
+        low_start.set_contact_flags(false, [false; 4]);
+        low_start.phys.pos = Vec3A::new(0.0, 0.0, 36.0);
+        low_start.phys.vel = Vec3A::new(500.0, 0.0, 260.0);
+        low_start.phys.rot_mat = Mat3A::IDENTITY;
+        low_start.phys.ang_vel = Vec3A::ZERO;
+        low_start.boost = 30.0;
+        low_start.has_jumped = true;
+        low_start.has_flipped = true;
+        low_start.is_flipping = true;
+        low_start.flip_time = 0.12;
+        low_start.flip_rel_torque = Vec3A::new(0.0, 1.0, 0.0);
+        assert!(!in_free_air_oriented(
+            low_start.phys.pos,
+            low_start.phys.rot_mat,
+            &hitbox_config
+        ));
+        let (fast, seq) = run_case(
+            "low_floor_plane_flip",
+            GameMode::Soccar,
+            ctx,
+            low_start,
+            &segs[..1],
+            false,
+            1.0,
+        );
+        assert!(matches!(fast, Some(FlipFast::Plane(_))));
+        assert_eq!(seq, 0);
+
+        let mut wall_start = CarState::DEFAULT;
+        wall_start.set_contact_flags(false, [false; 4]);
+        wall_start.phys.pos = Vec3A::new(1750.0, 5025.0, 450.0);
+        wall_start.phys.vel = Vec3A::new(0.0, -200.0, 100.0);
+        wall_start.phys.rot_mat = Mat3A::IDENTITY;
+        wall_start.phys.ang_vel = Vec3A::new(0.0, 1.0, 0.0);
+        wall_start.boost = 30.0;
+        wall_start.has_jumped = true;
+        wall_start.has_flipped = true;
+        wall_start.is_flipping = true;
+        wall_start.flip_time = 0.15;
+        wall_start.flip_rel_torque = Vec3A::new(0.0, 1.0, 0.0);
+        assert!(!in_free_air_oriented(
+            wall_start.phys.pos,
+            wall_start.phys.rot_mat,
+            &hitbox_config
+        ));
+        assert!(select_plane_for_pos(wall_start.phys.pos).is_none());
+        let (fast, seq) = run_case(
+            "near_backwall_mesh_flip",
+            GameMode::Soccar,
+            ctx,
+            wall_start,
+            &segs,
+            false,
+            0.5,
+        );
+        assert!(matches!(fast, Some(FlipFast::Mesh(_))));
+        assert_eq!(seq, 0);
     }
 }

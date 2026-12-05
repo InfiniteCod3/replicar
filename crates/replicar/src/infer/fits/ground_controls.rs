@@ -10,11 +10,14 @@ use glam::{Mat3A, Quat, Vec3A};
 use rocketsim::{Arena, BallState, CarControls, CarState};
 
 use super::ground_timing::{
-    ExactBallCache, FastCar, TickCtrl, is_soccar_fast_arena, quantized_tape_eq, roll_fast_ground,
-    soccar_world_for,
+    ExactBallCache, FastCar, FastPrefix, TickCtrl, pack_quantized_ctrl, quantized_tape_eq,
+    roll_fast_ground_mode,
 };
+#[cfg(test)]
+use super::ground_timing::{is_soccar_fast_arena, soccar_world_for};
 use super::seed_car;
 use crate::fast_air::quantize_axis_byte;
+use crate::fast_mesh::SoccarStaticWorld;
 use crate::fast_plane::FastPlaneConfig;
 
 /// Number of continuous control parameters `[d_s0, d_s1, d_t0, d_t1, d_s2]`.
@@ -23,17 +26,40 @@ const PARAMS: usize = 5;
 /// Total residual entries (`12` physics + `5` prior).
 const RESIDUALS: usize = 12 + PARAMS;
 
-/// Minimum physics cost before invoking continuous control fitting.
+/// Maximum interval length handled by continuous control refinement.
+const MAX_CTRL_TICKS: usize = 32;
+const MAX_CTRL_STATES: usize = MAX_CTRL_TICKS + 1;
+
+/// Minimum physics cost before invoking continuous control fitting on the Bullet fallback path.
 const SKIP_COST: f32 = 0.10;
+
+/// Lowered skip threshold used ONLY when the pure-Rust `FastCar` stepper is available (zero Bullet cost).
+const FAST_SKIP_COST: f32 = 0.035;
+
+/// Maximum LM iterations for the sub-`SKIP_COST` (`0.035..=0.10`) pure-Rust fast-polish tier.
+const FAST_POLISH_MAX_ITERS: usize = 2;
+
+/// Early-exit physics residual inside LM (polishes clean ground intervals toward the quantization floor).
+const LM_EARLY_EXIT_PHYS: f32 = 0.010;
+
+/// Squared-physics early-exit floor aligned with [`LM_EARLY_EXIT_PHYS`].
+const LM_EARLY_EXIT_PHYS_SQ: f32 = 5e-5;
+
+/// Minimum relative objective reduction on an accepted LM step before continuing to another iter.
+const LM_MIN_REL_IMPROVEMENT: f32 = 0.03;
+
+/// Early-exit physics residual during the discontinuous braking-cliff seed search.
+const CLIFF_EARLY_EXIT_PHYS: f32 = 0.06;
+
+/// Screening margin when ranking braking-cliff split ticks with `step_tick_probe` before exact verify.
+const CLIFF_PROBE_MARGIN: f32 = 0.08;
 
 /// Finite-difference step (large enough to span ~10 RocketSim int8 quantization steps).
 const FD_EPS: f32 = 0.08;
 
-/// Maximum Levenberg-Marquardt iterations per interval.
-const MAX_ITERS: usize = 4;
-
-/// Maximum refunded Broyden-to-FD Jacobian refreshes that do not consume `MAX_ITERS`.
-const MAX_BROYDEN_REFRESHES: u8 = 1;
+/// Maximum Levenberg-Marquardt iterations per interval (FD refreshes are never refunded beyond
+/// `MAX_ITERS`).
+const MAX_ITERS: usize = 3;
 
 /// Residual scales matching `ground_timing.rs`.
 const VEL_SCALE: f32 = 1.0 / 50.0;
@@ -86,10 +112,520 @@ pub(super) fn rot_err_vec(rot_mat: &Mat3A, target: Option<Quat>) -> Vec3A {
     }
 }
 
-/// Refines `tape`'s `steer` and `throttle` in place when doing so genuinely improves the end state.
-/// Returns `true` if `tape` was modified.
+#[inline]
+fn build_eval_result(
+    end: CarState,
+    all_on_ground: bool,
+    min_v_fwd: f32,
+    max_v_fwd: f32,
+    target: &GroundTarget,
+    p: &[f32; PARAMS],
+) -> Option<EvalResult> {
+    let r_pos = (end.phys.pos - target.pos) * target.pos_weight;
+    let r_vel = (end.phys.vel - target.vel) * VEL_SCALE;
+    let r_rot = rot_err_vec(&end.phys.rot_mat, target.rot) * ROT_SCALE;
+    let r_ang = (end.phys.ang_vel - target.ang_vel) * ANG_SCALE;
+    let r = [
+        r_pos.x,
+        r_pos.y,
+        r_pos.z,
+        r_vel.x,
+        r_vel.y,
+        r_vel.z,
+        r_rot.x,
+        r_rot.y,
+        r_rot.z,
+        r_ang.x,
+        r_ang.y,
+        r_ang.z,
+        REG[0] * p[0],
+        REG[1] * p[1],
+        REG[2] * p[2],
+        REG[3] * p[3],
+        REG[4] * p[4],
+    ];
+    if !r.iter().all(|v| v.is_finite()) {
+        return None;
+    }
+    let obj: f32 = r.iter().map(|v| v * v).sum();
+    let phys = r_pos.length() + r_vel.length() + r_rot.length() + r_ang.length();
+    Some(EvalResult {
+        r,
+        obj,
+        phys,
+        on_ground: end.is_on_ground(),
+        all_on_ground,
+        min_v_fwd,
+        max_v_fwd,
+        end_vel: end.phys.vel,
+        end_fwd: end.phys.rot_mat.x_axis,
+    })
+}
+
+#[inline]
+fn hash_bytes(bytes: &[u8]) -> u64 {
+    let mut h = 0xcbf29ce484222325u64;
+    for &b in bytes {
+        h = (h ^ u64::from(b)).wrapping_mul(0x100000001b3);
+    }
+    h
+}
+
+struct CtrlEvalCtx<'a> {
+    ball: BallState,
+    near_ball: bool,
+    state: CarState,
+    v0: f32,
+    now_tick: u64,
+    target: &'a GroundTarget,
+    fast_cfg: &'a FastPlaneConfig,
+    world: Option<&'a SoccarStaticWorld>,
+    fast_init: Option<FastCar>,
+}
+
+impl CtrlEvalCtx<'_> {
+    #[inline]
+    fn eval_bullet<const PROBE: bool>(
+        &self,
+        scratch: &mut Arena,
+        buf: &[TickCtrl],
+        p: &[f32; PARAMS],
+    ) -> Option<EvalResult> {
+        if self.near_ball {
+            scratch.set_ball_state(self.ball);
+        }
+        seed_car(scratch, self.state, self.now_tick);
+        let mut all_gnd = self.state.is_on_ground();
+        let mut min_vf = self.v0;
+        let mut max_vf = self.v0;
+        let n = buf.len();
+        for (k, c) in buf.iter().enumerate() {
+            scratch.set_car_controls(
+                0,
+                CarControls {
+                    throttle: c.throttle,
+                    steer: c.steer,
+                    handbrake: c.handbrake,
+                    boost: c.boost,
+                    ..CarControls::default()
+                },
+            );
+            if PROBE {
+                scratch.step_tick_probe();
+            } else {
+                scratch.step_tick();
+            }
+            let st = scratch.get_car_state(0);
+            all_gnd &= st.is_on_ground();
+            if k + 1 < n {
+                let vf = st.phys.vel.dot(st.phys.rot_mat.x_axis);
+                min_vf = min_vf.min(vf);
+                max_vf = max_vf.max(vf);
+            }
+        }
+        build_eval_result(
+            *scratch.get_car_state(0),
+            all_gnd,
+            min_vf,
+            max_vf,
+            self.target,
+            p,
+        )
+    }
+
+    #[inline]
+    fn eval_fast<const PROBE: bool>(
+        &self,
+        scratch: &mut Arena,
+        ball_parked: &mut bool,
+        ball_cache: &mut ExactBallCache,
+        buf: &[TickCtrl],
+        p: &[f32; PARAMS],
+    ) -> Option<EvalResult> {
+        let init = self.fast_init?;
+        let mut all_gnd = self.state.is_on_ground();
+        let mut min_vf = self.v0;
+        let mut max_vf = self.v0;
+        let n = buf.len();
+        let on_step = |k: usize, st: &CarState| {
+            all_gnd &= st.is_on_ground();
+            if k + 1 < n {
+                let vf = st.phys.vel.dot(st.phys.rot_mat.x_axis);
+                min_vf = min_vf.min(vf);
+                max_vf = max_vf.max(vf);
+            }
+        };
+        let end_car = roll_fast_ground_mode::<PROBE>(
+            init,
+            self.fast_cfg,
+            self.world,
+            scratch,
+            ball_parked,
+            ball_cache,
+            buf,
+            on_step,
+        )?;
+        build_eval_result(
+            end_car.into_state(),
+            all_gnd,
+            min_vf,
+            max_vf,
+            self.target,
+            p,
+        )
+    }
+
+    /// Evaluates `buf` via `FastCar` first, falling back to Bullet only when `allow_bullet` is
+    /// `true`. Returns `(result, used_fast)`.
+    #[inline]
+    fn eval_buf<const PROBE: bool>(
+        &self,
+        scratch: &mut Arena,
+        ball_parked: &mut bool,
+        ball_cache: &mut ExactBallCache,
+        buf: &[TickCtrl],
+        p: &[f32; PARAMS],
+        allow_bullet: bool,
+    ) -> Option<(EvalResult, bool)> {
+        if let Some(res) = self.eval_fast::<PROBE>(scratch, ball_parked, ball_cache, buf, p) {
+            return Some((res, true));
+        }
+        if !allow_bullet {
+            return None;
+        }
+        self.eval_bullet::<PROBE>(scratch, buf, p)
+            .map(|res| (res, false))
+    }
+}
+
+/// Stack-only braking-cliff seed & 1-tick throttle-step search with isolated probe [`FastPrefix`]
+/// reuse: split ticks are screened with `PROBE = true` (`step_tick_probe`) and only the winning
+/// top-2 candidates (plus any candidate below `CLIFF_EARLY_EXIT_PHYS + CLIFF_PROBE_MARGIN`) are
+/// verified with exact `PROBE = false` (`step_tick`). Kept out-of-line so non-braking intervals
+/// never touch its stack arrays.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn refine_ground_controls(
+#[inline(never)]
+fn search_braking_cliff(
+    ectx: &CtrlEvalCtx<'_>,
+    scratch: &mut Arena,
+    ball_parked: &mut bool,
+    ball_cache: &mut ExactBallCache,
+    orig_base: &[TickCtrl],
+    alt_val: f32,
+    base_on_ground: bool,
+    start_phys: f32,
+    cur_obj: f32,
+    allow_bullet: bool,
+    cand: &mut [TickCtrl],
+    best_step_buf: &mut [TickCtrl],
+) -> Option<EvalResult> {
+    const MAX_SEEN: usize = 192;
+    const ZERO_CTRL: TickCtrl = TickCtrl {
+        throttle: 0.0,
+        steer: 0.0,
+        handbrake: false,
+        boost: false,
+    };
+    let n = orig_base.len();
+    let p_zero = [0.0; PARAMS];
+    let mut seen_cliff = [[0u8; MAX_CTRL_TICKS]; MAX_SEEN];
+    let mut seen_hashes = [0u64; MAX_SEEN];
+    let mut base_thr = [0u8; MAX_CTRL_TICKS];
+    for (k, c) in orig_base.iter().enumerate() {
+        base_thr[k] = quantize_axis_byte(c.throttle);
+    }
+    seen_cliff[0] = base_thr;
+    seen_hashes[0] = hash_bytes(&base_thr[..n]);
+    let mut seen_len = 1usize;
+    let mut cand_thr = [0u8; MAX_CTRL_TICKS];
+    let mut best_step: Option<EvalResult> = None;
+
+    for &val in &[alt_val, 0.0f32] {
+        cand.copy_from_slice(orig_base);
+        let qv = quantize_axis_byte(val);
+        for (k, c) in cand.iter_mut().enumerate() {
+            c.throttle = val;
+            cand_thr[k] = qv;
+        }
+        let h = hash_bytes(&cand_thr[..n]);
+        if (0..seen_len).any(|i| seen_hashes[i] == h && seen_cliff[i][..n] == cand_thr[..n]) {
+            continue;
+        }
+        if seen_len < MAX_SEEN {
+            seen_cliff[seen_len] = cand_thr;
+            seen_hashes[seen_len] = h;
+            seen_len += 1;
+        }
+        if let Some((res, _)) = ectx.eval_buf::<false>(
+            scratch,
+            ball_parked,
+            ball_cache,
+            cand,
+            &p_zero,
+            allow_bullet,
+        ) && res.on_ground == base_on_ground
+            && res.phys < start_phys * 0.78
+            && res.phys < start_phys - 0.25
+            && res.obj < best_step.as_ref().map_or(cur_obj - 0.15, |b| b.obj - 1e-4)
+        {
+            best_step_buf.copy_from_slice(cand);
+            best_step = Some(res);
+            if best_step
+                .as_ref()
+                .is_some_and(|b| b.phys < CLIFF_EARLY_EXIT_PHYS)
+            {
+                return best_step;
+            }
+        }
+    }
+
+    if n >= 2 {
+        let mut pfx = FastPrefix::<MAX_CTRL_STATES, true>::new();
+        let mut pref_all_gnd = [false; MAX_CTRL_STATES];
+        let mut pref_min_vf = [0.0f32; MAX_CTRL_STATES];
+        let mut pref_max_vf = [0.0f32; MAX_CTRL_STATES];
+        let mut pos_buf = [Vec3A::ZERO; MAX_CTRL_STATES];
+        let mut top_obj = [f32::INFINITY; 2];
+        let mut top_seq = [usize::MAX; 2];
+        let mut top_buf = [[ZERO_CTRL; MAX_CTRL_TICKS]; 2];
+        let mut seq_ctr = 0usize;
+        let has_nonzero = orig_base.iter().any(|c| c.throttle.abs() > 0.05);
+        let has_opposite = orig_base.iter().any(|c| c.throttle * alt_val < -0.05);
+        let mut try_split_pair = |v_a: Option<f32>, v_b: Option<f32>| {
+            if best_step
+                .as_ref()
+                .is_some_and(|b| b.phys < CLIFF_EARLY_EXIT_PHYS)
+            {
+                return;
+            }
+            let qa = v_a.map(quantize_axis_byte);
+            let qb = v_b.map(quantize_axis_byte);
+            for start_a in [false, true] {
+                if best_step
+                    .as_ref()
+                    .is_some_and(|b| b.phys < CLIFF_EARLY_EXIT_PHYS)
+                {
+                    return;
+                }
+                let (v_pre, q_pre, v_suf, q_suf) = if start_a {
+                    (v_a, qa, v_b, qb)
+                } else {
+                    (v_b, qb, v_a, qa)
+                };
+                // Build the shared `0..n - 1` probe prefix once for this `start_a` polarity.
+                pfx.clear();
+                if let Some(mut fast) = ectx.fast_init {
+                    let p0 = fast.state().phys.pos;
+                    pos_buf[0] = p0;
+                    let mut ue = false;
+                    if ball_cache.check_step(scratch, ball_parked, &pos_buf, 0, &mut ue) {
+                        pfx.set_root(fast, p0, ue);
+                        pref_all_gnd[0] = ectx.state.is_on_ground();
+                        pref_min_vf[0] = ectx.v0;
+                        pref_max_vf[0] = ectx.v0;
+                        for (k, &orig_c) in orig_base[..n - 1].iter().enumerate() {
+                            let mut c = orig_c;
+                            if let Some(val) = v_pre {
+                                c.throttle = val;
+                            }
+                            let ctrl = CarControls {
+                                throttle: c.throttle,
+                                steer: c.steer,
+                                handbrake: c.handbrake,
+                                boost: c.boost,
+                                ..CarControls::default()
+                            };
+                            if !fast.step_tick_probe(ectx.fast_cfg, ectx.world, ctrl) {
+                                break;
+                            }
+                            let step = k + 1;
+                            let st = fast.state();
+                            pos_buf[step] = st.phys.pos;
+                            let was_exact = ue;
+                            if !ball_cache.check_step(scratch, ball_parked, &pos_buf, step, &mut ue)
+                            {
+                                if !was_exact {
+                                    pfx.clear();
+                                }
+                                break;
+                            }
+                            pref_all_gnd[step] = pref_all_gnd[k] & st.is_on_ground();
+                            let vf = st.phys.vel.dot(st.phys.rot_mat.x_axis);
+                            pref_min_vf[step] = pref_min_vf[k].min(vf);
+                            pref_max_vf[step] = pref_max_vf[k].max(vf);
+                            pfx.write_step(step, pack_quantized_ctrl(c), fast, st.phys.pos, ue);
+                        }
+                    }
+                }
+                for split in 1..n {
+                    cand.copy_from_slice(orig_base);
+                    for (k, c) in cand.iter_mut().enumerate() {
+                        let (v, q) = if k < split {
+                            (v_pre, q_pre)
+                        } else {
+                            (v_suf, q_suf)
+                        };
+                        if let Some(val) = v {
+                            c.throttle = val;
+                            cand_thr[k] = q.unwrap_or(base_thr[k]);
+                        } else {
+                            cand_thr[k] = base_thr[k];
+                        }
+                    }
+                    let h = hash_bytes(&cand_thr[..n]);
+                    if (0..seen_len)
+                        .any(|i| seen_hashes[i] == h && seen_cliff[i][..n] == cand_thr[..n])
+                    {
+                        continue;
+                    }
+                    if seen_len < MAX_SEEN {
+                        seen_cliff[seen_len] = cand_thr;
+                        seen_hashes[seen_len] = h;
+                        seen_len += 1;
+                    }
+                    let seq = seq_ctr;
+                    seq_ctr += 1;
+                    let fast_res = if pfx.count > split {
+                        let mut fast = pfx.car(split);
+                        pos_buf[..=split].copy_from_slice(&pfx.pos[..=split]);
+                        let mut ue = pfx.using_exact;
+                        let mut all_gnd = pref_all_gnd[split];
+                        let mut min_vf = pref_min_vf[split];
+                        let mut max_vf = pref_max_vf[split];
+                        let mut ok = true;
+                        for (k, c) in cand.iter().enumerate().skip(split) {
+                            let ctrl = CarControls {
+                                throttle: c.throttle,
+                                steer: c.steer,
+                                handbrake: c.handbrake,
+                                boost: c.boost,
+                                ..CarControls::default()
+                            };
+                            if !fast.step_tick_probe(ectx.fast_cfg, ectx.world, ctrl) {
+                                ok = false;
+                                break;
+                            }
+                            let step = k + 1;
+                            let st = fast.state();
+                            pos_buf[step] = st.phys.pos;
+                            let was_exact = ue;
+                            if !ball_cache.check_step(scratch, ball_parked, &pos_buf, step, &mut ue)
+                            {
+                                if !was_exact {
+                                    pfx.clear();
+                                }
+                                ok = false;
+                                break;
+                            }
+                            all_gnd &= st.is_on_ground();
+                            if k + 1 < n {
+                                let vf = st.phys.vel.dot(st.phys.rot_mat.x_axis);
+                                min_vf = min_vf.min(vf);
+                                max_vf = max_vf.max(vf);
+                            }
+                        }
+                        ok.then(|| (fast.into_state(), all_gnd, min_vf, max_vf))
+                    } else {
+                        None
+                    };
+                    let probe_eval = if let Some((end, all_gnd, min_vf, max_vf)) = fast_res {
+                        build_eval_result(end, all_gnd, min_vf, max_vf, ectx.target, &p_zero)
+                    } else if allow_bullet {
+                        ectx.eval_bullet::<true>(scratch, cand, &p_zero)
+                    } else {
+                        None
+                    };
+                    if let Some(pres) = probe_eval
+                        && pres.on_ground == base_on_ground
+                        && pres.phys < start_phys * 0.75 + CLIFF_PROBE_MARGIN
+                        && pres.phys < start_phys - 0.30 + CLIFF_PROBE_MARGIN
+                    {
+                        if pres.phys < CLIFF_EARLY_EXIT_PHYS + CLIFF_PROBE_MARGIN {
+                            if let Some((eres, _)) = ectx.eval_buf::<false>(
+                                scratch,
+                                ball_parked,
+                                ball_cache,
+                                cand,
+                                &p_zero,
+                                allow_bullet,
+                            ) && eres.on_ground == base_on_ground
+                                && eres.phys < start_phys * 0.75
+                                && eres.phys < start_phys - 0.30
+                                && eres.obj
+                                    < best_step.as_ref().map_or(cur_obj - 0.20, |b| b.obj - 1e-4)
+                            {
+                                best_step_buf.copy_from_slice(cand);
+                                best_step = Some(eres);
+                                if best_step
+                                    .as_ref()
+                                    .is_some_and(|b| b.phys < CLIFF_EARLY_EXIT_PHYS)
+                                {
+                                    return;
+                                }
+                            }
+                        } else if pres.obj < top_obj[0] {
+                            top_obj[1] = top_obj[0];
+                            top_seq[1] = top_seq[0];
+                            let (first, second) = top_buf.split_at_mut(1);
+                            second[0][..n].copy_from_slice(&first[0][..n]);
+                            top_obj[0] = pres.obj;
+                            top_seq[0] = seq;
+                            top_buf[0][..n].copy_from_slice(cand);
+                        } else if pres.obj < top_obj[1] {
+                            top_obj[1] = pres.obj;
+                            top_seq[1] = seq;
+                            top_buf[1][..n].copy_from_slice(cand);
+                        }
+                    }
+                }
+            }
+        };
+        try_split_pair(Some(alt_val), None);
+        if has_nonzero {
+            try_split_pair(Some(0.0), None);
+        }
+        if has_opposite {
+            try_split_pair(Some(alt_val), Some(0.0));
+        }
+        if best_step
+            .as_ref()
+            .is_none_or(|b| b.phys >= CLIFF_EARLY_EXIT_PHYS)
+        {
+            let order = if top_seq[1] < top_seq[0] {
+                [1usize, 0]
+            } else {
+                [0usize, 1]
+            };
+            for slot in order {
+                if !top_obj[slot].is_finite() {
+                    continue;
+                }
+                let buf = &top_buf[slot][..n];
+                if let Some((eres, _)) = ectx.eval_buf::<false>(
+                    scratch,
+                    ball_parked,
+                    ball_cache,
+                    buf,
+                    &p_zero,
+                    allow_bullet,
+                ) && eres.on_ground == base_on_ground
+                    && eres.phys < start_phys * 0.75
+                    && eres.phys < start_phys - 0.30
+                    && eres.obj < best_step.as_ref().map_or(cur_obj - 0.20, |b| b.obj - 1e-4)
+                {
+                    best_step_buf.copy_from_slice(buf);
+                    best_step = Some(eres);
+                }
+            }
+        }
+    }
+    best_step
+}
+
+/// Convenience entry point for standalone tests that initializes [`FastCar`] once per call.
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+fn refine_ground_controls(
     scratch: &mut Arena,
     ball_parked: &mut bool,
     ball: BallState,
@@ -101,10 +637,62 @@ pub(super) fn refine_ground_controls(
     tape: &mut [TickCtrl],
     base_phys: f32,
 ) -> bool {
+    let fast_cfg = FastPlaneConfig::for_config(*scratch.cars()[0].get_config());
+    let soccar_fast = is_soccar_fast_arena(scratch);
+    let world = soccar_world_for(scratch);
+    let fast_init = FastCar::init(&state, &fast_cfg, soccar_fast, world);
+    refine_ground_controls_with_fast(
+        scratch,
+        ball_parked,
+        ball,
+        near_ball,
+        exact_ball,
+        state,
+        now_tick,
+        target,
+        tape,
+        base_phys,
+        &fast_cfg,
+        world,
+        fast_init,
+    )
+}
+
+/// Refines `tape`'s `steer` and `throttle` in place when doing so genuinely improves the end state,
+/// reusing the caller's hoisted [`FastCar`] initialization across all candidate rollouts.
+/// Returns `true` if `tape` was modified.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn refine_ground_controls_with_fast(
+    scratch: &mut Arena,
+    ball_parked: &mut bool,
+    ball: BallState,
+    near_ball: bool,
+    exact_ball: Option<&mut ExactBallCache>,
+    state: CarState,
+    now_tick: u64,
+    target: &GroundTarget,
+    tape: &mut [TickCtrl],
+    base_phys: f32,
+    fast_cfg: &FastPlaneConfig,
+    world: Option<&SoccarStaticWorld>,
+    fast_init: Option<FastCar>,
+) -> bool {
     let n = tape.len();
-    if n < 2 || !base_phys.is_finite() || base_phys <= SKIP_COST {
+    let skip_cost = if fast_init.is_some() {
+        FAST_SKIP_COST
+    } else {
+        SKIP_COST
+    };
+    if n < 2 || !base_phys.is_finite() || base_phys <= skip_cost {
         return false;
     }
+    let fast_polish = fast_init.is_some() && base_phys <= SKIP_COST;
+    let allow_bullet = !fast_polish;
+    let max_iters = if fast_polish {
+        FAST_POLISH_MAX_ITERS
+    } else {
+        MAX_ITERS
+    };
     let all_boost = tape.iter().all(|c| c.boost);
     let active = [
         true,
@@ -113,7 +701,7 @@ pub(super) fn refine_ground_controls(
         !all_boost && n >= 4 && target.known_tick,
         n >= 8 && target.known_tick,
     ];
-    if n > 32 {
+    if n > MAX_CTRL_TICKS {
         return false;
     }
     let mut orig_base_arr = [TickCtrl {
@@ -121,7 +709,7 @@ pub(super) fn refine_ground_controls(
         steer: 0.0,
         handbrake: false,
         boost: false,
-    }; 32];
+    }; MAX_CTRL_TICKS];
     let mut base_arr = orig_base_arr;
     let mut work_arr = orig_base_arr;
     let mut cur_arr = orig_base_arr;
@@ -138,9 +726,6 @@ pub(super) fn refine_ground_controls(
     let cand = &mut cand_arr[..n];
     let best_step_buf = &mut best_step_arr[..n];
 
-    let fast_cfg = FastPlaneConfig::for_config(*scratch.cars()[0].get_config());
-    let soccar_fast = is_soccar_fast_arena(scratch);
-    let world = soccar_world_for(scratch);
     let can_boost = state.is_boosting || tape.iter().any(|c| c.boost);
     let mut local_ball_cache;
     let ball_cache = match exact_ball {
@@ -151,109 +736,18 @@ pub(super) fn refine_ground_controls(
             &mut local_ball_cache
         }
     };
-    let fast_init = FastCar::init(&state, &fast_cfg, soccar_fast, world);
 
-    let eval_buf = |scratch: &mut Arena,
-                    ball_parked: &mut bool,
-                    ball_cache: &mut ExactBallCache,
-                    buf: &[TickCtrl],
-                    p: &[f32; PARAMS]|
-     -> Option<EvalResult> {
-        let v0 = state.phys.vel.dot(state.phys.rot_mat.x_axis);
-        let fast_end = fast_init.and_then(|init| {
-            let mut all_gnd = state.is_on_ground();
-            let mut min_vf = v0;
-            let mut max_vf = v0;
-            let end_car = roll_fast_ground(
-                init,
-                &fast_cfg,
-                world,
-                scratch,
-                ball_parked,
-                ball_cache,
-                buf,
-                |k, st| {
-                    all_gnd &= st.is_on_ground();
-                    if k + 1 < buf.len() {
-                        let vf = st.phys.vel.dot(st.phys.rot_mat.x_axis);
-                        min_vf = min_vf.min(vf);
-                        max_vf = max_vf.max(vf);
-                    }
-                },
-            )?;
-            Some((end_car.into_state(), all_gnd, min_vf, max_vf))
-        });
-        let (end, all_on_ground, min_v_fwd, max_v_fwd) = if let Some(res) = fast_end {
-            res
-        } else {
-            if near_ball {
-                scratch.set_ball_state(ball);
-            }
-            seed_car(scratch, state, now_tick);
-            let mut all_gnd = state.is_on_ground();
-            let mut min_vf = v0;
-            let mut max_vf = v0;
-            for (k, c) in buf.iter().enumerate() {
-                scratch.set_car_controls(
-                    0,
-                    CarControls {
-                        throttle: c.throttle,
-                        steer: c.steer,
-                        handbrake: c.handbrake,
-                        boost: c.boost,
-                        ..CarControls::default()
-                    },
-                );
-                scratch.step_tick();
-                let st = scratch.get_car_state(0);
-                all_gnd &= st.is_on_ground();
-                if k + 1 < buf.len() {
-                    let vf = st.phys.vel.dot(st.phys.rot_mat.x_axis);
-                    min_vf = min_vf.min(vf);
-                    max_vf = max_vf.max(vf);
-                }
-            }
-            (*scratch.get_car_state(0), all_gnd, min_vf, max_vf)
-        };
-        let r_pos = (end.phys.pos - target.pos) * target.pos_weight;
-        let r_vel = (end.phys.vel - target.vel) * VEL_SCALE;
-        let r_rot = rot_err_vec(&end.phys.rot_mat, target.rot) * ROT_SCALE;
-        let r_ang = (end.phys.ang_vel - target.ang_vel) * ANG_SCALE;
-        let r = [
-            r_pos.x,
-            r_pos.y,
-            r_pos.z,
-            r_vel.x,
-            r_vel.y,
-            r_vel.z,
-            r_rot.x,
-            r_rot.y,
-            r_rot.z,
-            r_ang.x,
-            r_ang.y,
-            r_ang.z,
-            REG[0] * p[0],
-            REG[1] * p[1],
-            REG[2] * p[2],
-            REG[3] * p[3],
-            REG[4] * p[4],
-        ];
-        if !r.iter().all(|v| v.is_finite()) {
-            return None;
-        }
-        let obj: f32 = r.iter().map(|v| v * v).sum();
-        let phys = r_pos.length() + r_vel.length() + r_rot.length() + r_ang.length();
-        Some(EvalResult {
-            r,
-            obj,
-            phys,
-            on_ground: end.is_on_ground(),
-            all_on_ground,
-            min_v_fwd,
-            max_v_fwd,
-            end_vel: end.phys.vel,
-            end_fwd: end.phys.rot_mat.x_axis,
-        })
+    let v0 = state.phys.vel.dot(state.phys.rot_mat.x_axis);
+    let ectx = CtrlEvalCtx {
+        ball,
+        near_ball,
+        state,
+        v0,
+        now_tick,
+        target,
+        fast_cfg,
+        world,
+        fast_init,
     };
 
     let apply_params = |base: &[TickCtrl], p: &[f32; PARAMS], out: &mut [TickCtrl]| {
@@ -269,7 +763,9 @@ pub(super) fn refine_ground_controls(
     };
 
     let mut p = [0.0f32; PARAMS];
-    let Some(base_res) = eval_buf(scratch, ball_parked, ball_cache, base, &p) else {
+    let Some((base_res, _)) =
+        ectx.eval_buf::<false>(scratch, ball_parked, ball_cache, base, &p, allow_bullet)
+    else {
         return false;
     };
     let base_on_ground = base_res.on_ground;
@@ -283,8 +779,8 @@ pub(super) fn refine_ground_controls(
     // throttle = 0, so local FD cannot cross into/out of braking or place mid-interval
     // brake<->coast transitions. Require strong physics drop so noisy low-speed landings never
     // trigger spurious braking steps.
-    if !all_boost {
-        let v_fwd = state.phys.vel.dot(state.phys.rot_mat.x_axis);
+    if !all_boost && !fast_polish {
+        let v_fwd = v0;
         let dv_fwd = (target.vel - cur_res.end_vel).dot(cur_res.end_fwd);
         let alt_val = if (v_fwd > 120.0 && dv_fwd < -50.0)
             || (v_fwd < -120.0 && dv_fwd < -50.0 && orig_base.iter().any(|c| c.throttle > 0.0))
@@ -297,94 +793,25 @@ pub(super) fn refine_ground_controls(
         } else {
             None
         };
-        if let Some(alt_val) = alt_val {
-            let mut seen_cliff: Vec<[u8; 32]> = Vec::with_capacity(32);
-            let mut base_thr = [0u8; 32];
-            for (k, c) in orig_base.iter().enumerate() {
-                base_thr[k] = quantize_axis_byte(c.throttle);
-            }
-            seen_cliff.push(base_thr);
-            let mut cand_thr = [0u8; 32];
-            let mut best_step: Option<EvalResult> = None;
-            for &val in &[alt_val, 0.0f32] {
-                cand.copy_from_slice(orig_base);
-                let qv = quantize_axis_byte(val);
-                for (k, c) in cand.iter_mut().enumerate() {
-                    c.throttle = val;
-                    cand_thr[k] = qv;
-                }
-                if seen_cliff.iter().any(|s| s[..n] == cand_thr[..n]) {
-                    continue;
-                }
-                seen_cliff.push(cand_thr);
-                if let Some(res) = eval_buf(scratch, ball_parked, ball_cache, cand, &[0.0; PARAMS])
-                    && res.on_ground == base_on_ground
-                    && res.phys < start_phys * 0.78
-                    && res.phys < start_phys - 0.25
-                    && res.obj
-                        < best_step
-                            .as_ref()
-                            .map_or(cur_res.obj - 0.15, |b| b.obj - 1e-4)
-                {
-                    best_step_buf.copy_from_slice(cand);
-                    best_step = Some(res);
-                }
-            }
-            if n >= 2 {
-                let has_nonzero = orig_base.iter().any(|c| c.throttle.abs() > 0.05);
-                let has_opposite = orig_base.iter().any(|c| c.throttle * alt_val < -0.05);
-                let mut try_split_pair = |v_a: Option<f32>, v_b: Option<f32>| {
-                    let qa = v_a.map(quantize_axis_byte);
-                    let qb = v_b.map(quantize_axis_byte);
-                    for split in 1..n {
-                        for start_a in [false, true] {
-                            cand.copy_from_slice(orig_base);
-                            for (k, c) in cand.iter_mut().enumerate() {
-                                let (v, q) = if (k < split) == start_a {
-                                    (v_a, qa)
-                                } else {
-                                    (v_b, qb)
-                                };
-                                if let Some(val) = v {
-                                    c.throttle = val;
-                                    cand_thr[k] = q.unwrap_or(base_thr[k]);
-                                } else {
-                                    cand_thr[k] = base_thr[k];
-                                }
-                            }
-                            if seen_cliff.iter().any(|s| s[..n] == cand_thr[..n]) {
-                                continue;
-                            }
-                            seen_cliff.push(cand_thr);
-                            if let Some(res) =
-                                eval_buf(scratch, ball_parked, ball_cache, cand, &[0.0; PARAMS])
-                                && res.on_ground == base_on_ground
-                                && res.phys < start_phys * 0.75
-                                && res.phys < start_phys - 0.30
-                                && res.obj
-                                    < best_step
-                                        .as_ref()
-                                        .map_or(cur_res.obj - 0.20, |b| b.obj - 1e-4)
-                            {
-                                best_step_buf.copy_from_slice(cand);
-                                best_step = Some(res);
-                            }
-                        }
-                    }
-                };
-                try_split_pair(Some(alt_val), None);
-                if has_nonzero {
-                    try_split_pair(Some(0.0), None);
-                }
-                if has_opposite {
-                    try_split_pair(Some(alt_val), Some(0.0));
-                }
-            }
-            if let Some(res) = best_step {
-                base.copy_from_slice(best_step_buf);
-                cur_tape.copy_from_slice(best_step_buf);
-                cur_res = res;
-            }
+        if let Some(alt_val) = alt_val
+            && let Some(res) = search_braking_cliff(
+                &ectx,
+                scratch,
+                ball_parked,
+                ball_cache,
+                orig_base,
+                alt_val,
+                base_on_ground,
+                start_phys,
+                cur_res.obj,
+                allow_bullet,
+                cand,
+                best_step_buf,
+            )
+        {
+            base.copy_from_slice(best_step_buf);
+            cur_tape.copy_from_slice(best_step_buf);
+            cur_res = res;
         }
     }
 
@@ -395,16 +822,28 @@ pub(super) fn refine_ground_controls(
     let mut zero_phys_mask = [false; PARAMS];
     let mut sat_masked = [false; PARAMS];
     let mut jac_thr_sat = 0i8;
-    let mut broyden_refreshes = 0u8;
     let mut iter = 0usize;
 
-    'outer: while iter < MAX_ITERS {
+    'outer: while iter < max_iters {
+        if cur_res.phys < LM_EARLY_EXIT_PHYS {
+            break;
+        }
         let phys_sq: f32 = cur_res.r[..12].iter().map(|v| v * v).sum();
-        if phys_sq < 0.004 {
+        if phys_sq < LM_EARLY_EXIT_PHYS_SQ {
             break;
         }
         if !jac_valid {
-            // Build finite-difference Jacobian with inward probing at +/-1 saturation.
+            // Build finite-difference Jacobian using unquantized `PROBE = true` (`step_tick_probe`)
+            // against a consistent lazily-rolled `probe_base` (never mixing Fast and Bullet probe
+            // residuals, and never mixing probe and exact residuals).
+            #[derive(Clone, Copy)]
+            enum FdProbeBase {
+                Uninit,
+                Fast([f32; 12]),
+                Bullet([f32; 12]),
+                Exact,
+            }
+            let mut probe_base = FdProbeBase::Uninit;
             jac = [[0.0f32; PARAMS]; RESIDUALS];
             zero_phys_mask = [false; PARAMS];
             sat_masked = [false; PARAMS];
@@ -456,15 +895,74 @@ pub(super) fn refine_ground_controls(
                     any_col = true;
                     continue;
                 }
-                let Some(try_res) = eval_buf(scratch, ball_parked, ball_cache, probe_tape, &p_try)
-                else {
+                if matches!(probe_base, FdProbeBase::Uninit) {
+                    let amortize = fast_init.is_some() || active[j + 1..].iter().any(|&a| a);
+                    probe_base = if amortize
+                        && let Some((pb, used_fast)) = ectx.eval_buf::<true>(
+                            scratch,
+                            ball_parked,
+                            ball_cache,
+                            cur_tape,
+                            &p,
+                            allow_bullet,
+                        ) {
+                        let mut r12 = [0.0f32; 12];
+                        r12.copy_from_slice(&pb.r[..12]);
+                        if used_fast {
+                            FdProbeBase::Fast(r12)
+                        } else {
+                            FdProbeBase::Bullet(r12)
+                        }
+                    } else {
+                        FdProbeBase::Exact
+                    };
+                }
+                let col_eval: Option<(EvalResult, &[f32])> = match probe_base {
+                    FdProbeBase::Fast(ref base_r) => {
+                        if let Some(tr) = ectx.eval_fast::<true>(
+                            scratch,
+                            ball_parked,
+                            ball_cache,
+                            probe_tape,
+                            &p_try,
+                        ) {
+                            Some((tr, base_r.as_slice()))
+                        } else if allow_bullet {
+                            ectx.eval_buf::<false>(
+                                scratch,
+                                ball_parked,
+                                ball_cache,
+                                probe_tape,
+                                &p_try,
+                                true,
+                            )
+                            .map(|(tr, _)| (tr, &cur_res.r[..12]))
+                        } else {
+                            None
+                        }
+                    }
+                    FdProbeBase::Bullet(ref base_r) => ectx
+                        .eval_bullet::<true>(scratch, probe_tape, &p_try)
+                        .map(|tr| (tr, base_r.as_slice())),
+                    FdProbeBase::Exact | FdProbeBase::Uninit => ectx
+                        .eval_buf::<false>(
+                            scratch,
+                            ball_parked,
+                            ball_cache,
+                            probe_tape,
+                            &p_try,
+                            allow_bullet,
+                        )
+                        .map(|(tr, _)| (tr, &cur_res.r[..12])),
+                };
+                let Some((try_res, ref_r)) = col_eval else {
                     zero_phys_mask[j] = true;
                     continue;
                 };
                 let inv_step = 1.0 / chosen_step;
                 let mut col_nonzero = false;
                 for i in 0..12 {
-                    let deriv = (try_res.r[i] - cur_res.r[i]) * inv_step;
+                    let deriv = (try_res.r[i] - ref_r[i]) * inv_step;
                     jac[i][j] = deriv;
                     col_nonzero |= deriv != 0.0;
                 }
@@ -506,7 +1004,7 @@ pub(super) fn refine_ground_controls(
         }
 
         let prev_lambda = lambda;
-        let can_refresh = broyden_refreshes < MAX_BROYDEN_REFRESHES || iter + 1 < MAX_ITERS;
+        let can_refresh = iter + 1 < max_iters;
         let mut accepted = false;
         let mut refresh_fd = false;
         for trial in 0..3 {
@@ -540,7 +1038,14 @@ pub(super) fn refine_ground_controls(
             apply_params(base, &p_new, work);
             let same_quant = quantized_tape_eq(work, cur_tape);
             if !same_quant
-                && let Some(new_res) = eval_buf(scratch, ball_parked, ball_cache, work, &p_new)
+                && let Some((new_res, _)) = ectx.eval_buf::<false>(
+                    scratch,
+                    ball_parked,
+                    ball_cache,
+                    work,
+                    &p_new,
+                    allow_bullet,
+                )
                 && new_res.on_ground == base_on_ground
                 && new_res.obj < cur_res.obj - 1e-5
             {
@@ -553,7 +1058,11 @@ pub(super) fn refine_ground_controls(
                     s_norm2 += s[j] * s[j];
                 }
                 let step_norm = s_norm2.sqrt();
-                if (actual_red < cur_obj * 2e-3 && actual_red < 1e-3) || step_norm < 0.015 {
+                if new_res.phys < LM_EARLY_EXIT_PHYS
+                    || actual_red < cur_obj * LM_MIN_REL_IMPROVEMENT
+                    || step_norm < 0.015
+                    || iter + 1 >= max_iters
+                {
                     cur_res = new_res;
                     cur_tape.copy_from_slice(work);
                     break 'outer;
@@ -600,11 +1109,7 @@ pub(super) fn refine_ground_controls(
         }
         if refresh_fd {
             lambda = prev_lambda;
-            if broyden_refreshes < MAX_BROYDEN_REFRESHES {
-                broyden_refreshes += 1;
-            } else {
-                iter += 1;
-            }
+            iter += 1;
             continue;
         }
         if !accepted {
@@ -614,11 +1119,16 @@ pub(super) fn refine_ground_controls(
     }
 
     // Acceptance, ground-contact preservation, and unmodelled-bump guard.
+    let (min_obj_drop, min_phys_drop, max_phys_ratio) = if fast_polish {
+        (2e-5f32, 0.010f32, 0.90f32)
+    } else {
+        (1e-4f32, 0.03f32, 0.92f32)
+    };
     let genuine = cur_res.phys.is_finite()
         && cur_res.on_ground == base_on_ground
-        && cur_res.obj < base_obj - 1e-4
-        && cur_res.phys < start_phys - 0.03
-        && cur_res.phys < start_phys * 0.92;
+        && cur_res.obj < base_obj - min_obj_drop
+        && cur_res.phys < start_phys - min_phys_drop
+        && cur_res.phys < start_phys * max_phys_ratio;
     let bump_safe = start_phys <= 5.0 || cur_res.phys < start_phys * 0.60;
     if !genuine || !bump_safe {
         return false;
@@ -1315,27 +1825,198 @@ mod tests {
         assert!(ball_cache.is_populated());
         assert!(!mesh_parked);
 
+        // `FastMeshCar` parked-ball and `ExactBallCache` runs must stay strictly bit-identical;
+        // `FastMeshCar` vs Bullet use `FastMeshCar::step_tick_probe` vs `Arena::step_tick_probe`
+        // for FD Jacobian columns (exact `step_tick` for baseline and accepted trials), so check
+        // close numerical parity on controls and exact post-fit physics cost.
         for k in 0..N {
             assert_eq!(
-                tape_mesh[k].throttle.to_bits(),
-                tape_bullet[k].throttle.to_bits(),
-                "mesh throttle tick {k}"
-            );
-            assert_eq!(
-                tape_mesh[k].steer.to_bits(),
-                tape_bullet[k].steer.to_bits(),
-                "mesh steer tick {k}"
-            );
-            assert_eq!(
                 tape_mesh_ball[k].throttle.to_bits(),
-                tape_bullet[k].throttle.to_bits(),
+                tape_mesh[k].throttle.to_bits(),
                 "mesh+ball throttle tick {k}"
             );
             assert_eq!(
                 tape_mesh_ball[k].steer.to_bits(),
-                tape_bullet[k].steer.to_bits(),
+                tape_mesh[k].steer.to_bits(),
                 "mesh+ball steer tick {k}"
             );
+            assert!(
+                (tape_mesh[k].throttle - tape_bullet[k].throttle).abs() < 0.02,
+                "mesh vs bullet throttle tick {k}: mesh={} bullet={}",
+                tape_mesh[k].throttle,
+                tape_bullet[k].throttle
+            );
+            assert!(
+                (tape_mesh[k].steer - tape_bullet[k].steer).abs() < 0.02,
+                "mesh vs bullet steer tick {k}: mesh={} bullet={}",
+                tape_mesh[k].steer,
+                tape_bullet[k].steer
+            );
         }
+        let exact_err = |arena: &mut Arena, tape: &[TickCtrl]| -> f32 {
+            seed_car(arena, state, 0);
+            for c in tape {
+                arena.set_car_controls(
+                    0,
+                    CarControls {
+                        throttle: c.throttle,
+                        steer: c.steer,
+                        handbrake: c.handbrake,
+                        boost: c.boost,
+                        ..CarControls::default()
+                    },
+                );
+                arena.step_tick();
+            }
+            let st = arena.get_car_state(0);
+            (st.phys.pos - target.pos).length() * target.pos_weight
+                + (st.phys.vel - target.vel).length() * VEL_SCALE
+                + rot_err_vec(&st.phys.rot_mat, target.rot).length() * ROT_SCALE
+                + (st.phys.ang_vel - target.ang_vel).length() * ANG_SCALE
+        };
+        let err_mesh = exact_err(&mut ref_arena, &tape_mesh);
+        let err_bullet = exact_err(&mut ref_arena, &tape_bullet);
+        assert!(err_mesh < base_phys * 0.25, "err_mesh={err_mesh}");
+        assert!(err_bullet < base_phys * 0.25, "err_bullet={err_bullet}");
+        assert!(
+            (err_mesh - err_bullet).abs() < 0.05,
+            "err_mesh={err_mesh} err_bullet={err_bullet}"
+        );
+    }
+
+    #[test]
+    fn refine_ground_controls_polishes_sub_skip_cost_only_with_fast_init() {
+        use rocketsim::{CarBodyConfig, GameMode, Team};
+
+        const N: usize = 8;
+        let fast_cfg = FastPlaneConfig::for_config(CarBodyConfig::OCTANE);
+        let mut init = CarState::DEFAULT;
+        init.phys.pos = Vec3A::new(0.0, 0.0, 17.01);
+        init.phys.rot_mat = Mat3A::IDENTITY;
+        init.phys.vel = Vec3A::new(800.0, 0.0, 0.0);
+        init.set_contact_flags(true, [true; 4]);
+        init.boost = 40.0;
+
+        let mut settler = FastCar::init(&init, &fast_cfg, true, None).expect("floor FastPlaneCar");
+        for _ in 0..4 {
+            assert!(settler.step_tick(
+                &fast_cfg,
+                None,
+                CarControls {
+                    throttle: 0.5,
+                    ..CarControls::default()
+                },
+            ));
+        }
+        let state = settler.into_state();
+        assert!(state.is_on_ground());
+        let fast_init = FastCar::init(&state, &fast_cfg, true, None).expect("settled floor car");
+
+        let roll_exact = |throttle: f32| -> CarState {
+            let mut c = fast_init;
+            for _ in 0..N {
+                assert!(c.step_tick(
+                    &fast_cfg,
+                    None,
+                    CarControls {
+                        throttle,
+                        ..CarControls::default()
+                    },
+                ));
+            }
+            c.into_state()
+        };
+        let base_st = roll_exact(0.5);
+        let phys_err = |st: &CarState, tgt: &GroundTarget| -> f32 {
+            (st.phys.pos - tgt.pos).length() * tgt.pos_weight
+                + (st.phys.vel - tgt.vel).length() * VEL_SCALE
+                + rot_err_vec(&st.phys.rot_mat, tgt.rot).length() * ROT_SCALE
+                + (st.phys.ang_vel - tgt.ang_vel).length() * ANG_SCALE
+        };
+
+        // Pick a genuine throttle perturbation whose exact physics cost sits near `0.06` (< `SKIP_COST`).
+        let (target, base_phys) = (1i32..=24)
+            .find_map(|bucket| {
+                let thr = 0.5 + bucket as f32 * (2.0 / 255.0);
+                let tgt_st = roll_exact(thr);
+                let tgt = GroundTarget {
+                    pos: tgt_st.phys.pos,
+                    vel: tgt_st.phys.vel,
+                    ang_vel: tgt_st.phys.ang_vel,
+                    rot: Some(Quat::from_mat3a(&tgt_st.phys.rot_mat).normalize()),
+                    pos_weight: 1.0 / 3.0,
+                    known_tick: true,
+                };
+                let bp = phys_err(&base_st, &tgt);
+                (0.045..0.092).contains(&bp).then_some((tgt, bp))
+            })
+            .expect("found ~0.06-cost grounded floor interval");
+        assert!(base_phys > FAST_SKIP_COST && base_phys < SKIP_COST);
+
+        let mut void_arena = Arena::new(GameMode::TheVoid);
+        void_arena.add_car(Team::Blue, CarBodyConfig::OCTANE);
+        let mut ball_parked = true;
+        let init_tape = [TickCtrl {
+            throttle: 0.5,
+            steer: 0.0,
+            handbrake: false,
+            boost: false,
+        }; N];
+
+        // 1. Without `fast_init`, `base_phys < SKIP_COST` must skip immediately (zero Bullet cost).
+        let mut tape_no_fast = init_tape;
+        assert!(!refine_ground_controls_with_fast(
+            &mut void_arena,
+            &mut ball_parked,
+            BallState::DEFAULT,
+            false,
+            None,
+            state,
+            0,
+            &target,
+            &mut tape_no_fast,
+            base_phys,
+            &fast_cfg,
+            None,
+            None,
+        ));
+        assert!(tape_no_fast == init_tape);
+
+        // 2. With `fast_init.is_some()`, pure-Rust fast polish refines the `~0.06`-cost interval.
+        let mut tape_fast = init_tape;
+        assert!(refine_ground_controls_with_fast(
+            &mut void_arena,
+            &mut ball_parked,
+            BallState::DEFAULT,
+            false,
+            None,
+            state,
+            0,
+            &target,
+            &mut tape_fast,
+            base_phys,
+            &fast_cfg,
+            None,
+            Some(fast_init),
+        ));
+        let mut check = fast_init;
+        for c in &tape_fast {
+            assert!(check.step_tick(
+                &fast_cfg,
+                None,
+                CarControls {
+                    throttle: c.throttle,
+                    steer: c.steer,
+                    handbrake: c.handbrake,
+                    boost: c.boost,
+                    ..CarControls::default()
+                },
+            ));
+        }
+        let refined_phys = phys_err(check.state(), &target);
+        assert!(
+            refined_phys < base_phys * 0.5,
+            "expected sharp polish: base_phys={base_phys} refined_phys={refined_phys}"
+        );
     }
 }

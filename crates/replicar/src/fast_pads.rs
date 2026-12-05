@@ -1,67 +1,38 @@
 //! Pure-Rust, zero-allocation, IEEE `f32` bit-exact single-car Soccar boost-pad tracker
 //! matching RocketSim 0.4.0 (`BoostPadGrid`).
 //!
-//! # Verified RocketSim 0.4.0 `BoostPadGrid` semantics
-//! - **Layout & order**: 28 small pads (`z = 70`, `CYL_RAD_SMALL = 176`, `BOX_RAD_SMALL = 96`,
-//!   `SWEEP_CENTER_OFFSET_SMALL = 5.92`, cooldown `4.0 s`, boost `+12.0`) and 6 big pads (`z = 73`,
-//!   `CYL_RAD_BIG = 208`, `BOX_RAD_BIG = 160`, `SWEEP_CENTER_OFFSET_BIG = 1.0`, cooldown `10.0 s`,
-//!   boost `+100.0`), sorted by `pos.y.total_cmp`, then `pos.x.total_cmp` (RLBot/RLGym order).
-//!   `max_pad_z = 73.0 + 95.0 = 168.0 UU`.
-//! - **Per-tick render-frame sample**: `car_samples[0]` is updated on *every* tick even when
-//!   `car.phys.pos.z > max_pad_z` or `car.is_demoed`. `start` reuses `last_end_quantized` when
-//!   `last_end_valid && last_end_uu == tick_start_pos`, else `quantize_pos_ue3(tick_start_pos)`.
-//!   `end = quantize_pos_ue3(car.phys.pos)`, `delta = end - start`, `frame_uu = start + delta * 0.5`,
-//!   `frame_bt = frame_uu * UU_TO_BT`. `from_bt` continues from the prior `frame_bt` iff
-//!   `frame_valid && continued && (frame_bt - previous).length_squared() <= MAX_SWEEP_TRAVEL_SQ_BT`
-//!   (`(240.0 * UU_TO_BT)^2`), else `frame_bt - delta * UU_TO_BT`.
-//! - **Retention before discovery**: retained pad membership is validated *without* the
-//!   `car.phys.pos.z > max_pad_z` gate via `overlaps_values || hitbox_overlaps_pad_box` (15-axis
-//!   SAT using `CarBodyConfig::hitbox_size` and `hitbox_pos_offset`). If a car leaves retention on
-//!   a tick with `car.phys.pos.z <= max_pad_z`, discovery still runs on that same tick. Duplicate
-//!   restored car-0 membership across pads is preserved until the next tick, which retains only the
-//!   lowest-index pad that still overlaps the car.
-//! - **Swept discovery**: requires horizontal movement (`a = dx*dx + dy*dy >= 1e-12` in Bullet
-//!   units), so a stationary or purely vertical car never acquires a pad. Candidates are filtered
-//!   by `car_aabb = Aabb(min(from_bt * BT_TO_UU, frame_uu), max(...))` against each pad's leaf
-//!   `Aabb(pos - (cyl_rad, cyl_rad, 95), pos + (cyl_rad, cyl_rad, 95))` and visited in exact SAH
-//!   BVH left-to-right DFS pre-order. Acquisition happens even when `car.boost == 100.0` or the pad
-//!   is on cooldown (enabling mid-overlap boost-drain and respawn pickups).
-//! - **Lazy cooldowns & half-tick phase guard**: RocketSim 0.4.0 stores `gave_boost_tick_counts`
-//!   (no `is_active` / `cur_locked_car` / `prev_locked_car` fields on `BoostPadState`). `set_pad_state`
-//!   maps `cooldown > 0.0` to `ticks_since_pickup = ((max_cooldown - cooldown).max(0.0) * 120.0).round()`
-//!   and `cooldown <= 0.0` to `NO_PICKUP`. `maybe_give_car_boost` checks `elapsed <= max_cooldown + 0.5 * TICK_TIME`
-//!   at the pre-increment `arena_tick`, so a pad stays blocked at exact `k = 480` (small) / `k = 1200`
-//!   (big) even though `get_boost_pad_state().cooldown` already reports `0.0`, and first re-awards at
-//!   `k = 481` / `k = 1201`. `arena_tick` increments after `maybe_give_car_boost`.
-//! - **Internal `0..1` boost fraction**: pickups add `boost_amount / 100.0` to the reconciled `0..1`
-//!   `boost_amount` (not unconditionally `car.boost / 100.0`), clamp to `car_max_boost_amount / 100.0`,
-//!   and derive `car.boost = amount * 100.0` (capped to `car_max_boost_amount`).
-//! - **`TrajArena` reuse nuance**: `seed_car_state`, `reset_car_transient_contacts`,
-//!   `clear_persistent_manifolds`, `refresh_car_sticky_gate`, and `refresh_car_contact_state` do not
-//!   modify `boost_pad_grid`. `set_boost_pad_state` clears `touching_car_idxs` and updates
-//!   `gave_boost_tick_counts`, leaving `car_samples` untouched. `TrajArena` guards reused arenas with
-//!   `reset_to_random_kickoff(Some(0))` whenever `(prev_pos - state.phys.pos).length_squared() <= 1e-4`
-//!   (calling `BoostPadGrid::reset()` without advancing `tick_count`), and otherwise `last_end_uu != tick_start`
-//!   holds for all in-arena positions (where `uu_to_bt_round_trip_vec` differs by `< 5e-4 UU << 1e-2 UU`),
-//!   so every rollout starts with `continued = false` and `touching_mask = 0`.
-
-// Crate-internal module awaiting Stage 3B wiring into `traj_refine.rs`.
-#![allow(dead_code)]
+//! Key `BoostPadGrid` invariants preserved here:
+//! - 28 small (`z = 70`, cooldown `4 s`, `+12`) and 6 big (`z = 73`, cooldown `10 s`, `+100`) pads
+//!   sorted by `(pos.y, pos.x)` via `f32::total_cmp` (`max_pad_z = 168.0 UU`).
+//! - Render-frame sample `car_samples[0]` updates every tick (even when `pos.z > max_pad_z` or
+//!   demoed), reusing `last_end_quantized` when `last_end_uu == tick_start_pos` and capping swept
+//!   continuation to `240.0 UU` in Bullet space.
+//! - Retained pad membership is rechecked before discovery without the `max_pad_z` gate via
+//!   cylinder overlap or 15-axis OBB SAT; duplicate restored memberships collapse to the lowest
+//!   still-overlapping pad index on the next tick.
+//! - Swept discovery requires horizontal travel (`dx^2 + dy^2 >= 1e-12` BT²), visits candidates in
+//!   exact SAH BVH left-to-right DFS pre-order, and acquires even at `boost == 100.0` or while on
+//!   cooldown (for mid-overlap drain and respawn pickups).
+//! - Cooldowns are tracked lazily from `gave_boost_rel` with the pre-increment `+0.5 * TICK_TIME`
+//!   guard (first re-award at tick `481` small / `1201` big), and pickups accumulate onto the
+//!   reconciled internal `0..1` `boost_amount` fraction before scaling to `0..100`.
 
 use std::cmp::Ordering;
 use std::sync::OnceLock;
 
 use glam::{Mat3A, Vec3A, Vec4};
+#[cfg(test)]
+use rocketsim::BoostPadState;
 use rocketsim::consts::{BT_TO_UU, TICK_RATE, TICK_TIME, UU_TO_BT, boost_pads, car as car_consts};
 use rocketsim::shared::Aabb;
-use rocketsim::{BoostPadConfig, BoostPadState, CarBodyConfig, CarState, GameMode};
+use rocketsim::{BoostPadConfig, CarBodyConfig, CarState, GameMode};
 
 use crate::fast_air::quantize_pos_ue3;
 
 /// Number of boost pads in default RocketSim Soccar (`28` small + `6` big).
 pub(crate) const SOCCAR_NUM_PADS: usize = 34;
 
-// Crate-private constants mirrored verbatim from `rocketsim-0.4.0/src/sim/consts.rs`.
+// Constants mirrored from `rocketsim-0.4.0/src/sim/consts.rs`.
 const SWEEP_HALF_HEIGHT: f32 = 96.0;
 const SWEEP_HALF_HEIGHT_BT: f32 = SWEEP_HALF_HEIGHT * UU_TO_BT;
 const SWEEP_CENTER_OFFSET_BIG: f32 = 1.0;
@@ -439,8 +410,9 @@ fn soccar_layout() -> &'static SoccarPadLayout {
 }
 
 /// Returns the 34 default Soccar boost-pad configs in RocketSim (`Y`, then `X`) order.
+#[cfg(test)]
 #[must_use]
-pub(crate) fn soccar_pad_configs() -> [BoostPadConfig; SOCCAR_NUM_PADS] {
+fn soccar_pad_configs() -> [BoostPadConfig; SOCCAR_NUM_PADS] {
     let layout = soccar_layout();
     std::array::from_fn(|i| layout.pads[i].config)
 }
@@ -562,12 +534,13 @@ fn encode_cooldown_rel(cooldown: f32, class: usize, tick_offset: u16) -> i16 {
     }
 }
 
-/// Compact (`128` bytes, `Copy`, zero-allocation) single-car Soccar 34-pad tracker matching
+/// Compact (`<= 128` bytes, `Copy`, zero-allocation) single-car Soccar 34-pad tracker matching
 /// RocketSim 0.4.0's default-mutator `BoostPadGrid` bit-for-bit.
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct FastBoostPads {
     /// Current arena tick count (matches `Arena::tick_count()` before each `step_tick`).
+    #[cfg(test)]
     arena_tick: u64,
     /// Bit `i` (`0..34`) is set iff car `0` is in `touching_car_idxs[i]`.
     touching_mask: u64,
@@ -629,7 +602,10 @@ impl FastBoostPads {
             gave_boost_rel[idx] = encode_cooldown_rel(cd, layout.pads[idx].class_index(), 0);
         }
 
+        #[cfg(not(test))]
+        let _ = arena_tick;
         Some(Self {
+            #[cfg(test)]
             arena_tick,
             touching_mask: 0,
             frame_bt: [0.0; 3],
@@ -646,8 +622,9 @@ impl FastBoostPads {
     /// duplicate-pad resolution rules).
     ///
     /// Returns `None` if `states.len() != 34` or any cooldown is non-finite.
+    #[cfg(test)]
     #[must_use]
-    pub(crate) fn new_from_states(states: &[BoostPadState], arena_tick: u64) -> Option<Self> {
+    fn new_from_states(states: &[BoostPadState], arena_tick: u64) -> Option<Self> {
         if states.len() != SOCCAR_NUM_PADS {
             return None;
         }
@@ -679,7 +656,8 @@ impl FastBoostPads {
 
     /// Mirrors `Arena::set_boost_pad_state(idx, state)` for a 1-car arena. Leaves the retained
     /// car sample untouched.
-    pub(crate) fn set_pad_state(&mut self, idx: usize, state: &BoostPadState) {
+    #[cfg(test)]
+    fn set_pad_state(&mut self, idx: usize, state: &BoostPadState) {
         let class = soccar_layout().pads[idx].class_index();
         self.gave_boost_rel[idx] = encode_cooldown_rel(state.cooldown, class, self.tick_offset);
         let bit = 1u64 << idx;
@@ -692,7 +670,8 @@ impl FastBoostPads {
 
     /// Mirrors `BoostPadGrid::reset()` (called by `Arena::reset_to_random_kickoff`). Keeps
     /// `arena_tick` unchanged.
-    pub(crate) fn reset(&mut self) {
+    #[cfg(test)]
+    fn reset(&mut self) {
         self.touching_mask = 0;
         self.frame_bt = [0.0; 3];
         self.last_end_uu = [0.0; 3];
@@ -843,7 +822,10 @@ impl FastBoostPads {
 
     #[inline]
     fn advance_tick(&mut self) {
-        self.arena_tick = self.arena_tick.wrapping_add(1);
+        #[cfg(test)]
+        {
+            self.arena_tick = self.arena_tick.wrapping_add(1);
+        }
         if self.tick_offset == REBASE_TICK_OFFSET {
             self.rebase_epoch();
         } else {
@@ -869,9 +851,10 @@ impl FastBoostPads {
 
     /// Remaining cooldown in seconds for pad `idx`, bit-identical to
     /// `Arena::get_boost_pad_state(idx).cooldown`.
+    #[cfg(test)]
     #[inline]
     #[must_use]
-    pub(crate) fn cooldown(&self, idx: usize) -> f32 {
+    fn cooldown(&self, idx: usize) -> f32 {
         let rel = self.gave_boost_rel[idx];
         if rel == NO_PICKUP_REL {
             return 0.0;
@@ -882,8 +865,9 @@ impl FastBoostPads {
     }
 
     /// Remaining cooldowns in seconds for all 34 Soccar pads.
+    #[cfg(test)]
     #[must_use]
-    pub(crate) fn cooldowns(&self) -> [f32; SOCCAR_NUM_PADS] {
+    fn cooldowns(&self) -> [f32; SOCCAR_NUM_PADS] {
         let layout = soccar_layout();
         let cur = i32::from(self.tick_offset);
         std::array::from_fn(|idx| {
@@ -899,8 +883,9 @@ impl FastBoostPads {
     }
 
     /// Full [`BoostPadState`] snapshot for pad `idx`, matching `Arena::get_boost_pad_state(idx)`.
+    #[cfg(test)]
     #[must_use]
-    pub(crate) fn pad_state(&self, idx: usize) -> BoostPadState {
+    fn pad_state(&self, idx: usize) -> BoostPadState {
         let cooldown = self.cooldown(idx);
         let touching_car_idxs = if (self.touching_mask & (1u64 << idx)) != 0 {
             vec![0]
@@ -913,7 +898,7 @@ impl FastBoostPads {
         }
     }
 
-    /// True if at least one boost pickup occurred since construction or the last [`Self::reset`].
+    /// True if at least one boost pickup occurred since construction or reset.
     #[inline]
     #[must_use]
     pub(crate) const fn picked_up_any(&self) -> bool {
@@ -921,6 +906,7 @@ impl FastBoostPads {
     }
 
     /// Bitmask (`0..34`) of pads currently retaining car `0`.
+    #[cfg(test)]
     #[inline]
     #[must_use]
     pub(crate) const fn touching_mask(&self) -> u64 {
@@ -928,9 +914,10 @@ impl FastBoostPads {
     }
 
     /// Current arena tick counter (incremented at the end of each [`Self::after_car_step`]).
+    #[cfg(test)]
     #[inline]
     #[must_use]
-    pub(crate) const fn arena_tick(&self) -> u64 {
+    const fn arena_tick(&self) -> u64 {
         self.arena_tick
     }
 }
@@ -1494,7 +1481,7 @@ mod tests {
     }
 
     #[test]
-    fn wave1_p1_1_full_boost_retention_box_then_drain_pickup() {
+    fn full_boost_retention_box_then_drain_pickup() {
         if !load_soccar_meshes() {
             return;
         }
@@ -1520,7 +1507,7 @@ mod tests {
                 boost: press_boost,
                 ..CarControls::DEFAULT
             };
-            let (ev, frame_uu, _) = ls.step(ctrl, "p1_1_big");
+            let (ev, frame_uu, _) = ls.step(ctrl, "retain_big");
             let outside_cyl = !overlaps_values(big_pad, frame_uu);
             let retained = (ls.pads.touching_mask() & (1u64 << BIG_PAD_15)) != 0;
             if outside_cyl && retained {
@@ -1553,7 +1540,7 @@ mod tests {
                 boost: want_boost,
                 ..CarControls::DEFAULT
             };
-            let (ev, frame_uu, _) = ls_small.step(ctrl, "p1_1_small");
+            let (ev, frame_uu, _) = ls_small.step(ctrl, "retain_small");
             let outside_cyl = !overlaps_values(small_pad, frame_uu);
             let retained = (ls_small.pads.touching_mask() & (1u64 << SMALL_PAD_14)) != 0;
             if outside_cyl && retained {
@@ -1583,7 +1570,7 @@ mod tests {
                 boost: hi_boost,
                 ..CarControls::DEFAULT
             };
-            let (ev, frame_uu, _) = ls_hi.step(ctrl, "p1_1_high_z");
+            let (ev, frame_uu, _) = ls_hi.step(ctrl, "retain_high_z");
             let post_z = ls_hi.arena.get_car_state(0).phys.pos.z;
             if post_z > MAX_PAD_Z && (ls_hi.pads.touching_mask() & (1u64 << BIG_PAD_15)) != 0 {
                 hi_boost = true;
@@ -1956,7 +1943,7 @@ mod tests {
                     boost: press_boost,
                     ..CarControls::DEFAULT
                 };
-                let (ev, frame_uu, _) = ls.step(ctrl, &format!("hb_p1_1_{}", hb.name()));
+                let (ev, frame_uu, _) = ls.step(ctrl, &format!("hb_retain_{}", hb.name()));
                 let outside_cyl = !overlaps_values(big_pad, frame_uu);
                 if outside_cyl && (ls.pads.touching_mask() & (1u64 << BIG_PAD_15)) != 0 {
                     press_boost = true;
