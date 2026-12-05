@@ -2,7 +2,7 @@
 members = [".", "crates/replicar-format", "crates/replicar", "crates/replicar-cli", "crates/replicar-python", "crates/replicar-eval"]
 # Archived baselines under target/, reference projects under external/ and the measurement crates under scripts/
 # build on their own.
-exclude = ["target", "external", "scripts"]
+exclude = ["target", "external", "scripts", "crates/rocketsim"]
 resolver = "3"
 
 [workspace.package]
@@ -19,7 +19,7 @@ arrow-select = "=60.0.0"
 boxcars = "0.13.0"
 glam = "0.34.2"
 parquet = { version = "=60.0.0", default-features = false, features = ["arrow", "zstd"] }
-rocketsim = { version = "0.4.0", features = ["serde"] }
+rocketsim = { version = "0.4.0", path = "crates/rocketsim", features = ["serde"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["float_roundtrip"] }
 sha2 = "0.10"
