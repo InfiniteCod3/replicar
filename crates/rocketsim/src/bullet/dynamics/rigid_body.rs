@@ -10,7 +10,8 @@ use crate::{
             shapes::collision_shape::CollisionShapes,
         },
         linear_math::{
-            bullet_quat_from_basis_columns, integrate_orientation_from_quat,
+            bullet_quat_from_basis_columns, integrate_orientation_fast,
+            integrate_orientation_from_quat, integrate_orientation_inline_from_quat,
             integrate_trans_no_rot, quat_from_basis_columns, world_inverse_inertia,
         },
     },
@@ -157,6 +158,241 @@ pub enum Impulse {
     Angular(Vec3A),
 }
 
+/// Return `true` when every component is positive zero (`+0.0`, bits `0`).
+#[inline]
+#[must_use]
+pub(crate) fn is_pos_zero_vec3(v: Vec3A) -> bool {
+    (v.x.to_bits() | v.y.to_bits() | v.z.to_bits()) == 0
+}
+
+/// Compare vector components by raw IEEE-754 bits (distinguishes `-0.0` from `+0.0`).
+#[inline]
+#[must_use]
+pub(crate) fn same_vec3_bits(a: Vec3A, b: Vec3A) -> bool {
+    a.x.to_bits() == b.x.to_bits()
+        && a.y.to_bits() == b.y.to_bits()
+        && a.z.to_bits() == b.z.to_bits()
+}
+
+/// Compare 3x3 matrix columns by raw IEEE-754 bits.
+#[inline]
+#[must_use]
+pub(crate) fn same_mat3_bits(a: &Mat3A, b: &Mat3A) -> bool {
+    same_vec3_bits(a.x_axis, b.x_axis)
+        && same_vec3_bits(a.y_axis, b.y_axis)
+        && same_vec3_bits(a.z_axis, b.z_axis)
+}
+
+/// Compare quaternion components by raw IEEE-754 bits.
+#[inline]
+#[must_use]
+pub(crate) fn same_quat_bits(a: Quat, b: Quat) -> bool {
+    a.x.to_bits() == b.x.to_bits()
+        && a.y.to_bits() == b.y.to_bits()
+        && a.z.to_bits() == b.z.to_bits()
+        && a.w.to_bits() == b.w.to_bits()
+}
+
+/// Compare affine transforms by raw IEEE-754 bits.
+#[inline]
+#[must_use]
+pub(crate) fn same_affine_bits(a: &Affine3A, b: &Affine3A) -> bool {
+    same_vec3_bits(a.translation, b.translation) && same_mat3_bits(&a.matrix3, &b.matrix3)
+}
+
+/// Allocation-free snapshot of every mutable field on a dynamic [`RigidBody`].
+///
+/// Omits the immutable `CollisionShapes` payload (avoiding `Box` clones for
+/// Snowday convex hulls) and verifies body identity and shape threshold on restore.
+#[derive(Clone, Copy)]
+pub(crate) struct DynamicBodySnapshot {
+    world_trans: Affine3A,
+    world_quat: Quat,
+    rotation_source: Quat,
+    rotation_source_valid: bool,
+    activation: ActivationState,
+    broadphase_handle: usize,
+    interp_world_trans: Affine3A,
+    contact_processing_threshold: f32,
+    contact_breaking_threshold: f32,
+    collision_flags: u8,
+    companion_id: Option<usize>,
+    world_array_idx: usize,
+    deactivation_time: f32,
+    friction: f32,
+    restitution: f32,
+    user_pointer: usize,
+    user_idx: UserInfoType,
+    inv_inertia_tensor_world: Mat3A,
+    inertia_basis: Mat3A,
+    wheel_ray_bounds: Aabb,
+    wheel_ray_bounds_valid: bool,
+    sleeping_raw_aabb: Aabb,
+    sleeping_aabb_valid: bool,
+    lin_vel: Vec3A,
+    ang_vel: Vec3A,
+    mass: f32,
+    inv_mass: f32,
+    inv_inertia_local: Vec3A,
+    accum_lin_vel: Vec3A,
+    accum_ang_vel: Vec3A,
+    linear_damping: f32,
+    cached_linear_damping: f32,
+    cached_damping_time_step: f32,
+    cached_linear_damping_value: f32,
+    linear_sleeping_threshold: f32,
+    angular_sleeping_threshold: f32,
+    inv_mass_splat: Vec3A,
+}
+
+impl DynamicBodySnapshot {
+    #[inline]
+    pub(crate) fn from_body(body: &RigidBody) -> Self {
+        let RigidBody {
+            world_trans,
+            world_quat,
+            rotation_source,
+            rotation_source_valid,
+            shape: _,
+            activation,
+            broadphase_handle,
+            interp_world_trans,
+            contact_processing_threshold,
+            contact_breaking_threshold,
+            collision_flags,
+            companion_id,
+            world_array_idx,
+            deactivation_time,
+            friction,
+            restitution,
+            user_pointer,
+            user_idx,
+            inv_inertia_tensor_world,
+            inertia_basis,
+            wheel_ray_bounds,
+            wheel_ray_bounds_valid,
+            sleeping_raw_aabb,
+            sleeping_aabb_valid,
+            lin_vel,
+            ang_vel,
+            mass,
+            inv_mass,
+            inv_inertia_local,
+            accum_lin_vel,
+            accum_ang_vel,
+            linear_damping,
+            cached_linear_damping,
+            cached_damping_time_step,
+            cached_linear_damping_value,
+            linear_sleeping_threshold,
+            angular_sleeping_threshold,
+            inv_mass_splat,
+        } = body;
+
+        Self {
+            world_trans: *world_trans,
+            world_quat: *world_quat,
+            rotation_source: *rotation_source,
+            rotation_source_valid: *rotation_source_valid,
+            activation: *activation,
+            broadphase_handle: *broadphase_handle,
+            interp_world_trans: *interp_world_trans,
+            contact_processing_threshold: *contact_processing_threshold,
+            contact_breaking_threshold: *contact_breaking_threshold,
+            collision_flags: *collision_flags,
+            companion_id: *companion_id,
+            world_array_idx: *world_array_idx,
+            deactivation_time: *deactivation_time,
+            friction: *friction,
+            restitution: *restitution,
+            user_pointer: *user_pointer,
+            user_idx: *user_idx,
+            inv_inertia_tensor_world: *inv_inertia_tensor_world,
+            inertia_basis: *inertia_basis,
+            wheel_ray_bounds: *wheel_ray_bounds,
+            wheel_ray_bounds_valid: *wheel_ray_bounds_valid,
+            sleeping_raw_aabb: *sleeping_raw_aabb,
+            sleeping_aabb_valid: *sleeping_aabb_valid,
+            lin_vel: *lin_vel,
+            ang_vel: *ang_vel,
+            mass: *mass,
+            inv_mass: *inv_mass,
+            inv_inertia_local: *inv_inertia_local,
+            accum_lin_vel: *accum_lin_vel,
+            accum_ang_vel: *accum_ang_vel,
+            linear_damping: *linear_damping,
+            cached_linear_damping: *cached_linear_damping,
+            cached_damping_time_step: *cached_damping_time_step,
+            cached_linear_damping_value: *cached_linear_damping_value,
+            linear_sleeping_threshold: *linear_sleeping_threshold,
+            angular_sleeping_threshold: *angular_sleeping_threshold,
+            inv_mass_splat: *inv_mass_splat,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn apply_to(&self, body: &mut RigidBody) {
+        assert!(
+            !body.is_static_obj(),
+            "snapshot restore targeted static body {}",
+            body.world_array_idx
+        );
+        assert_eq!(
+            body.world_array_idx, self.world_array_idx,
+            "snapshot restore dynamic body index mismatch"
+        );
+        assert_eq!(
+            body.broadphase_handle, self.broadphase_handle,
+            "snapshot restore broadphase handle mismatch for body {}",
+            body.world_array_idx
+        );
+        assert_eq!(
+            body.contact_breaking_threshold.to_bits(),
+            self.contact_breaking_threshold.to_bits(),
+            "snapshot restore collision shape mismatch for body {}",
+            body.world_array_idx
+        );
+
+        body.world_trans = self.world_trans;
+        body.world_quat = self.world_quat;
+        body.rotation_source = self.rotation_source;
+        body.rotation_source_valid = self.rotation_source_valid;
+        body.activation = self.activation;
+        body.broadphase_handle = self.broadphase_handle;
+        body.interp_world_trans = self.interp_world_trans;
+        body.contact_processing_threshold = self.contact_processing_threshold;
+        body.contact_breaking_threshold = self.contact_breaking_threshold;
+        body.collision_flags = self.collision_flags;
+        body.companion_id = self.companion_id;
+        body.world_array_idx = self.world_array_idx;
+        body.deactivation_time = self.deactivation_time;
+        body.friction = self.friction;
+        body.restitution = self.restitution;
+        body.user_pointer = self.user_pointer;
+        body.user_idx = self.user_idx;
+        body.inv_inertia_tensor_world = self.inv_inertia_tensor_world;
+        body.inertia_basis = self.inertia_basis;
+        body.wheel_ray_bounds = self.wheel_ray_bounds;
+        body.wheel_ray_bounds_valid = self.wheel_ray_bounds_valid;
+        body.sleeping_raw_aabb = self.sleeping_raw_aabb;
+        body.sleeping_aabb_valid = self.sleeping_aabb_valid;
+        body.lin_vel = self.lin_vel;
+        body.ang_vel = self.ang_vel;
+        body.mass = self.mass;
+        body.inv_mass = self.inv_mass;
+        body.inv_inertia_local = self.inv_inertia_local;
+        body.accum_lin_vel = self.accum_lin_vel;
+        body.accum_ang_vel = self.accum_ang_vel;
+        body.linear_damping = self.linear_damping;
+        body.cached_linear_damping = self.cached_linear_damping;
+        body.cached_damping_time_step = self.cached_damping_time_step;
+        body.cached_linear_damping_value = self.cached_linear_damping_value;
+        body.linear_sleeping_threshold = self.linear_sleeping_threshold;
+        body.angular_sleeping_threshold = self.angular_sleeping_threshold;
+        body.inv_mass_splat = self.inv_mass_splat;
+    }
+}
+
 #[derive(Clone)]
 pub struct RigidBody {
     world_trans: Affine3A,
@@ -202,6 +438,10 @@ pub struct RigidBody {
     /// it. An invalid value makes the wheel cast compute the bounds.
     wheel_ray_bounds: Aabb,
     wheel_ray_bounds_valid: bool,
+    /// Cached raw world AABB from the last `update_aabbs_impl` while sleeping
+    /// with `world_trans == interp_world_trans` (by raw bits).
+    sleeping_raw_aabb: Aabb,
+    sleeping_aabb_valid: bool,
     pub lin_vel: Vec3A,
     pub ang_vel: Vec3A,
     pub mass: f32,
@@ -284,6 +524,8 @@ impl RigidBody {
             inertia_basis: info.start_world_trans.matrix3,
             wheel_ray_bounds: Aabb::ZERO,
             wheel_ray_bounds_valid: false,
+            sleeping_raw_aabb: Aabb::ZERO,
+            sleeping_aabb_valid: false,
             lin_vel: Vec3A::ZERO,
             ang_vel: Vec3A::ZERO,
             mass: info.mass,
@@ -384,6 +626,7 @@ impl RigidBody {
     /// # Panics
     ///
     /// Panics when an inserted static body changes its transform.
+    #[inline]
     pub(crate) fn set_world_trans_and_rot(&mut self, mut world_trans: Affine3A, mut quat: Quat) {
         if self.collision_flags & CollisionFlags::NoAngularMotion != 0 {
             world_trans.matrix3 = Mat3A::IDENTITY;
@@ -430,6 +673,35 @@ impl RigidBody {
     #[inline]
     fn clear_wheel_ray_bounds(&mut self) {
         self.wheel_ray_bounds_valid = false;
+        self.sleeping_aabb_valid = false;
+    }
+
+    /// Return the cached raw AABB when the body's `world_trans` and shape have
+    /// not changed and `interp_world_trans` matches `world_trans` bit-for-bit.
+    #[inline]
+    #[must_use]
+    pub(crate) fn cached_sleeping_raw_aabb(&self) -> Option<Aabb> {
+        (self.sleeping_aabb_valid && same_affine_bits(&self.world_trans, &self.interp_world_trans))
+            .then_some(self.sleeping_raw_aabb)
+    }
+
+    /// Record the raw AABB after updating the broadphase for a sleeping body.
+    #[inline]
+    pub(crate) fn cache_sleeping_raw_aabb(&mut self, raw_aabb: Aabb) {
+        if same_affine_bits(&self.world_trans, &self.interp_world_trans) {
+            self.sleeping_raw_aabb = raw_aabb;
+            self.sleeping_aabb_valid = true;
+        } else {
+            self.sleeping_aabb_valid = false;
+        }
+    }
+
+    /// Drop any cached sleeping AABB.
+    #[inline]
+    pub(crate) fn clear_sleeping_aabb_cache(&mut self) {
+        if self.sleeping_aabb_valid {
+            self.sleeping_aabb_valid = false;
+        }
     }
 
     pub fn is_static_obj(&self) -> bool {
@@ -488,6 +760,7 @@ impl RigidBody {
 
     pub const fn set_broadphase_handle(&mut self, handle: usize) {
         self.broadphase_handle = handle;
+        self.sleeping_aabb_valid = false;
     }
 
     pub const fn get_broadphase_handle(&self) -> usize {
@@ -504,9 +777,16 @@ impl RigidBody {
         self.ang_vel = ang_vel;
     }
 
+    #[inline]
     pub fn update_inertia_tensor(&mut self) {
         self.inertia_basis = self.get_world_trans().matrix3;
         self.inv_inertia_tensor_world = self.world_inverse_inertia_from_basis();
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) const fn inertia_basis(&self) -> Mat3A {
+        self.inertia_basis
     }
 
     /// Rebuild the tensor from the basis used at the last inertia update.
@@ -616,6 +896,17 @@ impl RigidBody {
         time_step: f32,
         rotates: bool,
     ) -> (Affine3A, Quat) {
+        self.integrate_motion_mode::<false, false>(lin_vel, ang_vel, time_step, rotates)
+    }
+
+    #[inline(always)]
+    pub(crate) fn integrate_motion_mode<const FAST_PROBE: bool, const INLINE_FMA: bool>(
+        &mut self,
+        lin_vel: Vec3A,
+        ang_vel: Vec3A,
+        time_step: f32,
+        rotates: bool,
+    ) -> (Affine3A, Quat) {
         let mut trans = self.world_trans;
         integrate_trans_no_rot(&mut trans.translation, lin_vel, time_step);
         let quat = if rotates {
@@ -626,12 +917,28 @@ impl RigidBody {
                 self.rotation_source_valid = true;
             }
 
-            integrate_orientation_from_quat(
-                &mut trans.matrix3,
-                self.rotation_source,
-                ang_vel,
-                time_step,
-            )
+            if FAST_PROBE {
+                integrate_orientation_fast(
+                    &mut trans.matrix3,
+                    self.rotation_source,
+                    ang_vel,
+                    time_step,
+                )
+            } else if INLINE_FMA {
+                integrate_orientation_inline_from_quat(
+                    &mut trans.matrix3,
+                    self.rotation_source,
+                    ang_vel,
+                    time_step,
+                )
+            } else {
+                integrate_orientation_from_quat(
+                    &mut trans.matrix3,
+                    self.rotation_source,
+                    ang_vel,
+                    time_step,
+                )
+            }
         } else {
             self.world_quat
         };
@@ -639,9 +946,15 @@ impl RigidBody {
         (trans, quat)
     }
 
-    #[inline]
-    pub(crate) fn predict_integration_trans_and_rot(&mut self, time_step: f32) -> (Affine3A, Quat) {
-        self.integrate_motion(
+    #[inline(always)]
+    pub(crate) fn predict_integration_trans_and_rot<
+        const FAST_PROBE: bool,
+        const INLINE_FMA: bool,
+    >(
+        &mut self,
+        time_step: f32,
+    ) -> (Affine3A, Quat) {
+        self.integrate_motion_mode::<FAST_PROBE, INLINE_FMA>(
             self.lin_vel,
             self.ang_vel,
             time_step,
@@ -653,6 +966,7 @@ impl RigidBody {
     ///
     /// Use this form when the caller already has the exact integrated
     /// quaternion. It keeps the quaternion and the matrix coherent.
+    #[inline]
     pub(crate) fn set_center_of_mass_trans_and_rot(&mut self, xform: Affine3A, quat: Quat) {
         self.set_world_trans_and_rot(xform, quat);
         self.interp_world_trans = self.world_trans;

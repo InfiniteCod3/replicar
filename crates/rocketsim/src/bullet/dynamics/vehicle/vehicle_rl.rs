@@ -243,7 +243,8 @@ impl VehicleRL {
         }
     }
 
-    pub fn update(
+    #[inline(always)]
+    pub(crate) fn update_mode<const FAST_PROBE: bool, const INLINE_FMA: bool>(
         &mut self,
         collision_world: &mut DiscreteDynamicsWorld,
         time_step: f32,
@@ -253,7 +254,6 @@ impl VehicleRL {
     ) {
         let chassis_trans = *collision_world.bodies()[self.chassis_body_idx].get_world_trans();
         let chassis_translation = chassis_trans.translation;
-        let friction_scale = collision_world.bodies()[self.chassis_body_idx].get_mass() / 3.0;
 
         let mut sources = [Vec3A::ZERO; NUM_WHEELS];
         let mut targets = [Vec3A::ZERO; NUM_WHEELS];
@@ -281,6 +281,20 @@ impl VehicleRL {
                 })
             })
         };
+
+        // Fast exit when airborne (all 4 wheel rays missed): skip friction,
+        // steering, and chassis mass divisions.
+        if owned_hits[0].is_none()
+            && owned_hits[1].is_none()
+            && owned_hits[2].is_none()
+            && owned_hits[3].is_none()
+        {
+            for wheel in &mut self.wheels {
+                wheel.reset_wheel_suspension();
+                wheel.engine_force /= 4.0;
+            }
+            return;
+        }
 
         // Front wheels normally share one steer angle, so their steered
         // axle is identical. Compute it lazily and reuse it while the
@@ -314,11 +328,25 @@ impl VehicleRL {
                             cached_axle
                         }
                         _ => {
-                            let axle = steering::steered_right_column(
-                                chassis_trans.matrix3.z_axis,
-                                chassis_trans.matrix3.y_axis,
-                                steer_angle,
-                            );
+                            let axle = if FAST_PROBE {
+                                steering::steered_right_column_fast(
+                                    chassis_trans.matrix3.z_axis,
+                                    chassis_trans.matrix3.y_axis,
+                                    steer_angle,
+                                )
+                            } else if INLINE_FMA {
+                                steering::steered_right_column_inline(
+                                    chassis_trans.matrix3.z_axis,
+                                    chassis_trans.matrix3.y_axis,
+                                    steer_angle,
+                                )
+                            } else {
+                                steering::steered_right_column(
+                                    chassis_trans.matrix3.z_axis,
+                                    chassis_trans.matrix3.y_axis,
+                                    steer_angle,
+                                )
+                            };
                             front_axle_cache = Some((steer_angle, axle));
                             axle
                         }
@@ -364,11 +392,8 @@ impl VehicleRL {
             }
         }
 
-        if num_wheels_in_contact == 0 {
-            return;
-        }
-
         let chassis = &mut collision_world.bodies_mut()[self.chassis_body_idx];
+        let friction_scale = chassis.get_mass() / 3.0;
         Self::apply_wheel_impulses(
             chassis,
             &mut self.wheels,

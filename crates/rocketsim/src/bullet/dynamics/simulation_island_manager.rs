@@ -32,6 +32,14 @@ impl SimulationIslandManager {
         manifolds: &[PersistentManifold],
         active_manifold_indices: &mut [usize],
     ) {
+        if active_manifold_indices.len() <= 1
+            && !dynamic_body_indices
+                .iter()
+                .any(|&idx| bodies[idx].activation_state() == ActivationState::WantsDeactivation)
+        {
+            return;
+        }
+
         self.update_body_mapping(bodies.len(), dynamic_body_indices);
         for (dynamic_index, parent) in self.parents.iter_mut().enumerate() {
             *parent = dynamic_index;

@@ -113,4 +113,14 @@ impl ArenaEventList {
     pub fn clear(&mut self) {
         self.events.clear();
     }
+
+    pub(crate) fn copy_to(&self, dst: &mut Vec<ArenaEvent>) {
+        dst.clear();
+        dst.extend_from_slice(&self.events);
+    }
+
+    pub(crate) fn copy_from(&mut self, src: &[ArenaEvent]) {
+        self.events.clear();
+        self.events.extend_from_slice(src);
+    }
 }

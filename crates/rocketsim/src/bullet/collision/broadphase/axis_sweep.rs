@@ -1,6 +1,9 @@
 use glam::Vec3A;
 
-use super::{BroadphasePair, BroadphaseProxy, overlapping_pair_cache::OverlappingPairCache};
+use super::{
+    BroadphasePair, BroadphaseProxy, CollisionFilterGroups,
+    overlapping_pair_cache::{OverlappingPairCache, PairCacheSnapshot},
+};
 use crate::{
     bullet::{
         collision::{
@@ -35,6 +38,9 @@ impl Edge {
 struct HandleEdges {
     min: [u16; 3],
     max: [u16; 3],
+    /// Cached quantized positions matching `edges[axis][min/max[axis]].pos`.
+    min_pos: [u16; 3],
+    max_pos: [u16; 3],
 }
 
 #[derive(Clone, Copy)]
@@ -48,6 +54,41 @@ struct PlaneBounds {
     axis: u8,
     /// Pair-table row base for `unique_id`.
     table_base: usize,
+}
+
+impl PlaneBounds {
+    #[inline]
+    fn overlaps(self, min: [u16; 3], max: [u16; 3]) -> bool {
+        match self.axis {
+            0 => min[0] <= self.max[0] && self.min[0] <= max[0],
+            1 => min[1] <= self.max[1] && self.min[1] <= max[1],
+            2 => min[2] <= self.max[2] && self.min[2] <= max[2],
+            _ => {
+                min[0] <= self.max[0]
+                    && self.min[0] <= max[0]
+                    && min[1] <= self.max[1]
+                    && self.min[1] <= max[1]
+                    && min[2] <= self.max[2]
+                    && self.min[2] <= max[2]
+            }
+        }
+    }
+}
+
+/// Reusable allocation-free snapshot of mutable [`AxisSweep3`] state.
+#[derive(Default, Clone)]
+pub(super) struct AxisSweepSnapshot {
+    handles_len: usize,
+    num_handles: u16,
+    next_new_handle: u16,
+    plane_bounds_len: usize,
+    free_list: Vec<u16>,
+    dynamic_proxies: Vec<(usize, BroadphaseProxy)>,
+    handle_edges: Vec<HandleEdges>,
+    edges: [Vec<Edge>; 3],
+    pair_cache: PairCacheSnapshot,
+    plane_pairs_dirty: Vec<bool>,
+    any_plane_pairs_dirty: bool,
 }
 
 /// Axis sweep broadphase.
@@ -65,6 +106,10 @@ pub(super) struct AxisSweep3 {
     quantize: Vec3A,
     pair_cache: OverlappingPairCache,
     plane_bounds: Vec<PlaneBounds>,
+    /// Set whenever a handle's quantized bounds change or the handle/plane set changes.
+    plane_pairs_dirty: Vec<bool>,
+    /// True whenever at least one entry in `plane_pairs_dirty` may be set.
+    any_plane_pairs_dirty: bool,
 }
 
 impl AxisSweep3 {
@@ -82,7 +127,12 @@ impl AxisSweep3 {
         handle_edges.push(HandleEdges {
             min: [0; 3],
             max: [1; 3],
+            min_pos: [0; 3],
+            max_pos: [AXIS_SWEEP_SENTINEL; 3],
         });
+
+        let mut plane_pairs_dirty = Vec::with_capacity(64);
+        plane_pairs_dirty.push(false);
 
         let sentinel_edge = Edge {
             pos: AXIS_SWEEP_SENTINEL,
@@ -105,7 +155,100 @@ impl AxisSweep3 {
             quantize,
             pair_cache: OverlappingPairCache::default(),
             plane_bounds: Vec::new(),
+            plane_pairs_dirty,
+            any_plane_pairs_dirty: false,
         }
+    }
+
+    #[inline]
+    pub(super) fn invalidate_plane_pairs(&mut self) {
+        self.plane_pairs_dirty.fill(true);
+        if let Some(sentinel) = self.plane_pairs_dirty.first_mut() {
+            *sentinel = false;
+        }
+        self.any_plane_pairs_dirty = true;
+    }
+
+    pub(super) fn save_snapshot(
+        &self,
+        dynamic_handles: impl Iterator<Item = usize>,
+        dst: &mut AxisSweepSnapshot,
+    ) {
+        dst.handles_len = self.handles.len();
+        dst.num_handles = self.num_handles;
+        dst.next_new_handle = self.next_new_handle;
+        dst.plane_bounds_len = self.plane_bounds.len();
+
+        dst.free_list.clear();
+        dst.free_list.extend_from_slice(&self.free_list);
+
+        dst.dynamic_proxies.clear();
+        for handle in dynamic_handles {
+            dst.dynamic_proxies.push((handle, self.handles[handle]));
+        }
+
+        dst.handle_edges.clear();
+        dst.handle_edges.extend_from_slice(&self.handle_edges);
+
+        for (dst_axis, src_axis) in dst.edges.iter_mut().zip(&self.edges) {
+            dst_axis.clear();
+            dst_axis.extend_from_slice(src_axis);
+        }
+
+        self.pair_cache.save_snapshot(&mut dst.pair_cache);
+        dst.plane_pairs_dirty.clear();
+        dst.plane_pairs_dirty
+            .extend_from_slice(&self.plane_pairs_dirty);
+        dst.any_plane_pairs_dirty = self.any_plane_pairs_dirty;
+    }
+
+    pub(super) fn restore_snapshot(&mut self, src: &AxisSweepSnapshot) {
+        assert_eq!(
+            self.handles.len(),
+            src.handles_len,
+            "snapshot restore broadphase handle table length mismatch"
+        );
+        assert_eq!(
+            self.num_handles, src.num_handles,
+            "snapshot restore broadphase live handle count mismatch"
+        );
+        assert_eq!(
+            self.next_new_handle, src.next_new_handle,
+            "snapshot restore broadphase next handle mismatch"
+        );
+        assert_eq!(
+            self.plane_bounds.len(),
+            src.plane_bounds_len,
+            "snapshot restore static plane count mismatch"
+        );
+        assert_eq!(
+            self.free_list, src.free_list,
+            "snapshot restore broadphase free list mismatch"
+        );
+
+        for &(handle, proxy) in &src.dynamic_proxies {
+            assert_eq!(
+                self.handles[handle].unique_id, proxy.unique_id,
+                "snapshot restore broadphase proxy id mismatch at handle {handle}"
+            );
+            self.handles[handle] = proxy;
+        }
+
+        self.handle_edges.clear();
+        self.handle_edges.extend_from_slice(&src.handle_edges);
+
+        for (dst_axis, src_axis) in self.edges.iter_mut().zip(&src.edges) {
+            dst_axis.clear();
+            dst_axis.extend_from_slice(src_axis);
+        }
+
+        self.pair_cache
+            .restore_snapshot(&src.pair_cache, &self.handles);
+        self.plane_pairs_dirty.clear();
+        self.plane_pairs_dirty
+            .extend_from_slice(&src.plane_pairs_dirty);
+        debug_assert_eq!(self.plane_pairs_dirty.len(), self.handles.len());
+        self.any_plane_pairs_dirty = src.any_plane_pairs_dirty;
     }
 
     #[inline]
@@ -147,15 +290,20 @@ impl AxisSweep3 {
                 .resize(handle_index + 1, BroadphaseProxy::default());
             self.handle_edges
                 .resize(handle_index + 1, HandleEdges::default());
+            self.plane_pairs_dirty.resize(handle_index + 1, false);
         }
 
         proxy.unique_id = handle as u32;
         let aabb = proxy.aabb;
         self.handles[handle_index] = proxy;
         self.handle_edges[handle_index] = HandleEdges::default();
+        self.plane_pairs_dirty[handle_index] = true;
+        self.any_plane_pairs_dirty = true;
 
         let quantized_min = self.quantize_point(aabb.min, 0);
         let quantized_max = self.quantize_point(aabb.max, 1);
+        self.handle_edges[handle_index].min_pos = quantized_min;
+        self.handle_edges[handle_index].max_pos = quantized_max;
         let limit = self.num_handles * 2;
 
         for axis in 0..3 {
@@ -208,6 +356,7 @@ impl AxisSweep3 {
         }
         self.rebuild_edge_indices();
         self.handle_edges[handle] = HandleEdges::default();
+        self.invalidate_plane_pairs();
     }
 
     pub(super) fn remove_handles(&mut self, bodies: &[RigidBody]) {
@@ -228,6 +377,7 @@ impl AxisSweep3 {
             });
         }
         self.rebuild_edge_indices();
+        self.invalidate_plane_pairs();
     }
 
     fn rebuild_edge_indices(&mut self) {
@@ -237,12 +387,16 @@ impl AxisSweep3 {
                 let edges = &mut self.handle_edges[edge.handle as usize];
                 if edge.is_max() {
                     edges.max[axis] = index as u16;
+                    edges.max_pos[axis] = edge.pos;
                 } else {
                     edges.min[axis] = index as u16;
+                    edges.min_pos[axis] = edge.pos;
                 }
             }
             self.handle_edges[0].min[axis] = 0;
             self.handle_edges[0].max[axis] = (self.edges[axis].len() - 1) as u16;
+            self.handle_edges[0].min_pos[axis] = 0;
+            self.handle_edges[0].max_pos[axis] = AXIS_SWEEP_SENTINEL;
         }
     }
 
@@ -259,6 +413,7 @@ impl AxisSweep3 {
         }
     }
 
+    /// Update cached bounds and sweep edges for `handle`.
     pub(super) fn set_aabb(
         &mut self,
         handle: usize,
@@ -270,9 +425,52 @@ impl AxisSweep3 {
         let quantized_min = self.quantize_point(aabb.min, 0);
         let quantized_max = self.quantize_point(aabb.max, 1);
 
-        self.update_axis::<0>(handle, quantized_min[0], quantized_max[0], dispatcher);
-        self.update_axis::<1>(handle, quantized_min[1], quantized_max[1], dispatcher);
-        self.update_axis::<2>(handle, quantized_min[2], quantized_max[2], dispatcher);
+        let edges = self.handle_edges[handle];
+        debug_assert_eq!(
+            self.edges[0][usize::from(edges.min[0])].pos,
+            edges.min_pos[0]
+        );
+        debug_assert_eq!(
+            self.edges[0][usize::from(edges.max[0])].pos,
+            edges.max_pos[0]
+        );
+        debug_assert_eq!(
+            self.edges[1][usize::from(edges.min[1])].pos,
+            edges.min_pos[1]
+        );
+        debug_assert_eq!(
+            self.edges[1][usize::from(edges.max[1])].pos,
+            edges.max_pos[1]
+        );
+        debug_assert_eq!(
+            self.edges[2][usize::from(edges.min[2])].pos,
+            edges.min_pos[2]
+        );
+        debug_assert_eq!(
+            self.edges[2][usize::from(edges.max[2])].pos,
+            edges.max_pos[2]
+        );
+        if edges.min_pos == quantized_min && edges.max_pos == quantized_max {
+            return;
+        }
+
+        if edges.min_pos[0] != quantized_min[0] || edges.max_pos[0] != quantized_max[0] {
+            self.update_axis::<0>(handle, quantized_min[0], quantized_max[0], dispatcher);
+        }
+        if edges.min_pos[1] != quantized_min[1] || edges.max_pos[1] != quantized_max[1] {
+            self.update_axis::<1>(handle, quantized_min[1], quantized_max[1], dispatcher);
+        }
+        if edges.min_pos[2] != quantized_min[2] || edges.max_pos[2] != quantized_max[2] {
+            self.update_axis::<2>(handle, quantized_min[2], quantized_max[2], dispatcher);
+        }
+
+        if (self.handles[handle].collision_filter_group & CollisionFilterGroups::Static as u8) != 0
+        {
+            self.invalidate_plane_pairs();
+        } else {
+            self.plane_pairs_dirty[handle] = true;
+            self.any_plane_pairs_dirty = true;
+        }
     }
 
     fn sort_added_handle<const AXIS: usize, const UPDATE_OVERLAPS: bool>(
@@ -303,6 +501,8 @@ impl AxisSweep3 {
         }
         self.edges[AXIS][min_edge as usize].pos = quantized_min;
         self.edges[AXIS][max_edge as usize].pos = quantized_max;
+        self.handle_edges[handle].min_pos[AXIS] = quantized_min;
+        self.handle_edges[handle].max_pos[AXIS] = quantized_max;
 
         // Expand first (add overlaps),
         // then shrink (remove overlaps)
@@ -343,63 +543,101 @@ impl AxisSweep3 {
             axis,
             table_base: OverlappingPairCache::table_row_base(unique_id as usize),
         });
+        self.invalidate_plane_pairs();
     }
 
     /// Keep the plane's contact threshold for sweep edge events. Use its exact
     /// bounds to retire the pair. Preserve the order of surviving pairs so
     /// retirement does not move an unrelated constraint ahead of another.
+    #[inline]
     pub(super) fn reconcile_plane_pairs(
         &mut self,
         dynamics: impl Iterator<Item = usize>,
         dispatcher: &mut CollisionDispatcher,
     ) {
-        if self.plane_bounds.is_empty() {
+        if !self.any_plane_pairs_dirty || self.plane_bounds.is_empty() {
             return;
         }
+        self.reconcile_plane_pairs_dirty(dynamics, dispatcher);
+    }
+
+    /// Reconcile dirty dynamic handles against exact static plane bounds.
+    ///
+    /// `dynamics` must visit every live dynamic handle because
+    /// `self.any_plane_pairs_dirty` is cleared unconditionally at entry.
+    fn reconcile_plane_pairs_dirty(
+        &mut self,
+        dynamics: impl Iterator<Item = usize>,
+        dispatcher: &mut CollisionDispatcher,
+    ) {
+        self.any_plane_pairs_dirty = false;
 
         for dynamic_handle in dynamics {
+            if !self.plane_pairs_dirty[dynamic_handle] {
+                continue;
+            }
+            self.plane_pairs_dirty[dynamic_handle] = false;
+
             let edges = self.handle_edges[dynamic_handle];
-            let min = [
-                self.edges[0][usize::from(edges.min[0])].pos,
-                self.edges[1][usize::from(edges.min[1])].pos,
-                self.edges[2][usize::from(edges.min[2])].pos,
-            ];
-            let max = [
-                self.edges[0][usize::from(edges.max[0])].pos,
-                self.edges[1][usize::from(edges.max[1])].pos,
-                self.edges[2][usize::from(edges.max[2])].pos,
-            ];
+            let min = edges.min_pos;
+            let max = edges.max_pos;
+            debug_assert_eq!(self.edges[0][usize::from(edges.min[0])].pos, min[0]);
+            debug_assert_eq!(self.edges[1][usize::from(edges.min[1])].pos, min[1]);
+            debug_assert_eq!(self.edges[2][usize::from(edges.min[2])].pos, min[2]);
+            debug_assert_eq!(self.edges[0][usize::from(edges.max[0])].pos, max[0]);
+            debug_assert_eq!(self.edges[1][usize::from(edges.max[1])].pos, max[1]);
+            debug_assert_eq!(self.edges[2][usize::from(edges.max[2])].pos, max[2]);
             let dynamic_id = self.handles[dynamic_handle].unique_id;
             let dynamic_table_base = OverlappingPairCache::table_row_base(dynamic_id as usize);
 
-            for index in 0..self.plane_bounds.len() {
-                let plane = self.plane_bounds[index];
-                let overlap = if plane.axis < 3 {
-                    let axis = usize::from(plane.axis);
-                    min[axis] <= plane.max[axis] && plane.min[axis] <= max[axis]
-                } else {
-                    min[0] <= plane.max[0]
-                        && plane.min[0] <= max[0]
-                        && min[1] <= plane.max[1]
-                        && plane.min[1] <= max[1]
-                        && min[2] <= plane.max[2]
-                        && plane.min[2] <= max[2]
-                };
-
-                // The plane row is fixed. Only the dynamic ID decides which
-                // side of the triangular key is the row.
+            // Scan with immutable borrows so `plane_bounds` and `pair_indices`
+            // pointers stay in registers on the common zero-mutation tick.
+            let pair_cache = &self.pair_cache;
+            let first_mismatch = self.plane_bounds.iter().position(|plane| {
+                let overlap = plane.overlaps(min, max);
                 let pair_index = if dynamic_id >= plane.unique_id {
                     dynamic_table_base + plane.unique_id as usize
                 } else {
                     plane.table_base + dynamic_id as usize
                 };
-                let present = self.pair_cache.pair_index_is_set(pair_index);
+                overlap != pair_cache.pair_index_is_set(pair_index)
+            });
 
-                if overlap && !present {
-                    self.add_pair(dynamic_handle as u16, plane.handle as u16);
-                } else if !overlap && present {
-                    self.remove_pair_stable(dynamic_handle as u16, plane.handle as u16, dispatcher);
-                }
+            if let Some(first_idx) = first_mismatch {
+                self.reconcile_plane_pairs_from(dynamic_handle, min, max, first_idx, dispatcher);
+            }
+        }
+    }
+
+    #[cold]
+    fn reconcile_plane_pairs_from(
+        &mut self,
+        dynamic_handle: usize,
+        min: [u16; 3],
+        max: [u16; 3],
+        first_idx: usize,
+        dispatcher: &mut CollisionDispatcher,
+    ) {
+        let dynamic_id = self.handles[dynamic_handle].unique_id;
+        let dynamic_table_base = OverlappingPairCache::table_row_base(dynamic_id as usize);
+
+        for index in first_idx..self.plane_bounds.len() {
+            let plane = self.plane_bounds[index];
+            let overlap = plane.overlaps(min, max);
+
+            // The plane row is fixed. Only the dynamic ID decides which
+            // side of the triangular key is the row.
+            let pair_index = if dynamic_id >= plane.unique_id {
+                dynamic_table_base + plane.unique_id as usize
+            } else {
+                plane.table_base + dynamic_id as usize
+            };
+            let present = self.pair_cache.pair_index_is_set(pair_index);
+
+            if overlap && !present {
+                self.add_pair(dynamic_handle as u16, plane.handle as u16);
+            } else if !overlap && present {
+                self.remove_pair_stable(dynamic_handle as u16, plane.handle as u16, dispatcher);
             }
         }
     }
@@ -463,6 +701,7 @@ impl AxisSweep3 {
         handle
     }
 
+    #[inline(always)]
     fn quantize_point(&self, point: Vec3A, is_max: u16) -> [u16; 3] {
         let scaled = (point - self.world_aabb_min) * self.quantize;
         let clamped = Vec3A::select(

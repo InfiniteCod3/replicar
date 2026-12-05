@@ -141,6 +141,7 @@ impl WheelInfo {
             (self.suspension_rest_length_1 + self.wheels_radius) + suspension_travel;
     }
 
+    #[inline]
     pub fn prepare_for_raycast(&mut self, chassis_trans: &Affine3A) -> (Vec3A, Vec3A) {
         self.hard_point = chassis_trans.transform_point3a(self.chassis_connection_point_cs);
         let target = self.hard_point - (chassis_trans.matrix3.z_axis * self.real_ray_length);
@@ -148,6 +149,7 @@ impl WheelInfo {
         (self.hard_point, target)
     }
 
+    #[inline]
     pub fn reset_wheel_suspension(&mut self) {
         self.extra_pushback = 0.0;
         self.raycast_info = None;
@@ -157,6 +159,7 @@ impl WheelInfo {
     ///
     /// Returns the contact point offset from the chassis translation. Reuse it
     /// for the suspension and friction impulses in the same tick.
+    #[inline]
     pub fn apply_ray_cast(
         &mut self,
         chassis: &RigidBody,
@@ -250,22 +253,23 @@ impl WheelInfo {
         contact_offset
     }
 
+    #[inline]
     pub fn refresh_friction_curves(&mut self, chassis: &RigidBody, input: FrictionCurveInput) {
         let lat_dir = self.axle_dir;
-        let long_dir = lat_dir.cross(input.contact_normal);
         let wheel_delta = self.hard_point - input.chassis_translation;
         let cross_vec = (chassis.ang_vel.cross(wheel_delta) + chassis.lin_vel) * BT_TO_UU;
         let base_friction = cross_vec.dot(lat_dir).abs();
         let friction_curve_input = if base_friction > 5.0 {
+            let long_dir = lat_dir.cross(input.contact_normal);
             base_friction / (cross_vec.dot(long_dir).abs() + base_friction)
         } else {
             0.0
         };
 
         let mut lat_friction = if input.three_wheels {
-            curves::LAT_FRICTION_THREEWHEEL
+            &curves::LAT_FRICTION_THREEWHEEL
         } else {
-            curves::LAT_FRICTION
+            &curves::LAT_FRICTION
         }
         .get_output(friction_curve_input);
 
@@ -294,6 +298,7 @@ impl WheelInfo {
     ///
     /// `dt_scale` is the time step multiplied by the friction scale. The result
     /// includes it. `apply_friction_impulses` adds it to the chassis.
+    #[inline]
     pub fn calc_friction_impulses(
         &mut self,
         chassis: &RigidBody,
@@ -338,6 +343,7 @@ impl WheelInfo {
         forward_dir * roll + axle_dir * side
     }
 
+    #[inline]
     pub fn update_friction_impulse(
         &mut self,
         chassis: &RigidBody,
@@ -366,6 +372,7 @@ impl WheelInfo {
     /// Add this wheel's suspension impulse to the chassis.
     ///
     /// `contact_offset` is the contact point minus the chassis translation.
+    #[inline]
     pub fn update_suspension(
         &mut self,
         cb: &mut RigidBody,
@@ -407,6 +414,7 @@ impl WheelInfo {
     /// velocity.
     ///
     /// `contact_offset` is the contact point minus the chassis translation.
+    #[inline]
     pub fn apply_friction_impulses(
         &self,
         cb: &mut RigidBody,

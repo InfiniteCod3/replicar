@@ -172,6 +172,20 @@ struct CarSweep {
     from_bt: Vec3A,
 }
 
+/// Reusable allocation-free snapshot of mutable [`BoostPadGrid`] state.
+#[derive(Default, Clone)]
+pub(crate) struct BoostPadGridSnapshot {
+    pad_count: usize,
+    gave_boost_tick_counts: Vec<i64>,
+    touching_ranges: Vec<(usize, usize, usize)>,
+    touching_flat: Vec<usize>,
+    winners: Vec<usize>,
+    touching_pad_by_car: Vec<Option<usize>>,
+    car_samples: Vec<CarPadSample>,
+    max_cooldown: [f32; 2],
+    boost_amount: [f32; 2],
+}
+
 /// Per-arena boost-pad state.
 ///
 /// The immutable layout and BVH are shared through [`BoostPadGeometry`].
@@ -276,6 +290,70 @@ impl BoostPadGrid {
         self.winners.fill(NO_WINNER);
         self.touching_pad_by_car.fill(None);
         self.car_samples.clear();
+    }
+
+    /// Clear retained per-car sweep samples in place while keeping capacity.
+    #[inline]
+    pub(crate) fn clear_car_samples(&mut self) {
+        self.car_samples.clear();
+    }
+
+    pub(crate) fn save_snapshot(&self, dst: &mut BoostPadGridSnapshot) {
+        dst.pad_count = self.num_pads();
+        dst.gave_boost_tick_counts.clear();
+        dst.gave_boost_tick_counts
+            .extend_from_slice(&self.gave_boost_tick_counts);
+
+        dst.touching_ranges.clear();
+        dst.touching_flat.clear();
+        for (pad_idx, members) in self.touching_car_idxs.iter().enumerate() {
+            if !members.is_empty() {
+                let start = dst.touching_flat.len();
+                dst.touching_flat.extend_from_slice(members);
+                dst.touching_ranges.push((pad_idx, start, members.len()));
+            }
+        }
+
+        dst.winners.clear();
+        dst.winners.extend_from_slice(&self.winners);
+        dst.touching_pad_by_car.clear();
+        dst.touching_pad_by_car
+            .extend_from_slice(&self.touching_pad_by_car);
+        dst.car_samples.clear();
+        dst.car_samples.extend_from_slice(&self.car_samples);
+        dst.max_cooldown = self.max_cooldown;
+        dst.boost_amount = self.boost_amount;
+    }
+
+    pub(crate) fn assert_snapshot_compatible(&self, src: &BoostPadGridSnapshot) {
+        assert_eq!(
+            self.num_pads(),
+            src.pad_count,
+            "snapshot restore boost pad count mismatch (arena has {}, snapshot has {})",
+            self.num_pads(),
+            src.pad_count
+        );
+    }
+
+    pub(crate) fn restore_snapshot(&mut self, src: &BoostPadGridSnapshot) {
+        self.assert_snapshot_compatible(src);
+        self.gave_boost_tick_counts
+            .copy_from_slice(&src.gave_boost_tick_counts);
+        for members in &mut self.touching_car_idxs {
+            members.clear();
+        }
+        for &(pad_idx, start, len) in &src.touching_ranges {
+            self.touching_car_idxs[pad_idx]
+                .extend_from_slice(&src.touching_flat[start..start + len]);
+        }
+        self.winners.copy_from_slice(&src.winners);
+        self.touching_pad_by_car.clear();
+        self.touching_pad_by_car
+            .extend_from_slice(&src.touching_pad_by_car);
+        self.car_samples.clear();
+        self.car_samples.extend_from_slice(&src.car_samples);
+        self.max_cooldown = src.max_cooldown;
+        self.boost_amount = src.boost_amount;
     }
 
     pub(crate) fn remove_car(&mut self, car_idx: usize, cars: &[Car], max_boost: f32) {
@@ -494,9 +572,29 @@ impl BoostPadGrid {
             }
         }
 
-        if state.cooldown > 0.0 {
+        self.set_pad_cooldown_ticks(pad_idx, class, state.cooldown, tick_count);
+    }
+
+    /// Update one pad's cooldown and clear its touching cars without allocation.
+    #[inline]
+    pub(crate) fn set_pad_cooldown_fast(&mut self, pad_idx: usize, cooldown: f32, tick_count: u64) {
+        let class = self.geometry.pads()[pad_idx].class_index();
+        self.touching_car_idxs[pad_idx].clear();
+        self.winners[pad_idx] = NO_WINNER;
+        self.set_pad_cooldown_ticks(pad_idx, class, cooldown, tick_count);
+    }
+
+    #[inline]
+    fn set_pad_cooldown_ticks(
+        &mut self,
+        pad_idx: usize,
+        class: usize,
+        cooldown: f32,
+        tick_count: u64,
+    ) {
+        if cooldown > 0.0 {
             let max_cooldown = self.max_cooldown[class];
-            let time_since_pickup = (max_cooldown - state.cooldown).max(0.0);
+            let time_since_pickup = (max_cooldown - cooldown).max(0.0);
             let ticks_since_pickup = (time_since_pickup * TICK_RATE).round() as i64;
             self.gave_boost_tick_counts[pad_idx] = tick_count as i64 - ticks_since_pickup;
         } else {

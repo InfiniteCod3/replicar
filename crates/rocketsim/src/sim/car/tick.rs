@@ -103,6 +103,30 @@ impl Car {
         }
     }
 
+    /// Fast tick-start preparation for search probes: enforces velocity limits
+    /// and caches wheel-ray bounds without network-grid quantization.
+    pub(crate) fn prepare_tick_start_probe(&mut self, world: &mut DiscreteDynamicsWorld) {
+        if self.state.is_demoed {
+            return;
+        }
+
+        let rb = &mut world.bodies_mut()[self.rigid_body_idx];
+        self.state.cache.tick_start_pos = self.state.phys.pos;
+        self.state.cache.tick_start_basis = rb.get_world_trans().matrix3;
+
+        let vel_uu = limit_length(rb.lin_vel * BT_TO_UU, car_consts::MAX_SPEED);
+        rb.set_lin_vel(vel_uu * UU_TO_BT);
+        rb.set_ang_vel(limit_length(rb.ang_vel, car_consts::MAX_ANG_SPEED));
+        self.state.cache.tick_start_vel = vel_uu;
+        rb.cache_wheel_ray_bounds();
+
+        self.copy_tick_start_motion(rb);
+
+        if !self.state.is_auto_flipping {
+            reproject_car_velocities(rb);
+        }
+    }
+
     fn prepare_respawned_tick_start(&mut self, rb: &mut RigidBody) {
         // The arena prepared the active cars before this body respawned.
         self.state.cache.tick_start_pos = rb.get_world_trans().translation * BT_TO_UU;
@@ -161,6 +185,41 @@ impl Car {
     }
 
     pub(crate) fn pre_tick_update(
+        &mut self,
+        collision_world: &mut DiscreteDynamicsWorld,
+        rng: &mut Rng,
+        game_mode: GameMode,
+        config: &CarTickConfig<'_>,
+    ) {
+        self.pre_tick_update_impl::<false, false>(collision_world, rng, game_mode, config);
+    }
+
+    #[inline]
+    pub(crate) fn pre_tick_update_probe(
+        &mut self,
+        collision_world: &mut DiscreteDynamicsWorld,
+        rng: &mut Rng,
+        game_mode: GameMode,
+        config: &CarTickConfig<'_>,
+    ) {
+        self.pre_tick_update_impl::<true, false>(collision_world, rng, game_mode, config);
+    }
+
+    #[cfg(all(target_arch = "x86_64", not(target_feature = "fma")))]
+    #[target_feature(enable = "fma")]
+    #[inline]
+    pub(crate) fn pre_tick_update_fma(
+        &mut self,
+        collision_world: &mut DiscreteDynamicsWorld,
+        rng: &mut Rng,
+        game_mode: GameMode,
+        config: &CarTickConfig<'_>,
+    ) {
+        self.pre_tick_update_impl::<false, true>(collision_world, rng, game_mode, config);
+    }
+
+    #[inline(always)]
+    fn pre_tick_update_impl<const FAST_PROBE: bool, const INLINE_FMA: bool>(
         &mut self,
         collision_world: &mut DiscreteDynamicsWorld,
         rng: &mut Rng,
@@ -264,7 +323,7 @@ impl Car {
         );
 
         // Use the same quantized throttle for wheel friction and drive.
-        self.bullet_vehicle.update(
+        self.bullet_vehicle.update_mode::<FAST_PROBE, INLINE_FMA>(
             collision_world,
             TICK_TIME,
             self.state.handbrake_val,

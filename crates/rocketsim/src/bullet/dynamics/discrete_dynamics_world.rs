@@ -2,15 +2,17 @@ use glam::{Quat, Vec3A};
 
 use super::{
     constraint_solver::seq_impulse_constraint_solver::SeqImpulseConstraintSolver,
-    rigid_body::{ActivationState, RigidBody, RigidBodyUpdateInfo},
+    rigid_body::{
+        ActivationState, DynamicBodySnapshot, RigidBody, RigidBodyUpdateInfo, same_vec3_bits,
+    },
     simulation_island_manager::SimulationIslandManager,
 };
 use crate::{
     bullet::{
         collision::{
-            broadphase::{CollisionFilterGroups, GridBroadphase},
+            broadphase::{BroadphaseSnapshot, CollisionFilterGroups, GridBroadphase},
             dispatch::{
-                collision_dispatcher::CollisionDispatcher,
+                collision_dispatcher::{CollisionDispatcher, DispatcherSnapshot},
                 collision_world::CollisionWorld,
                 quad_ray_callbacks::{QuadRayCallback, QuadRayResultCallback},
             },
@@ -42,14 +44,17 @@ impl PredictedRotation {
     }
 }
 
-/// Compare vector components by raw bits.
-///
-/// `==` treats `-0.0` and `0.0` as equal, but the integration result can differ.
-#[inline]
-fn same_vec3_bits(a: Vec3A, b: Vec3A) -> bool {
-    a.x.to_bits() == b.x.to_bits()
-        && a.y.to_bits() == b.y.to_bits()
-        && a.z.to_bits() == b.z.to_bits()
+/// Reusable allocation-free snapshot of mutable [`DiscreteDynamicsWorld`] state.
+#[derive(Default, Clone)]
+pub(crate) struct DiscreteWorldSnapshot {
+    total_body_count: usize,
+    dynamic_body_idcs: Vec<usize>,
+    dynamic_bodies: Vec<DynamicBodySnapshot>,
+    dispatcher: DispatcherSnapshot,
+    broadphase: BroadphaseSnapshot,
+    gravity: Vec3A,
+    ball_only: bool,
+    ball_drag_pre_applied: bool,
 }
 
 #[derive(Clone)]
@@ -281,7 +286,11 @@ impl DiscreteDynamicsWorld {
         rb_idx
     }
 
-    fn predict_unconstraint_motion(&mut self, time_step: f32) {
+    #[inline(always)]
+    fn predict_unconstraint_motion<const FAST_PROBE: bool, const INLINE_FMA: bool>(
+        &mut self,
+        time_step: f32,
+    ) {
         let gravity = Impulse::Linear(self.gravity * time_step);
         let ball_drag_pre_applied = self.ball_drag_pre_applied;
         let bodies = &mut self.collision_world.collision_objs;
@@ -314,8 +323,12 @@ impl DiscreteDynamicsWorld {
             }
 
             let rotates = body.integrates_rotation();
-            let (trans, quat) =
-                body.integrate_motion(body.lin_vel, body.ang_vel, time_step, rotates);
+            let (trans, quat) = body.integrate_motion_mode::<FAST_PROBE, INLINE_FMA>(
+                body.lin_vel,
+                body.ang_vel,
+                time_step,
+                rotates,
+            );
             body.interp_world_trans = trans;
             *cached = if rotates {
                 Some(PredictedRotation {
@@ -340,7 +353,11 @@ impl DiscreteDynamicsWorld {
         );
     }
 
-    fn integrate_and_update_activation(&mut self, time_step: f32) {
+    #[inline(always)]
+    fn integrate_and_update_activation<const FAST_PROBE: bool, const INLINE_FMA: bool>(
+        &mut self,
+        time_step: f32,
+    ) {
         let bodies = &mut self.collision_world.collision_objs;
         for (&body_idx, cached) in self.dynamic_body_idcs.iter().zip(&self.predicted_rotations) {
             let body = &mut bodies[body_idx];
@@ -355,7 +372,7 @@ impl DiscreteDynamicsWorld {
                         integrate_trans_no_rot(&mut trans.translation, body.lin_vel, time_step);
                         (trans, cached.quat)
                     } else {
-                        body.predict_integration_trans_and_rot(time_step)
+                        body.predict_integration_trans_and_rot::<FAST_PROBE, INLINE_FMA>(time_step)
                     };
                 body.set_center_of_mass_trans_and_rot(trans, rot);
             }
@@ -373,6 +390,74 @@ impl DiscreteDynamicsWorld {
         self.collision_world
             .dispatcher1
             .clear_persistent_manifolds();
+        self.collision_world
+            .broadphase_pair_cache
+            .invalidate_plane_pairs();
+    }
+
+    pub(crate) fn save_snapshot(&self, dst: &mut DiscreteWorldSnapshot) {
+        let bodies = &self.collision_world.collision_objs;
+        dst.total_body_count = bodies.len();
+        dst.dynamic_body_idcs.clear();
+        dst.dynamic_body_idcs
+            .extend_from_slice(&self.dynamic_body_idcs);
+
+        dst.dynamic_bodies.clear();
+        for &idx in &self.dynamic_body_idcs {
+            dst.dynamic_bodies
+                .push(DynamicBodySnapshot::from_body(&bodies[idx]));
+        }
+
+        self.collision_world
+            .dispatcher1
+            .save_snapshot(&mut dst.dispatcher);
+        self.collision_world.broadphase_pair_cache.save_snapshot(
+            &self.dynamic_body_idcs,
+            bodies,
+            &mut dst.broadphase,
+        );
+        dst.gravity = self.gravity;
+        dst.ball_only = self.ball_only;
+        dst.ball_drag_pre_applied = self.ball_drag_pre_applied;
+    }
+
+    pub(crate) fn restore_snapshot(&mut self, src: &DiscreteWorldSnapshot) {
+        assert_eq!(
+            self.collision_world.collision_objs.len(),
+            src.total_body_count,
+            "snapshot restore total body count mismatch (arena has {}, snapshot has {})",
+            self.collision_world.collision_objs.len(),
+            src.total_body_count
+        );
+        assert_eq!(
+            self.dynamic_body_idcs.len(),
+            src.dynamic_body_idcs.len(),
+            "snapshot restore dynamic body count mismatch (arena has {}, snapshot has {})",
+            self.dynamic_body_idcs.len(),
+            src.dynamic_body_idcs.len()
+        );
+        assert_eq!(
+            self.dynamic_body_idcs, src.dynamic_body_idcs,
+            "snapshot restore dynamic body layout mismatch"
+        );
+
+        // Restore broadphase first while dynamic bodies keep their verified handles.
+        self.collision_world.broadphase_pair_cache.restore_snapshot(
+            &self.dynamic_body_idcs,
+            &self.collision_world.collision_objs,
+            &src.broadphase,
+        );
+        for (&idx, snap) in self.dynamic_body_idcs.iter().zip(&src.dynamic_bodies) {
+            snap.apply_to(&mut self.collision_world.collision_objs[idx]);
+        }
+        self.collision_world
+            .dispatcher1
+            .restore_snapshot(&src.dispatcher);
+        self.solver.reset_transient();
+        self.predicted_rotations.clear();
+        self.gravity = src.gravity;
+        self.ball_only = src.ball_only;
+        self.ball_drag_pre_applied = src.ball_drag_pre_applied;
     }
 
     /// Count cached contact manifolds for reuse diagnostics.
@@ -382,38 +467,59 @@ impl DiscreteDynamicsWorld {
         self.collision_world.dispatcher1.persistent_manifolds.len()
     }
 
-    fn internal_single_step_simulation<T: ContactAddedCallback>(
+    #[inline(always)]
+    fn internal_single_step_simulation<
+        const FAST_PROBE: bool,
+        const INLINE_FMA: bool,
+        T: ContactAddedCallback,
+    >(
         &mut self,
         time_step: f32,
         contact_added_callback: &mut T,
     ) {
-        self.predict_unconstraint_motion(time_step);
+        self.predict_unconstraint_motion::<FAST_PROBE, INLINE_FMA>(time_step);
 
         self.collision_world
             .perform_discrete_collision_detection(contact_added_callback, &self.dynamic_body_idcs);
 
-        let dynamic_pairs = self
-            .collision_world
-            .broadphase_pair_cache
-            .overlapping_dynamic_body_pairs();
-        self.island_manager.sort_manifolds(
-            &mut self.collision_world.collision_objs,
-            &self.dynamic_body_idcs,
-            dynamic_pairs,
-            &self.collision_world.dispatcher1.persistent_manifolds,
-            &mut self.collision_world.dispatcher1.active_manifolds,
-        );
+        let needs_island_sort = self.collision_world.dispatcher1.active_manifolds.len() > 1
+            || self.dynamic_body_idcs.iter().any(|&idx| {
+                self.collision_world.collision_objs[idx].activation_state()
+                    == ActivationState::WantsDeactivation
+            });
+        if needs_island_sort {
+            let dynamic_pairs = self
+                .collision_world
+                .broadphase_pair_cache
+                .overlapping_dynamic_body_pairs();
+            self.island_manager.sort_manifolds(
+                &mut self.collision_world.collision_objs,
+                &self.dynamic_body_idcs,
+                dynamic_pairs,
+                &self.collision_world.dispatcher1.persistent_manifolds,
+                &mut self.collision_world.dispatcher1.active_manifolds,
+            );
+        }
 
-        // The fast solver processes one synthetic velocity row. A puck can
-        // have multiple normal rows that must support it at the same time.
-        let single_ball = self.ball_only && self.dynamic_body_idcs.len() == 1;
-        self.solver.skip_separated_special_rows = single_ball && {
-            let body = &self.collision_world.collision_objs[self.dynamic_body_idcs[0]];
-            body.user_idx == UserInfoType::Ball
-                && matches!(body.get_collision_shape(), CollisionShapes::Sphere(_))
-        };
-        self.solve_constraints(time_step);
-        self.integrate_and_update_activation(time_step);
+        if self.collision_world.dispatcher1.active_manifolds.is_empty() {
+            // `solve_group` still writes back `accum_lin_vel`/`accum_ang_vel`
+            // (gravity, car forces/torques) and `+ 0.0` sign canonicalization.
+            SeqImpulseConstraintSolver::finish_unconstrained_bodies(
+                &mut self.collision_world.collision_objs,
+                &self.dynamic_body_idcs,
+            );
+        } else {
+            // The fast solver processes one synthetic velocity row. A puck can
+            // have multiple normal rows that must support it at the same time.
+            let single_ball = self.ball_only && self.dynamic_body_idcs.len() == 1;
+            self.solver.skip_separated_special_rows = single_ball && {
+                let body = &self.collision_world.collision_objs[self.dynamic_body_idcs[0]];
+                body.user_idx == UserInfoType::Ball
+                    && matches!(body.get_collision_shape(), CollisionShapes::Sphere(_))
+            };
+            self.solve_constraints(time_step);
+        }
+        self.integrate_and_update_activation::<FAST_PROBE, INLINE_FMA>(time_step);
     }
 
     pub fn step_simulation<T: ContactAddedCallback>(
@@ -421,6 +527,26 @@ impl DiscreteDynamicsWorld {
         time_step: f32,
         contact_added_callback: &mut T,
     ) {
-        self.internal_single_step_simulation(time_step, contact_added_callback);
+        self.internal_single_step_simulation::<false, false, T>(time_step, contact_added_callback);
+    }
+
+    #[inline]
+    pub(crate) fn step_simulation_probe<T: ContactAddedCallback>(
+        &mut self,
+        time_step: f32,
+        contact_added_callback: &mut T,
+    ) {
+        self.internal_single_step_simulation::<true, false, T>(time_step, contact_added_callback);
+    }
+
+    #[cfg(all(target_arch = "x86_64", not(target_feature = "fma")))]
+    #[target_feature(enable = "fma")]
+    #[inline]
+    pub(crate) fn step_simulation_exact_fma<T: ContactAddedCallback>(
+        &mut self,
+        time_step: f32,
+        contact_added_callback: &mut T,
+    ) {
+        self.internal_single_step_simulation::<false, true, T>(time_step, contact_added_callback);
     }
 }

@@ -145,6 +145,11 @@ impl StaticPlaneShape {
         self.contact_frame
     }
 
+    #[inline]
+    pub(crate) const fn ignores_rays(&self) -> bool {
+        self.contact_half_extents.is_some()
+    }
+
     pub fn contains_contact(&self, point_in_plane: Vec3A, threshold: f32) -> bool {
         self.contact_half_extents.is_none_or(|half| {
             point_in_plane

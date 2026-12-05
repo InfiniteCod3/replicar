@@ -443,6 +443,10 @@ impl Arena {
         rigid_body.linear_sleeping_threshold = state.linear_sleeping_threshold;
         rigid_body.angular_sleeping_threshold = state.angular_sleeping_threshold;
 
+        if index == self.ball.rigid_body_idx {
+            self.ball_quantized_clean = false;
+        }
+
         Ok(())
     }
 

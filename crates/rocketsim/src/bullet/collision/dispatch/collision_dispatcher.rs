@@ -25,6 +25,14 @@ use crate::{
     shared::Aabb,
 };
 
+/// Reusable allocation-free snapshot of retained collision manifolds.
+#[derive(Default, Clone)]
+pub(crate) struct DispatcherSnapshot {
+    persistent_manifolds: Vec<PersistentManifold>,
+    active_manifolds: Vec<usize>,
+    manifold_stride: usize,
+}
+
 #[derive(Clone)]
 pub struct CollisionDispatcher {
     pub persistent_manifolds: Vec<PersistentManifold>,
@@ -177,6 +185,51 @@ impl CollisionDispatcher {
             .unwrap_or(0);
         if needed > 0 {
             self.grow_manifold_table(needed);
+        }
+    }
+
+    pub(crate) fn save_snapshot(&self, dst: &mut DispatcherSnapshot) {
+        dst.persistent_manifolds.clear();
+        dst.persistent_manifolds
+            .extend_from_slice(&self.persistent_manifolds);
+        dst.active_manifolds.clear();
+        dst.active_manifolds
+            .extend_from_slice(&self.active_manifolds);
+        dst.manifold_stride = self.manifold_stride;
+    }
+
+    pub(crate) fn restore_snapshot(&mut self, src: &DispatcherSnapshot) {
+        for manifold in &self.persistent_manifolds {
+            let lo = manifold.body0_idx.min(manifold.body1_idx);
+            let hi = manifold.body0_idx.max(manifold.body1_idx);
+            self.manifold_table[lo * self.manifold_stride + hi] = 0;
+        }
+        debug_assert!(self.manifold_table.iter().all(|&entry| entry == 0));
+
+        self.persistent_manifolds.clear();
+        self.persistent_manifolds
+            .extend_from_slice(&src.persistent_manifolds);
+        self.active_manifolds.clear();
+        self.active_manifolds
+            .extend_from_slice(&src.active_manifolds);
+
+        if src.manifold_stride > self.manifold_stride {
+            self.grow_manifold_table(src.manifold_stride);
+        } else {
+            for (idx, manifold) in self.persistent_manifolds.iter().enumerate() {
+                let lo = manifold.body0_idx.min(manifold.body1_idx);
+                let hi = manifold.body0_idx.max(manifold.body1_idx);
+                self.manifold_table[lo * self.manifold_stride + hi] =
+                    u32::try_from(idx + 1).expect("manifold index overflow");
+            }
+        }
+
+        // Lazily invalidate per-dispatch cached body bounds without touching vectors.
+        self.bounds_generation = self.bounds_generation.wrapping_add(1);
+        if self.bounds_generation == INVALID_GENERATION {
+            self.raw_body_aabbs.clear();
+            self.compound_child_bounds.clear();
+            self.bounds_generation = 0;
         }
     }
 
@@ -791,19 +844,23 @@ impl CollisionDispatcher {
                         | CollisionShapes::ConvexHull(_)
                 ) =>
             {
-                let new_child_world_trans = if USE_CACHED_BOUNDS {
+                let (new_child_world_trans, cached_child_world_aabb) = if USE_CACHED_BOUNDS {
                     let idx = compound_idx.expect("compound pair has a body index");
                     let cached = self.compound_child_bounds[idx];
                     debug_assert_eq!(cached.generation, self.bounds_generation);
-                    cached.value.world_trans
+                    (cached.value.world_trans, Some(cached.value.aabb))
                 } else {
-                    compound_collision_alg::child_world_trans(compound_obj, compound_shape)
+                    (
+                        compound_collision_alg::child_world_trans(compound_obj, compound_shape),
+                        None,
+                    )
                 };
 
                 compound_collision_alg::process_collision_after_child_gate(
                     compound_obj,
                     compound_shape,
                     new_child_world_trans,
+                    cached_child_world_aabb,
                     other_obj,
                     contact_added_callback,
                     &mut fresh,

@@ -14,6 +14,8 @@ use super::{
     ArenaContactTracker, ArenaStepBuffers, ContactGeometry,
     planes::{arena_plane, soccar_goal_floors},
 };
+#[cfg(all(target_arch = "x86_64", not(target_feature = "fma")))]
+use crate::bullet::linear_math::has_fma;
 use crate::{
     ARENA_COLLISION_SHAPES, ActivationState, ArenaConfig,
     ArenaEvent::{BallHitWorld, CarPickupBoost},
@@ -36,6 +38,7 @@ use crate::{
             discrete_dynamics_world::DiscreteDynamicsWorld,
             rigid_body::{
                 CollisionFlags, RigidBody, RigidBodyConstructionInfo, RigidBodyUpdateInfo,
+                is_pos_zero_vec3, same_affine_bits, same_mat3_bits, same_quat_bits,
             },
         },
     },
@@ -141,7 +144,10 @@ pub struct Arena {
     pub(crate) tile_states: Option<TileStates>,
     pub(crate) contact_tracker: ArenaContactTracker,
     pub(crate) events: ArenaEventList,
-    ball_only: bool,
+    pub(super) ball_only: bool,
+    /// True once a sleeping stationary ball reaches a bit-exact quantization
+    /// fixed point (Soccar, or Heatseeker with `y_target_dir == 0`).
+    pub(crate) ball_quantized_clean: bool,
 
     pub rng: Rng,
     pub vis: Option<Box<dyn Vis>>,
@@ -170,6 +176,7 @@ impl Clone for Arena {
             contact_tracker: self.contact_tracker.clone(),
             events: self.events.clone(),
             ball_only: self.ball_only,
+            ball_quantized_clean: self.ball_quantized_clean,
             rng: self.rng.clone(),
             vis: None,
         }
@@ -448,6 +455,7 @@ impl Arena {
             contact_tracker: ArenaContactTracker::new(),
             events: ArenaEventList::new(),
             ball_only,
+            ball_quantized_clean: false,
 
             vis: None,
         }
@@ -969,43 +977,237 @@ impl Arena {
     /// }
     /// ```
     pub fn step_tick(&mut self) -> &[ArenaEvent] {
+        #[cfg(all(target_arch = "x86_64", not(target_feature = "fma")))]
+        {
+            if has_fma() {
+                // SAFETY: The cached runtime check reported FMA support.
+                unsafe { self.step_tick_exact_fma() };
+            } else {
+                self.step_tick_exact_fallback();
+            }
+        }
+        #[cfg(not(all(target_arch = "x86_64", not(target_feature = "fma"))))]
+        {
+            self.step_tick_impl::<true, true, false>();
+        }
+        self.get_last_step_events()
+    }
+
+    #[cfg(all(target_arch = "x86_64", not(target_feature = "fma")))]
+    #[target_feature(enable = "fma")]
+    fn step_tick_exact_fma(&mut self) {
+        self.step_tick_impl::<true, true, true>();
+    }
+
+    #[cfg(all(target_arch = "x86_64", not(target_feature = "fma")))]
+    #[cold]
+    #[inline(never)]
+    fn step_tick_exact_fallback(&mut self) {
+        self.step_tick_impl::<true, true, false>();
+    }
+
+    /// Fast search stepper for finite-difference gradient probes.
+    ///
+    /// Runs the same Bullet/RocketSim physics step as [`Arena::step_tick`]
+    /// (including velocity clamping, ball inertia tensor update, and linear
+    /// damping), except it skips network-grid quantization on cars and the ball,
+    /// skips event emission (clearing last-step events), uses fast Taylor
+    /// orientation/steering steps, and skips visualizer callbacks. Use
+    /// [`Arena::step_tick`] for bit-exact RocketSim 0.4.0 output.
+    pub fn step_tick_probe(&mut self) {
+        self.step_tick_impl::<false, false, false>();
+    }
+
+    /// Roll a ball-only arena forward by `steps` ticks from `start`, recording
+    /// each post-tick [`BallState`] into `out`.
+    ///
+    /// Clears `out` (reusing its capacity), drops persistent contact manifolds
+    /// so previous rollouts do not leak cached contacts, sets `start` via
+    /// [`Arena::set_ball_state`], clears last-step events, and steps `steps`
+    /// bit-exact physics ticks while skipping event emission and visualizer
+    /// hooks. On return, `out.len() == steps` (`out[i]` is the state after
+    /// tick `i + 1`).
+    ///
+    /// # Panics
+    ///
+    /// Panics if the arena is not ball-only (i.e. contains cars or Dropshot tiles).
+    pub fn step_ball_only_fast(
+        &mut self,
+        start: BallState,
+        steps: usize,
+        out: &mut Vec<BallState>,
+    ) {
+        assert!(
+            self.ball_only,
+            "step_ball_only_fast requires a ball-only arena (no cars and no Dropshot tiles)"
+        );
+        out.clear();
+        out.reserve(steps);
+        self.clear_persistent_manifolds();
+        self.set_ball_state(start);
+        self.events.clear();
+
+        #[cfg(all(target_arch = "x86_64", not(target_feature = "fma")))]
+        {
+            if has_fma() {
+                // SAFETY: The cached runtime check reported FMA support.
+                unsafe { self.step_ball_only_fast_loop_fma(steps, out) };
+            } else {
+                self.step_ball_only_fast_loop_fallback(steps, out);
+            }
+        }
+        #[cfg(not(all(target_arch = "x86_64", not(target_feature = "fma"))))]
+        {
+            self.step_ball_only_fast_loop::<false>(steps, out);
+        }
+    }
+
+    #[cfg(all(target_arch = "x86_64", not(target_feature = "fma")))]
+    #[target_feature(enable = "fma")]
+    fn step_ball_only_fast_loop_fma(&mut self, steps: usize, out: &mut Vec<BallState>) {
+        self.step_ball_only_fast_loop::<true>(steps, out);
+    }
+
+    #[cfg(all(target_arch = "x86_64", not(target_feature = "fma")))]
+    #[cold]
+    #[inline(never)]
+    fn step_ball_only_fast_loop_fallback(&mut self, steps: usize, out: &mut Vec<BallState>) {
+        self.step_ball_only_fast_loop::<false>(steps, out);
+    }
+
+    #[inline(always)]
+    fn step_ball_only_fast_loop<const INLINE_FMA: bool>(
+        &mut self,
+        steps: usize,
+        out: &mut Vec<BallState>,
+    ) {
+        for step in 0..steps {
+            if self.ball_quantized_clean && self.mode_allows_ball_clean() {
+                let ball_rb = &self.bullet_world.bodies()[self.ball.rigid_body_idx];
+                if ball_rb.activation_state() == ActivationState::Sleeping
+                    && is_pos_zero_vec3(ball_rb.lin_vel)
+                    && is_pos_zero_vec3(ball_rb.ang_vel)
+                {
+                    let remaining = steps - step;
+                    for _ in 0..remaining {
+                        self.ball.state.tick_count_since_kickoff += 1;
+                        self.tick_count += 1;
+                        out.push(self.ball.state);
+                    }
+                    break;
+                }
+            }
+            self.step_tick_impl::<true, false, INLINE_FMA>();
+            out.push(self.ball.state);
+        }
+    }
+
+    #[inline]
+    fn mode_allows_ball_clean(&self) -> bool {
+        match self.config.game_mode {
+            GameMode::Soccar => true,
+            GameMode::Heatseeker => self.ball.state.hs_info.y_target_dir == 0,
+            _ => false,
+        }
+    }
+
+    #[inline(always)]
+    fn step_tick_impl<const QUANTIZE: bool, const EMIT_EVENTS: bool, const INLINE_FMA: bool>(
+        &mut self,
+    ) {
         self.events.clear();
 
         // NOTE: This needs to be called manually
         // TODO: Make it not need to be called manually
         self.bullet_world.clear_accum_forces();
 
-        // Limit velocities, then quantize physics values.
-        let ball_tick_start_vel = {
+        // Limit velocities, then quantize physics values when `QUANTIZE` is true.
+        let mode_allows_ball_clean = self.mode_allows_ball_clean();
+        let (ball_tick_start_vel, ball_clean_pose) = {
             use consts::ball;
 
             if !self.ball_only {
                 // Prepare every car before wheel impulses can reach other bodies.
-                let pad_grid = self.boost_pad_grid.as_ref();
-                for (car_idx, car) in self.cars.iter_mut().enumerate() {
-                    car.prepare_tick_start(&mut self.bullet_world, |pos| {
-                        pad_grid.and_then(|grid| grid.snapped_end_position(car_idx, pos))
-                    });
+                if QUANTIZE {
+                    let pad_grid = self.boost_pad_grid.as_ref();
+                    for (car_idx, car) in self.cars.iter_mut().enumerate() {
+                        car.prepare_tick_start(&mut self.bullet_world, |pos| {
+                            pad_grid.and_then(|grid| grid.snapped_end_position(car_idx, pos))
+                        });
+                    }
+                } else {
+                    for car in &mut self.cars {
+                        car.prepare_tick_start_probe(&mut self.bullet_world);
+                    }
                 }
             }
 
             let ball_rb = &mut self.bullet_world.bodies_mut()[self.ball.rigid_body_idx];
-            ball_rb.limit_vels(
-                self.config.mutators.ball_max_speed * UU_TO_BT,
-                ball::MAX_ANG_SPEED,
-            );
-            // Keep the inertia tensor in the basis before quantization.
-            ball_rb.update_inertia_tensor();
-            let tick_start_vel = quantize::quantize(ball_rb);
+            let is_sleeping_stationary = mode_allows_ball_clean
+                && ball_rb.activation_state() == ActivationState::Sleeping
+                && is_pos_zero_vec3(ball_rb.lin_vel)
+                && is_pos_zero_vec3(ball_rb.ang_vel);
 
-            self.ball.state.phys.vel = ball_rb.lin_vel * BT_TO_UU;
-            self.ball.state.phys.ang_vel = ball_rb.ang_vel;
+            let tick_start_vel = if self.ball_quantized_clean && is_sleeping_stationary {
+                self.ball.state.phys.vel = Vec3A::ZERO;
+                self.ball.state.phys.ang_vel = Vec3A::ZERO;
+                Vec3A::ZERO
+            } else if QUANTIZE {
+                let before = is_sleeping_stationary.then(|| {
+                    (
+                        *ball_rb.get_world_trans(),
+                        ball_rb.get_world_rot(),
+                        ball_rb.inv_inertia_tensor_world,
+                        ball_rb.inertia_basis(),
+                        ball_rb.collision_flags,
+                        ball_rb.rotation_source_is_cached(),
+                    )
+                });
 
-            // Quantization can put a velocity above its limit again.
-            ball_rb.limit_vels(
-                self.config.mutators.ball_max_speed * UU_TO_BT,
-                ball::MAX_ANG_SPEED,
-            );
+                ball_rb.limit_vels(
+                    self.config.mutators.ball_max_speed * UU_TO_BT,
+                    ball::MAX_ANG_SPEED,
+                );
+                // Keep the inertia tensor in the basis before quantization.
+                ball_rb.update_inertia_tensor();
+                let tick_start_vel = quantize::quantize(ball_rb);
+
+                self.ball.state.phys.vel = ball_rb.lin_vel * BT_TO_UU;
+                self.ball.state.phys.ang_vel = ball_rb.ang_vel;
+
+                // Quantization can put a velocity above its limit again.
+                ball_rb.limit_vels(
+                    self.config.mutators.ball_max_speed * UU_TO_BT,
+                    ball::MAX_ANG_SPEED,
+                );
+
+                self.ball_quantized_clean = before.is_some_and(
+                    |(trans, quat, inv_inertia, inertia_basis, flags, rot_valid)| {
+                        same_affine_bits(&trans, ball_rb.get_world_trans())
+                            && same_quat_bits(quat, ball_rb.get_world_rot())
+                            && same_mat3_bits(&inv_inertia, &ball_rb.inv_inertia_tensor_world)
+                            && same_mat3_bits(&inertia_basis, &ball_rb.inertia_basis())
+                            && flags == ball_rb.collision_flags
+                            && rot_valid == ball_rb.rotation_source_is_cached()
+                            && is_pos_zero_vec3(ball_rb.lin_vel)
+                            && is_pos_zero_vec3(ball_rb.ang_vel)
+                            && is_pos_zero_vec3(tick_start_vel)
+                    },
+                );
+
+                tick_start_vel
+            } else {
+                self.ball_quantized_clean = false;
+                ball_rb.limit_vels(
+                    self.config.mutators.ball_max_speed * UU_TO_BT,
+                    ball::MAX_ANG_SPEED,
+                );
+                ball_rb.update_inertia_tensor();
+                let tick_start_vel = ball_rb.lin_vel * BT_TO_UU;
+                self.ball.state.phys.vel = tick_start_vel;
+                self.ball.state.phys.ang_vel = ball_rb.ang_vel;
+                tick_start_vel
+            };
 
             // Apply drag before a wheel ray can push the ball. Heatseeker
             // steers the ball before applying drag in the world step.
@@ -1013,10 +1215,17 @@ impl Arena {
             if ball_drag_pre_applied && ball_rb.activation_state() != ActivationState::Sleeping {
                 ball_rb.apply_damping(TICK_TIME);
             }
+            let clean_pose = self.ball_quantized_clean.then(|| {
+                (
+                    *ball_rb.get_world_trans(),
+                    ball_rb.get_world_rot(),
+                    ball_rb.rotation_source_is_cached(),
+                )
+            });
             self.bullet_world
                 .set_ball_drag_pre_applied(ball_drag_pre_applied);
 
-            tick_start_vel
+            (tick_start_vel, clean_pose)
         };
 
         if !self.ball_only {
@@ -1028,13 +1237,49 @@ impl Arena {
             let car_config = CarTickConfig::new(&self.config.mutators);
             for car_idx in 0..self.cars.len() {
                 let was_on_ground = self.cars[car_idx].state.cache.is_on_ground;
-                self.cars[car_idx].pre_tick_update(
-                    &mut self.bullet_world,
-                    &mut self.rng,
-                    self.config.game_mode,
-                    &car_config,
-                );
-                if !was_on_ground && self.cars[car_idx].state.cache.is_on_ground {
+                #[cfg(all(target_arch = "x86_64", not(target_feature = "fma")))]
+                if QUANTIZE && INLINE_FMA {
+                    // SAFETY: `INLINE_FMA` is set only by `#[target_feature(enable = "fma")]` callers.
+                    unsafe {
+                        self.cars[car_idx].pre_tick_update_fma(
+                            &mut self.bullet_world,
+                            &mut self.rng,
+                            self.config.game_mode,
+                            &car_config,
+                        );
+                    }
+                } else if QUANTIZE {
+                    self.cars[car_idx].pre_tick_update(
+                        &mut self.bullet_world,
+                        &mut self.rng,
+                        self.config.game_mode,
+                        &car_config,
+                    );
+                } else {
+                    self.cars[car_idx].pre_tick_update_probe(
+                        &mut self.bullet_world,
+                        &mut self.rng,
+                        self.config.game_mode,
+                        &car_config,
+                    );
+                }
+                #[cfg(not(all(target_arch = "x86_64", not(target_feature = "fma"))))]
+                if QUANTIZE {
+                    self.cars[car_idx].pre_tick_update(
+                        &mut self.bullet_world,
+                        &mut self.rng,
+                        self.config.game_mode,
+                        &car_config,
+                    );
+                } else {
+                    self.cars[car_idx].pre_tick_update_probe(
+                        &mut self.bullet_world,
+                        &mut self.rng,
+                        self.config.game_mode,
+                        &car_config,
+                    );
+                }
+                if EMIT_EVENTS && !was_on_ground && self.cars[car_idx].state.cache.is_on_ground {
                     self.events.push(ArenaEvent::CarLanded(CarLandedEvent {
                         car_idx,
                         wheels: self.cars[car_idx].state.cache.wheels_with_contact,
@@ -1052,18 +1297,47 @@ impl Arena {
         self.contact_tracker.set_ball_only(ball_only);
         self.bullet_world.set_ball_only(ball_only);
 
-        self.bullet_world
-            .step_simulation(TICK_TIME, &mut self.contact_tracker);
+        #[cfg(all(target_arch = "x86_64", not(target_feature = "fma")))]
+        if QUANTIZE && INLINE_FMA {
+            // SAFETY: `INLINE_FMA` is set only by `#[target_feature(enable = "fma")]` callers.
+            unsafe {
+                self.bullet_world
+                    .step_simulation_exact_fma(TICK_TIME, &mut self.contact_tracker);
+            }
+        } else if QUANTIZE {
+            self.bullet_world
+                .step_simulation(TICK_TIME, &mut self.contact_tracker);
+        } else {
+            self.bullet_world
+                .step_simulation_probe(TICK_TIME, &mut self.contact_tracker);
+        }
+        #[cfg(not(all(target_arch = "x86_64", not(target_feature = "fma"))))]
+        if QUANTIZE {
+            self.bullet_world
+                .step_simulation(TICK_TIME, &mut self.contact_tracker);
+        } else {
+            self.bullet_world
+                .step_simulation_probe(TICK_TIME, &mut self.contact_tracker);
+        }
 
         if ball_only {
-            let contact_count = self.contact_tracker.num_ball_world_records();
-            for idx in 0..contact_count {
-                let contact = *self.contact_tracker.get_ball_world_record(idx);
-                self.on_ball_world_collision_parts(
-                    contact.rb_idx,
-                    contact.contact_point,
-                    contact.contact_normal,
-                );
+            if EMIT_EVENTS
+                || matches!(
+                    self.config.game_mode,
+                    GameMode::Heatseeker | GameMode::Snowday
+                )
+            {
+                let contact_count = self.contact_tracker.num_ball_world_records();
+                for idx in 0..contact_count {
+                    let contact = *self.contact_tracker.get_ball_world_record(idx);
+                    self.on_ball_world_collision_parts::<EMIT_EVENTS>(
+                        contact.rb_idx,
+                        contact.contact_point,
+                        contact.contact_normal,
+                    );
+                }
+            } else if self.contact_tracker.num_ball_world_records() != 0 {
+                self.ball_quantized_clean = false;
             }
         } else {
             let contact_count = self.contact_tracker.num_records();
@@ -1081,7 +1355,7 @@ impl Arena {
                 match user_idx_a {
                     UserInfoType::Car => match user_idx_b {
                         UserInfoType::Ball => {
-                            self.on_car_ball_collision(
+                            self.on_car_ball_collision::<EMIT_EVENTS>(
                                 user_pointer_a,
                                 &contact.geometry,
                                 contact.is_swap,
@@ -1089,20 +1363,26 @@ impl Arena {
                             );
                         }
                         UserInfoType::Car => {
-                            self.on_car_car_collision(
+                            self.on_car_car_collision::<EMIT_EVENTS>(
                                 user_pointer_a,
                                 user_pointer_b,
                                 &contact.geometry,
                             );
                         }
-                        _ => self.on_car_world_collision(user_pointer_a, &contact.geometry),
+                        _ => self.on_car_world_collision::<EMIT_EVENTS>(
+                            user_pointer_a,
+                            &contact.geometry,
+                        ),
                     },
                     UserInfoType::Ball => match user_idx_b {
                         UserInfoType::DropshotTile => {
                             self.on_ball_tile_collision(user_pointer_b);
                         }
                         UserInfoType::None => {
-                            self.on_ball_world_collision(&contact.geometry, contact.rb_idx_a);
+                            self.on_ball_world_collision::<EMIT_EVENTS>(
+                                &contact.geometry,
+                                contact.rb_idx_a,
+                            );
                         }
                         _ => {}
                     },
@@ -1142,10 +1422,12 @@ impl Arena {
                         };
 
                         if let Some(boost_pad_idx) = collected {
-                            self.events.push(CarPickupBoost(CarPickupBoostEvent {
-                                car_idx,
-                                boost_pad_idx,
-                            }));
+                            if EMIT_EVENTS {
+                                self.events.push(CarPickupBoost(CarPickupBoostEvent {
+                                    car_idx,
+                                    boost_pad_idx,
+                                }));
+                            }
                             grid.refresh_winner(
                                 boost_pad_idx,
                                 &self.cars,
@@ -1160,6 +1442,17 @@ impl Arena {
         let ball_rb = &mut self.bullet_world.bodies_mut()[self.ball.rigid_body_idx];
         self.ball.finish_physics_tick(ball_rb);
 
+        if let Some((trans, quat, rot_valid)) = ball_clean_pose
+            && (ball_rb.activation_state() != ActivationState::Sleeping
+                || !is_pos_zero_vec3(ball_rb.lin_vel)
+                || !is_pos_zero_vec3(ball_rb.ang_vel)
+                || !same_affine_bits(&trans, ball_rb.get_world_trans())
+                || !same_quat_bits(quat, ball_rb.get_world_rot())
+                || rot_valid != ball_rb.rotation_source_is_cached())
+        {
+            self.ball_quantized_clean = false;
+        }
+
         if self.config.game_mode == GameMode::Dropshot
             && self.ball.state.ds_info.last_damage_tick == Some(self.tick_count)
         {
@@ -1168,14 +1461,12 @@ impl Arena {
 
         self.tick_count += 1;
 
-        if self.is_vis_enabled() {
+        if EMIT_EVENTS && self.is_vis_enabled() {
             let arena_state = self.get_arena_state();
             if let Some(vis) = self.vis.as_mut() {
                 vis.update(&arena_state, TICK_TIME);
             }
         }
-
-        self.get_last_step_events()
     }
 
     /// Advances the game one tick with reusable caller-owned buffers.
@@ -1341,6 +1632,7 @@ impl Arena {
         }
 
         self.config.mutators = mutators;
+        self.ball_quantized_clean = false;
     }
 
     /// Set ball motion, activation, and game-mode state.
@@ -1357,6 +1649,7 @@ impl Arena {
     /// tick. For a large teleport that needs a fresh contact history, call
     /// [`Arena::clear_persistent_manifolds`] before the next step.
     pub fn set_ball_state(&mut self, ball_state: BallState) {
+        self.ball_quantized_clean = false;
         self.ball.set_state(
             &mut self.bullet_world.bodies_mut()[self.ball.rigid_body_idx],
             ball_state,
@@ -1369,6 +1662,7 @@ impl Arena {
     /// [`Arena::wake_ball`] to wake it without a collision. State edits preserve
     /// sleep unless you change the activation state.
     pub fn sleep_ball(&mut self) {
+        self.ball_quantized_clean = false;
         let ball = &mut self.ball;
         let rb = &mut self.bullet_world.bodies_mut()[ball.rigid_body_idx];
 
@@ -1387,6 +1681,7 @@ impl Arena {
     ///
     /// Keep its position, rotation, and velocity unchanged.
     pub fn wake_ball(&mut self) {
+        self.ball_quantized_clean = false;
         self.ball.state.wake();
         self.bullet_world.bodies_mut()[self.ball.rigid_body_idx].force_activate();
     }
@@ -1399,6 +1694,7 @@ impl Arena {
     /// If the callback panics, completed edits remain. The body is synchronized
     /// during unwinding.
     pub fn edit_ball_state(&mut self, edit: impl FnOnce(&mut BallState)) {
+        self.ball_quantized_clean = false;
         let rb = &mut self.bullet_world.bodies_mut()[self.ball.rigid_body_idx];
         let guard = StateEditGuard {
             target: &mut self.ball,
@@ -1746,6 +2042,33 @@ impl Arena {
             .set_pad_state(idx, &state, car_count, tick_count);
     }
 
+    /// Clear retained per-car boost-pad sweep samples in place without resetting pads or poses.
+    ///
+    /// Keeps vector capacity and leaves pad cooldowns and membership unchanged.
+    /// Does nothing in modes without boost pads (`TheVoid`, `Dropshot`).
+    #[inline]
+    pub fn reset_boost_pad_car_samples(&mut self) {
+        if let Some(grid) = self.boost_pad_grid.as_mut() {
+            grid.clear_car_samples();
+        }
+    }
+
+    /// Update a pad's cooldown and clear its touching cars without allocating a [`BoostPadState`].
+    ///
+    /// Equivalent to calling [`Arena::set_boost_pad_state`] with an empty `touching_car_idxs`.
+    ///
+    /// # Panics
+    ///
+    /// Panics in `TheVoid`/`Dropshot` (no pads) or when `idx` is out of bounds.
+    #[inline]
+    pub fn set_boost_pad_cooldown_fast(&mut self, idx: usize, cooldown: f32) {
+        let tick_count = self.tick_count;
+        self.boost_pad_grid
+            .as_mut()
+            .unwrap()
+            .set_pad_cooldown_fast(idx, cooldown, tick_count);
+    }
+
     /// Edit a local pad snapshot, then apply it with [`Arena::set_boost_pad_state`].
     ///
     /// Cooldown is derived from pickup ticks, so this editor uses a temporary value.
@@ -1797,7 +2120,7 @@ impl Arena {
         self.tile_states.as_ref().unwrap()
     }
 
-    fn update_tile_states(&mut self) {
+    pub(super) fn update_tile_states(&mut self) {
         let tile_states = &self.tile_states.as_ref().unwrap().states;
         for rb in self.bullet_world.bodies_mut() {
             if rb.user_idx != UserInfoType::DropshotTile {
@@ -2098,6 +2421,7 @@ impl ContactAddedCallback for NopContactAddedCallback {
 
 impl Arena {
     fn on_ball_tile_collision(&mut self, tile_idx: usize) {
+        self.ball_quantized_clean = false;
         self.ball.on_dropshot_tile_collision(
             self.tile_states.as_mut().unwrap(),
             tile_idx,
@@ -2105,39 +2429,47 @@ impl Arena {
         );
     }
 
-    fn on_ball_world_collision(&mut self, geometry: &ContactGeometry, rb_index: usize) {
-        self.on_ball_world_collision_parts(
+    fn on_ball_world_collision<const EMIT_EVENTS: bool>(
+        &mut self,
+        geometry: &ContactGeometry,
+        rb_index: usize,
+    ) {
+        self.on_ball_world_collision_parts::<EMIT_EVENTS>(
             rb_index,
             geometry.pos_world_on_b,
             geometry.normal_world_on_b,
         );
     }
 
-    fn on_ball_world_collision_parts(
+    fn on_ball_world_collision_parts<const EMIT_EVENTS: bool>(
         &mut self,
         rb_index: usize,
         contact_point: Vec3A,
         contact_normal: Vec3A,
     ) {
-        let contact_point = contact_point * BT_TO_UU;
+        self.ball_quantized_clean = false;
 
         let rb = &mut self.bullet_world.bodies_mut()[rb_index];
         self.ball
             .on_world_hit(rb, self.config.game_mode, contact_normal);
 
-        self.events.push(BallHitWorld(BallHitWorldEvent {
-            contact_point,
-            contact_normal,
-        }));
+        if EMIT_EVENTS {
+            let contact_point = contact_point * BT_TO_UU;
+            self.events.push(BallHitWorld(BallHitWorldEvent {
+                contact_point,
+                contact_normal,
+            }));
+        }
     }
 
-    fn on_car_ball_collision(
+    fn on_car_ball_collision<const EMIT_EVENTS: bool>(
         &mut self,
         car_idx: usize,
         geometry: &ContactGeometry,
         ball_is_body_a: bool,
         ball_tick_start_vel: Vec3A,
     ) {
+        self.ball_quantized_clean = false;
         let ball_rb = &mut self.bullet_world.bodies_mut()[self.ball.rigid_body_idx];
         let ball_lin_vel_before = ball_rb.lin_vel;
         self.ball.on_hit(
@@ -2149,26 +2481,34 @@ impl Arena {
             ball_tick_start_vel,
         );
 
-        let contact_point = if ball_is_body_a {
-            geometry.pos_world_on_a
-        } else {
-            geometry.pos_world_on_b
-        } * BT_TO_UU;
+        if EMIT_EVENTS {
+            let contact_point = if ball_is_body_a {
+                geometry.pos_world_on_a
+            } else {
+                geometry.pos_world_on_b
+            } * BT_TO_UU;
 
-        let extra_hit_vel = (ball_rb.lin_vel - ball_lin_vel_before) * BT_TO_UU;
-        self.events.push(ArenaEvent::CarHitBall(CarHitBallEvent {
-            car_idx,
-            contact_point,
-            extra_hit_vel,
-        }));
+            let extra_hit_vel = (ball_rb.lin_vel - ball_lin_vel_before) * BT_TO_UU;
+            self.events.push(ArenaEvent::CarHitBall(CarHitBallEvent {
+                car_idx,
+                contact_point,
+                extra_hit_vel,
+            }));
+        }
     }
 
-    fn on_car_world_collision(&mut self, car_idx: usize, geometry: &ContactGeometry) {
-        self.events.push(ArenaEvent::CarHitWorld(CarHitWorldEvent {
-            car_idx,
-            contact_point: geometry.pos_world_on_b * BT_TO_UU,
-            contact_normal: geometry.normal_world_on_b,
-        }));
+    fn on_car_world_collision<const EMIT_EVENTS: bool>(
+        &mut self,
+        car_idx: usize,
+        geometry: &ContactGeometry,
+    ) {
+        if EMIT_EVENTS {
+            self.events.push(ArenaEvent::CarHitWorld(CarHitWorldEvent {
+                car_idx,
+                contact_point: geometry.pos_world_on_b * BT_TO_UU,
+                contact_normal: geometry.normal_world_on_b,
+            }));
+        }
         self.cars[car_idx].state.cache.world_contact_normal = Some(geometry.normal_world_on_b);
     }
 }

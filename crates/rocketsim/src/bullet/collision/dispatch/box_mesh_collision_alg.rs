@@ -260,6 +260,7 @@ pub(super) fn process_box_mesh_collision<T: ContactAddedCallback>(
     compound_obj: &RigidBody,
     compound_shape: &CompoundShape,
     box_world_trans: Affine3A,
+    cached_child_world_aabb: Option<Aabb>,
     mesh_obj: &RigidBody,
     tri_mesh: &BvhTriangleMeshShape,
     contact_added_callback: &mut T,
@@ -268,7 +269,15 @@ pub(super) fn process_box_mesh_collision<T: ContactAddedCallback>(
     let mesh_trans = mesh_obj.get_world_trans();
     let tri_flags = MeshTransformFlags::from_body(mesh_obj);
     let box_in_mesh_space = mesh_pair_transform(mesh_trans, tri_flags, box_world_trans);
-    let aabb_in_mesh = box_shape.get_aabb(&box_in_mesh_space);
+    let aabb_in_mesh = if tri_flags.identity
+        && let Some(cached_aabb) = cached_child_world_aabb
+    {
+        debug_assert_eq!(cached_aabb.min, box_shape.get_aabb(&box_in_mesh_space).min);
+        debug_assert_eq!(cached_aabb.max, box_shape.get_aabb(&box_in_mesh_space).max);
+        cached_aabb
+    } else {
+        box_shape.get_aabb(&box_in_mesh_space)
+    };
 
     // Constant for the whole BVH walk; cache here. Direct threshold fields
     // avoid constructing a manifold for empty calls.

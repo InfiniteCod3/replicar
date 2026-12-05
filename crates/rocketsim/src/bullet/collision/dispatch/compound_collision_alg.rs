@@ -55,18 +55,6 @@ pub(crate) fn child_overlaps_other(
     child_aabb.intersects(&other_aabb)
 }
 
-fn child_overlaps_other_with_trans(
-    compound_shape: &CompoundShape,
-    new_child_world_trans: &Affine3A,
-    other_obj: &RigidBody,
-) -> bool {
-    let child_aabb = child_world_aabb_from_trans(compound_shape, new_child_world_trans);
-    let other_aabb = other_obj
-        .get_collision_shape()
-        .get_aabb(other_obj.get_world_trans());
-    child_aabb.intersects(&other_aabb)
-}
-
 pub fn process_collision<T: ContactAddedCallback>(
     compound_obj: &RigidBody,
     compound_shape: &CompoundShape,
@@ -76,7 +64,11 @@ pub fn process_collision<T: ContactAddedCallback>(
 ) {
     debug_assert!(out.is_none());
     let new_child_world_trans = child_world_trans(compound_obj, compound_shape);
-    if !child_overlaps_other_with_trans(compound_shape, &new_child_world_trans, other_obj) {
+    let child_aabb = child_world_aabb_from_trans(compound_shape, &new_child_world_trans);
+    let other_aabb = other_obj
+        .get_collision_shape()
+        .get_aabb(other_obj.get_world_trans());
+    if !child_aabb.intersects(&other_aabb) {
         return;
     }
 
@@ -84,6 +76,7 @@ pub fn process_collision<T: ContactAddedCallback>(
         compound_obj,
         compound_shape,
         new_child_world_trans,
+        Some(child_aabb),
         other_obj,
         contact_added_callback,
         out,
@@ -98,6 +91,7 @@ pub(crate) fn process_collision_after_child_gate<T: ContactAddedCallback>(
     compound_obj: &RigidBody,
     compound_shape: &CompoundShape,
     new_child_world_trans: Affine3A,
+    cached_child_world_aabb: Option<Aabb>,
     other_obj: &RigidBody,
     contact_added_callback: &mut T,
     out: &mut Option<PersistentManifold>,
@@ -113,6 +107,7 @@ pub(crate) fn process_collision_after_child_gate<T: ContactAddedCallback>(
                 compound_obj,
                 compound_shape,
                 new_child_world_trans,
+                cached_child_world_aabb,
                 other_obj,
                 tri_mesh,
                 contact_added_callback,

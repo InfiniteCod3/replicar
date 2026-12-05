@@ -4,6 +4,7 @@ use super::contact_solver_info;
 use crate::bullet::dynamics::rigid_body::RigidBody;
 
 /// Resolve wheel pushback using the chassis offset and point velocity from the ray.
+#[inline]
 pub fn resolve_single_collision(
     body1: &RigidBody,
     rel_pos1: Vec3A,
@@ -37,6 +38,7 @@ pub fn resolve_single_collision(
 ///
 /// `rel_pos` is the contact point minus the body translation. `normal` is the
 /// axle direction.
+#[inline]
 pub fn resolve_single_bilateral_fake_ground_at_offset(
     body1: &RigidBody,
     rel_pos: Vec3A,

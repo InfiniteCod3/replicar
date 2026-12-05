@@ -9,8 +9,9 @@ use crate::{
         collision::{
             broadphase::GridBroadphase,
             narrowphase::persistent_manifold::{CONTACT_BREAKING_THRESHOLD, ContactAddedCallback},
+            shapes::collision_shape::CollisionShapes,
         },
-        dynamics::rigid_body::{CollisionFlags, RigidBody, RigidBodyUpdateInfo},
+        dynamics::rigid_body::{ActivationState, CollisionFlags, RigidBody, RigidBodyUpdateInfo},
         linear_math::AffineExt,
     },
     shared::QuadRayInfo,
@@ -82,6 +83,7 @@ impl CollisionWorld {
 
         if invalidate_contacts {
             self.dispatcher1.clear_persistent_manifolds();
+            self.broadphase_pair_cache.invalidate_plane_pairs();
         }
 
         self.update_aabbs(dynamic_body_idcs);
@@ -109,12 +111,20 @@ impl CollisionWorld {
         );
 
         for &i in dynamic_body_idcs {
-            let col_obj = &collision_objs[i];
+            let col_obj = &mut collision_objs[i];
             debug_assert_eq!(col_obj.world_array_idx, i);
             debug_assert!(
                 !col_obj.is_static_obj(),
                 "dynamic body index {i} points at a static body"
             );
+
+            let is_sleeping = col_obj.activation_state() == ActivationState::Sleeping;
+            if is_sleeping && let Some(raw_aabb) = col_obj.cached_sleeping_raw_aabb() {
+                if SEED_DISPATCH_CACHE {
+                    dispatcher1.set_raw_body_aabb(i, raw_aabb);
+                }
+                continue;
+            }
 
             let raw_aabb = col_obj
                 .get_collision_shape()
@@ -138,12 +148,14 @@ impl CollisionWorld {
                 col_obj.user_idx,
                 aabb
             );
-            broadphase_pair_cache.set_aabb(
-                col_obj,
-                col_obj.get_broadphase_handle(),
-                aabb,
-                dispatcher1,
-            );
+            let handle = col_obj.get_broadphase_handle();
+            broadphase_pair_cache.set_aabb(col_obj, handle, aabb, dispatcher1);
+
+            if is_sleeping {
+                col_obj.cache_sleeping_raw_aabb(raw_aabb);
+            } else {
+                col_obj.clear_sleeping_aabb_cache();
+            }
         }
 
         let dynamic_handles = dynamic_body_idcs
@@ -185,6 +197,12 @@ impl CollisionWorld {
         obj_idx: usize,
         result_callback: &mut T,
     ) {
+        if let CollisionShapes::StaticPlane(plane) = co.get_collision_shape()
+            && plane.ignores_rays()
+        {
+            return;
+        }
+
         // Triangle meshes use local vertices. Goal components carry a
         // body translation, so move world rays into mesh-local space.
         // Other shapes use the same inverse-transform path.

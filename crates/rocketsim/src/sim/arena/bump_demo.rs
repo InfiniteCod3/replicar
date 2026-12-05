@@ -96,7 +96,7 @@ fn should_demolish(
 }
 
 impl Arena {
-    pub(super) fn on_car_car_collision(
+    pub(super) fn on_car_car_collision<const EMIT_EVENTS: bool>(
         &mut self,
         car_1_idx: usize,
         car_2_idx: usize,
@@ -181,19 +181,20 @@ impl Arena {
             };
 
             if is_demo {
-                let contact_point = event_point();
-
                 victim.state.phys.rot_mat = demolished_rot_mat(victim.state.cache.tick_start_basis);
                 victim.demolish(self.config.mutators.respawn_delay);
                 victim.state.cache.demo_tick = self.tick_count;
                 victim.state.cache.demoer_idx = Some(attacker_idx);
 
-                self.events.push(ArenaEvent::CarHitCar(CarHitCarEvent {
-                    bumper_car_idx: attacker_idx,
-                    victim_car_idx: victim_idx,
-                    contact_point,
-                    is_demo: true,
-                }));
+                if EMIT_EVENTS {
+                    let contact_point = event_point();
+                    self.events.push(ArenaEvent::CarHitCar(CarHitCarEvent {
+                        bumper_car_idx: attacker_idx,
+                        victim_car_idx: victim_idx,
+                        contact_point,
+                        is_demo: true,
+                    }));
+                }
 
                 continue;
             }
@@ -248,7 +249,7 @@ impl Arena {
                 self.config.mutators.bump_cooldown_time + TICK_TIME * 0.5;
             attacker.state.bump_cooldown_victim = Some(victim_idx);
 
-            if bumper {
+            if EMIT_EVENTS && bumper {
                 let contact_point = event_point();
 
                 self.events.push(ArenaEvent::CarHitCar(CarHitCarEvent {

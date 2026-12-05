@@ -68,6 +68,7 @@ impl Default for QuadRayResultCallbackBase {
 pub trait QuadRayResultCallback {
     fn get_base(&self) -> &QuadRayResultCallbackBase;
 
+    #[inline]
     fn needs_collision(&self, proxy0: &BroadphaseProxy) -> bool {
         let base = self.get_base();
         if base.ignore_obj_world_idx == Some(proxy0.client_obj_idx as usize) {
@@ -113,6 +114,7 @@ impl QuadRayResultCallback for ClosestQuadRayResultCallback<'_> {
         &self.base
     }
 
+    #[inline]
     fn add_single_result(&mut self, ray_result: LocalRayResult, ray_idx: usize) {
         if ray_result.hit_fraction >= self.base.closest_hit_fraction[ray_idx] {
             return;
@@ -159,6 +161,7 @@ impl<'a, T: QuadRayResultCallback> QuadRayCallback<'a, T> {
 }
 
 impl<T: QuadRayResultCallback> BroadphaseAabbCallback for QuadRayCallback<'_, T> {
+    #[inline]
     fn process(&mut self, proxy: &BroadphaseProxy) -> bool {
         if self.result_callback.needs_collision(proxy) {
             let obj_idx = proxy.client_obj_idx as usize;

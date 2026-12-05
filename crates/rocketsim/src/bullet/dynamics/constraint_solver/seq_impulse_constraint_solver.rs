@@ -118,13 +118,13 @@ impl SeqImpulseConstraintSolver {
         self.skip_separated_special_rows = false;
     }
 
+    #[inline]
     fn get_or_init_solver_body(&mut self, rb: &mut RigidBody) -> usize {
         if rb.is_static_obj() {
             return if let Some(fixed_body_id) = self.fixed_body_id {
                 fixed_body_id
             } else {
                 let solver_body_id = self.tmp_solver_body_pool.len();
-                rb.companion_id = Some(solver_body_id);
                 self.fixed_body_id = Some(solver_body_id);
 
                 self.tmp_solver_body_pool.push(SolverBody::DEFAULT);
@@ -143,6 +143,7 @@ impl SeqImpulseConstraintSolver {
             self.tmp_solver_body_pool.push(SolverBody::new(rb));
             solver_body_id
         } else if let Some(fixed_body_id) = self.fixed_body_id {
+            rb.companion_id = Some(fixed_body_id);
             fixed_body_id
         } else {
             let solver_body_id = self.tmp_solver_body_pool.len();
@@ -163,11 +164,7 @@ impl SeqImpulseConstraintSolver {
         time_step: f32,
     ) {
         if active_manifold_idcs.is_empty() {
-            for &idx in non_static_bodies {
-                let body = &mut collision_objs[idx];
-                body.companion_id = None;
-                Self::finish_unconstrained_body(body);
-            }
+            Self::finish_unconstrained_bodies(collision_objs, non_static_bodies);
             return;
         }
 
@@ -178,8 +175,12 @@ impl SeqImpulseConstraintSolver {
             active_manifold_idcs,
             time_step,
         );
-        self.solve_group_iterations();
-        self.solve_group_finish(collision_objs, time_step);
+        if self.tmp_solver_body_pool.is_empty() {
+            self.least_squares_residual = 0.0;
+        } else {
+            self.solve_group_iterations();
+            self.solve_group_finish(collision_objs, time_step);
+        }
 
         for &idx in non_static_bodies {
             let body = &mut collision_objs[idx];
@@ -189,7 +190,22 @@ impl SeqImpulseConstraintSolver {
         }
     }
 
+    /// Apply unconstrained velocity write-back to every dynamic body when no
+    /// active contact manifolds exist.
+    #[inline]
+    pub(crate) fn finish_unconstrained_bodies(
+        collision_objs: &mut [RigidBody],
+        non_static_bodies: &[usize],
+    ) {
+        for &idx in non_static_bodies {
+            let body = &mut collision_objs[idx];
+            body.companion_id = None;
+            Self::finish_unconstrained_body(body);
+        }
+    }
+
     /// Apply the same write-back as a solver body with zero constraint delta.
+    #[inline]
     fn finish_unconstrained_body(body: &mut RigidBody) {
         if body.is_active() {
             debug_assert_ne!(body.inv_mass, 0.0);
@@ -221,6 +237,19 @@ impl SeqImpulseConstraintSolver {
             debug_assert!(manifold.body0_idx < collision_objs.len());
             debug_assert!(manifold.body1_idx < collision_objs.len());
             debug_assert_ne!(manifold.body0_idx, manifold.body1_idx);
+
+            // Empty manifolds between active/static bodies cannot wake sleeping
+            // bodies or add constraints; `finish_unconstrained_body` performs
+            // the identical zero-delta velocity write-back.
+            if manifold.point_cache.is_empty()
+                && (collision_objs[manifold.body0_idx].is_static_obj()
+                    || collision_objs[manifold.body0_idx].is_active())
+                && (collision_objs[manifold.body1_idx].is_static_obj()
+                    || collision_objs[manifold.body1_idx].is_active())
+            {
+                continue;
+            }
+
             let [body0, body1] = unsafe {
                 collision_objs.get_disjoint_unchecked_mut([manifold.body0_idx, manifold.body1_idx])
             };
@@ -234,9 +263,6 @@ impl SeqImpulseConstraintSolver {
                 self.tmp_solver_body_pool
                     .get_disjoint_unchecked_mut([solver_body_id_a, solver_body_id_b])
             };
-
-            body0.companion_id = Some(solver_body_id_a);
-            body1.companion_id = Some(solver_body_id_b);
 
             let trans0 = body0.get_world_trans().translation;
             let trans1 = body1.get_world_trans().translation;

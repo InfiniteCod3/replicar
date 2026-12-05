@@ -67,6 +67,15 @@ pub(crate) struct WorldContactNormalGroup {
     pub sum: Vec3A,
 }
 
+/// Reusable allocation-free snapshot of [`ArenaContactTracker`].
+#[derive(Default, Clone)]
+pub(crate) struct ContactTrackerSnapshot {
+    collision_records: Vec<ContactRecord>,
+    ball_world_records: Vec<BallWorldContactRecord>,
+    world_normal_groups: Vec<WorldContactNormalGroup>,
+    ball_only: bool,
+}
+
 // Track contacts reported by Bullet callbacks.
 #[derive(Clone)]
 pub(crate) struct ArenaContactTracker {
@@ -157,6 +166,32 @@ impl ArenaContactTracker {
 
     pub fn world_contact_normal_groups(&self) -> &[WorldContactNormalGroup] {
         &self.world_normal_groups
+    }
+
+    pub(crate) fn save_snapshot(&self, dst: &mut ContactTrackerSnapshot) {
+        dst.collision_records.clear();
+        dst.collision_records
+            .extend_from_slice(&self.collision_records);
+        dst.ball_world_records.clear();
+        dst.ball_world_records
+            .extend_from_slice(&self.ball_world_records);
+        dst.world_normal_groups.clear();
+        dst.world_normal_groups
+            .extend_from_slice(&self.world_normal_groups);
+        dst.ball_only = self.ball_only;
+    }
+
+    pub(crate) fn restore_snapshot(&mut self, src: &ContactTrackerSnapshot) {
+        self.collision_records.clear();
+        self.collision_records
+            .extend_from_slice(&src.collision_records);
+        self.ball_world_records.clear();
+        self.ball_world_records
+            .extend_from_slice(&src.ball_world_records);
+        self.world_normal_groups.clear();
+        self.world_normal_groups
+            .extend_from_slice(&src.world_normal_groups);
+        self.ball_only = src.ball_only;
     }
 }
 

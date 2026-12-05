@@ -7,6 +7,12 @@ use crate::bullet::{
     dynamics::rigid_body::RigidBody,
 };
 
+/// Reusable snapshot of retained broadphase pairs (sparse index table is rebuilt on restore).
+#[derive(Default, Clone)]
+pub(super) struct PairCacheSnapshot {
+    overlapping_pairs: Vec<BroadphasePair>,
+}
+
 /// Dense retained pair cache keyed by ordered proxy unique IDs.
 ///
 /// `pair_indices` maps a triangular proxy-ID key to the pair-array index plus one.
@@ -185,6 +191,41 @@ impl OverlappingPairCache {
             handles[pair.proxy0].unique_id != 0 && handles[pair.proxy1].unique_id != 0
         });
         self.rebuild_pair_indices(handles);
+    }
+
+    pub(super) fn save_snapshot(&self, dst: &mut PairCacheSnapshot) {
+        dst.overlapping_pairs.clear();
+        dst.overlapping_pairs
+            .extend_from_slice(&self.overlapping_pair_array);
+    }
+
+    pub(super) fn restore_snapshot(
+        &mut self,
+        src: &PairCacheSnapshot,
+        handles: &[BroadphaseProxy],
+    ) {
+        for pair in &self.overlapping_pair_array {
+            let key = Self::table_index(
+                handles[pair.proxy0].unique_id,
+                handles[pair.proxy1].unique_id,
+            );
+            self.pair_indices[key] = 0;
+        }
+        debug_assert!(self.pair_indices.iter().all(|&entry| entry == 0));
+
+        self.overlapping_pair_array.clear();
+        self.overlapping_pair_array
+            .extend_from_slice(&src.overlapping_pairs);
+        for (index, pair) in self.overlapping_pair_array.iter().enumerate() {
+            let key = Self::table_index(
+                handles[pair.proxy0].unique_id,
+                handles[pair.proxy1].unique_id,
+            );
+            if key >= self.pair_indices.len() {
+                self.pair_indices.resize(key + 1, 0);
+            }
+            self.pair_indices[key] = u32::try_from(index + 1).expect("pair index overflow");
+        }
     }
 
     fn rebuild_pair_indices(&mut self, handles: &[BroadphaseProxy]) {
