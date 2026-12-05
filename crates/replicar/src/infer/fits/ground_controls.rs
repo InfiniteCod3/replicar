@@ -9,7 +9,7 @@
 use glam::{Mat3A, Quat, Vec3A};
 use rocketsim::{Arena, BallState, CarControls, CarState};
 
-use super::ground_timing::TickCtrl;
+use super::ground_timing::{TickCtrl, quantized_tape_eq};
 use super::seed_car;
 use crate::fast_air::{BallClearance, quantize_axis_byte};
 use crate::fast_plane::{FastPlaneCar, FastPlaneConfig, select_plane_for_pos};
@@ -28,6 +28,9 @@ const FD_EPS: f32 = 0.08;
 
 /// Maximum Levenberg-Marquardt iterations per interval.
 const MAX_ITERS: usize = 4;
+
+/// Maximum refunded Broyden-to-FD Jacobian refreshes that do not consume `MAX_ITERS`.
+const MAX_BROYDEN_REFRESHES: u8 = 1;
 
 /// Residual scales matching `ground_timing.rs`.
 const VEL_SCALE: f32 = 1.0 / 50.0;
@@ -130,7 +133,7 @@ pub(super) fn refine_ground_controls(
     let cand = &mut cand_arr[..n];
     let best_step_buf = &mut best_step_arr[..n];
 
-    let fast_cfg = FastPlaneConfig::new(*scratch.cars()[0].get_config());
+    let fast_cfg = FastPlaneConfig::for_config(*scratch.cars()[0].get_config());
     let can_boost = state.is_boosting || tape.iter().any(|c| c.boost);
     let ball_clr = BallClearance::new(&state, &ball, n, can_boost, false);
     let fast_init = (FastPlaneCar::can_start(&state) && ball_clr.is_clear_at(state.phys.pos, 0))
@@ -372,74 +375,98 @@ pub(super) fn refine_ground_controls(
     }
 
     let mut lambda = 1e-2f32;
+    let mut jac = [[0.0f32; PARAMS]; RESIDUALS];
+    let mut jac_valid = false;
+    let mut jac_is_broyden = false;
+    let mut zero_phys_mask = [false; PARAMS];
+    let mut sat_masked = [false; PARAMS];
+    let mut jac_thr_sat = 0i8;
+    let mut broyden_refreshes = 0u8;
+    let mut iter = 0usize;
 
-    'outer: for _ in 0..MAX_ITERS {
+    'outer: while iter < MAX_ITERS {
         let phys_sq: f32 = cur_res.r[..12].iter().map(|v| v * v).sum();
         if phys_sq < 0.004 {
             break;
         }
-        // Build finite-difference Jacobian with inward probing at +/-1 saturation.
-        let mut jac = [[0.0f32; PARAMS]; RESIDUALS];
-        let mut any_col = false;
-        for j in 0..PARAMS {
-            if !active[j] {
-                continue;
-            }
-            let mut chosen_step = 0.0f32;
-            let mut p_try = p;
-            for dir in [1.0f32, -1.0f32] {
-                let mut pt = p;
-                pt[j] = (p[j] + dir * FD_EPS).clamp(-BOUNDS[j], BOUNDS[j]);
-                let step = pt[j] - p[j];
-                if step.abs() < 1e-3 {
+        if !jac_valid {
+            // Build finite-difference Jacobian with inward probing at +/-1 saturation.
+            jac = [[0.0f32; PARAMS]; RESIDUALS];
+            zero_phys_mask = [false; PARAMS];
+            sat_masked = [false; PARAMS];
+            jac_thr_sat = 0;
+            let cur_thr_sat = throttle_saturated_dir(&cur_res, cur_tape);
+            let mut any_col = false;
+            for j in 0..PARAMS {
+                if !active[j] {
+                    zero_phys_mask[j] = true;
                     continue;
                 }
-                apply_params(base, &pt, probe_tape);
-                let max_diff = probe_tape
-                    .iter()
-                    .zip(cur_tape.iter())
-                    .map(|(a, b)| {
-                        (a.steer - b.steer)
-                            .abs()
-                            .max((a.throttle - b.throttle).abs())
-                    })
-                    .fold(0.0f32, f32::max);
-                if max_diff >= 0.02 {
-                    chosen_step = step;
-                    p_try = pt;
-                    break;
+                let mut chosen_step = 0.0f32;
+                let mut p_try = p;
+                for dir in [1.0f32, -1.0f32] {
+                    let mut pt = p;
+                    pt[j] = (p[j] + dir * FD_EPS).clamp(-BOUNDS[j], BOUNDS[j]);
+                    let step = pt[j] - p[j];
+                    if step.abs() < 1e-3 {
+                        continue;
+                    }
+                    apply_params(base, &pt, probe_tape);
+                    let max_diff = probe_tape
+                        .iter()
+                        .zip(cur_tape.iter())
+                        .map(|(a, b)| {
+                            (a.steer - b.steer)
+                                .abs()
+                                .max((a.throttle - b.throttle).abs())
+                        })
+                        .fold(0.0f32, f32::max);
+                    if max_diff >= 0.02 && !quantized_tape_eq(probe_tape, cur_tape) {
+                        chosen_step = step;
+                        p_try = pt;
+                        break;
+                    }
                 }
-            }
-            if chosen_step == 0.0 {
-                continue;
-            }
-            if (j == 2 || j == 3)
-                && cur_res.all_on_ground
-                && ((cur_res.min_v_fwd >= 1420.0
-                    && cur_tape.iter().zip(probe_tape.iter()).all(|(a, b)| {
-                        quantize_axis_byte(a.throttle) > 135 && quantize_axis_byte(b.throttle) > 135
-                    }))
-                    || (cur_res.max_v_fwd <= -1420.0
-                        && cur_tape.iter().zip(probe_tape.iter()).all(|(a, b)| {
-                            quantize_axis_byte(a.throttle) < 121
-                                && quantize_axis_byte(b.throttle) < 121
-                        })))
-            {
+                if chosen_step == 0.0 {
+                    zero_phys_mask[j] = true;
+                    continue;
+                }
+                if (j == 2 || j == 3)
+                    && cur_thr_sat != 0
+                    && throttle_saturated_dir(&cur_res, probe_tape) == cur_thr_sat
+                {
+                    jac[12 + j][j] = REG[j];
+                    zero_phys_mask[j] = true;
+                    sat_masked[j] = true;
+                    jac_thr_sat = cur_thr_sat;
+                    any_col = true;
+                    continue;
+                }
+                let Some(try_res) = eval_buf(scratch, probe_tape, &p_try) else {
+                    zero_phys_mask[j] = true;
+                    continue;
+                };
+                let inv_step = 1.0 / chosen_step;
+                let mut col_nonzero = false;
+                for i in 0..12 {
+                    let deriv = (try_res.r[i] - cur_res.r[i]) * inv_step;
+                    jac[i][j] = deriv;
+                    col_nonzero |= deriv != 0.0;
+                }
+                if !col_nonzero {
+                    for i in 0..12 {
+                        jac[i][j] = 0.0;
+                    }
+                    zero_phys_mask[j] = true;
+                }
                 jac[12 + j][j] = REG[j];
                 any_col = true;
-                continue;
             }
-            let Some(try_res) = eval_buf(scratch, probe_tape, &p_try) else {
-                continue;
-            };
-            let inv_step = 1.0 / chosen_step;
-            for i in 0..RESIDUALS {
-                jac[i][j] = (try_res.r[i] - cur_res.r[i]) * inv_step;
+            if !any_col {
+                break;
             }
-            any_col = true;
-        }
-        if !any_col {
-            break;
+            jac_valid = true;
+            jac_is_broyden = false;
         }
         // Normal equations: H = J^T J, g = J^T r.
         let mut h = [[0.0f32; PARAMS]; PARAMS];
@@ -463,8 +490,11 @@ pub(super) fn refine_ground_controls(
             }
         }
 
+        let prev_lambda = lambda;
+        let can_refresh = broyden_refreshes < MAX_BROYDEN_REFRESHES || iter + 1 < MAX_ITERS;
         let mut accepted = false;
-        for _ in 0..3 {
+        let mut refresh_fd = false;
+        for trial in 0..3 {
             let mut a = h;
             let mut rhs = [0.0f32; PARAMS];
             for j in 0..PARAMS {
@@ -477,6 +507,12 @@ pub(super) fn refine_ground_controls(
                 }
             }
             let Some(delta) = solve_linear(a, rhs) else {
+                if jac_is_broyden && can_refresh {
+                    jac_valid = false;
+                    jac_is_broyden = false;
+                    refresh_fd = true;
+                    break;
+                }
                 lambda = (lambda * 8.0).min(1e3);
                 continue;
             };
@@ -487,29 +523,79 @@ pub(super) fn refine_ground_controls(
                 }
             }
             apply_params(base, &p_new, work);
-            if let Some(new_res) = eval_buf(scratch, work, &p_new)
+            let same_quant = quantized_tape_eq(work, cur_tape);
+            if !same_quant
+                && let Some(new_res) = eval_buf(scratch, work, &p_new)
                 && new_res.on_ground == base_on_ground
                 && new_res.obj < cur_res.obj - 1e-5
             {
-                let step_norm: f32 = (0..PARAMS)
-                    .map(|j| (p_new[j] - p[j]).powi(2))
-                    .sum::<f32>()
-                    .sqrt();
+                let cur_obj = cur_res.obj;
+                let actual_red = cur_obj - new_res.obj;
+                let mut s = [0.0f32; PARAMS];
+                let mut s_norm2 = 0.0f32;
+                for j in 0..PARAMS {
+                    s[j] = p_new[j] - p[j];
+                    s_norm2 += s[j] * s[j];
+                }
+                let step_norm = s_norm2.sqrt();
+                if (actual_red < cur_obj * 2e-3 && actual_red < 1e-3) || step_norm < 0.015 {
+                    cur_res = new_res;
+                    cur_tape.copy_from_slice(work);
+                    break 'outer;
+                }
+                let check_axes = [
+                    !zero_phys_mask[0] || !zero_phys_mask[1] || !zero_phys_mask[4],
+                    !zero_phys_mask[2] || !zero_phys_mask[3],
+                ];
+                let clamp_kinked = clamp_status_changed(cur_tape, work, base, &p, &s, check_axes);
+                let sat_changed =
+                    jac_thr_sat != 0 && throttle_saturated_dir(&new_res, work) != jac_thr_sat;
+                let unverified_zero_moved =
+                    (0..PARAMS).any(|j| zero_phys_mask[j] && !sat_masked[j] && s[j].abs() > 1e-4);
+                let r_old = cur_res.r;
                 p = p_new;
                 cur_res = new_res;
                 cur_tape.copy_from_slice(work);
                 lambda = (lambda * 0.4).max(1e-5);
                 accepted = true;
-                if step_norm < 0.015 {
-                    break 'outer;
+                let pred_red = predicted_reduction(&jac, &r_old, &s);
+                if !clamp_kinked
+                    && !sat_changed
+                    && !unverified_zero_moved
+                    && pred_red > 1e-9
+                    && actual_red > 0.25 * pred_red
+                    && s_norm2 > 1e-10
+                    && broyden_update_physics(&mut jac, &s, &zero_phys_mask, &r_old, &cur_res.r)
+                {
+                    jac_valid = true;
+                    jac_is_broyden = true;
+                } else {
+                    jac_valid = false;
+                    jac_is_broyden = false;
                 }
+                break;
+            }
+            if jac_is_broyden && can_refresh && (same_quant || trial >= 1) {
+                jac_valid = false;
+                jac_is_broyden = false;
+                refresh_fd = true;
                 break;
             }
             lambda = (lambda * 8.0).min(1e3);
         }
+        if refresh_fd {
+            lambda = prev_lambda;
+            if broyden_refreshes < MAX_BROYDEN_REFRESHES {
+                broyden_refreshes += 1;
+            } else {
+                iter += 1;
+            }
+            continue;
+        }
         if !accepted {
             break;
         }
+        iter += 1;
     }
 
     // Acceptance, ground-contact preservation, and unmodelled-bump guard.
@@ -530,6 +616,160 @@ pub(super) fn refine_ground_controls(
         return false;
     }
     tape.copy_from_slice(cur_tape);
+    true
+}
+
+/// Linear-model objective reduction `||r_old||^2 - ||r_old + J s||^2` across the 12 physics rows
+/// and the 5 exact diagonal prior rows (`REG[j] * p[j]`).
+fn predicted_reduction(
+    jac: &[[f32; PARAMS]; RESIDUALS],
+    r_old: &[f32; RESIDUALS],
+    s: &[f32; PARAMS],
+) -> f32 {
+    let mut pred_red = 0.0f32;
+    for i in 0..12 {
+        let mut js = 0.0f32;
+        for j in 0..PARAMS {
+            js += jac[i][j] * s[j];
+        }
+        pred_red -= js * (2.0 * r_old[i] + js);
+    }
+    for j in 0..PARAMS {
+        let js = REG[j] * s[j];
+        pred_red -= js * (2.0 * r_old[12 + j] + js);
+    }
+    pred_red
+}
+
+/// Returns `1` when RocketSim ground drive torque is saturated forward across `tape`,
+/// `-1` when saturated in reverse, or `0` otherwise.
+fn throttle_saturated_dir(res: &EvalResult, tape: &[TickCtrl]) -> i8 {
+    if !res.all_on_ground {
+        return 0;
+    }
+    if res.min_v_fwd >= 1420.0 && tape.iter().all(|c| quantize_axis_byte(c.throttle) > 135) {
+        1
+    } else if res.max_v_fwd <= -1420.0 && tape.iter().all(|c| quantize_axis_byte(c.throttle) < 121)
+    {
+        -1
+    } else {
+        0
+    }
+}
+
+/// Returns `-1` at the lower clamp (`<= -1.0`), `1` at the upper clamp (`>= 1.0`), else `0`.
+#[inline]
+fn clamp_state(v: f32) -> i8 {
+    if v <= -1.0 {
+        -1
+    } else if v >= 1.0 {
+        1
+    } else {
+        0
+    }
+}
+
+/// Returns `true` if either checked axis (`[steer, throttle]`) hits or leaves `[-1.0, 1.0]`
+/// clamping between `prev` and `next`, or steps while clamped within `FD_EPS` of `±1.0`.
+fn clamp_status_changed(
+    prev: &[TickCtrl],
+    next: &[TickCtrl],
+    base: &[TickCtrl],
+    p_old: &[f32; PARAMS],
+    s: &[f32; PARAMS],
+    check_axes: [bool; 2],
+) -> bool {
+    debug_assert_eq!(prev.len(), next.len());
+    debug_assert_eq!(prev.len(), base.len());
+    let inv_n = 1.0 / (prev.len() as f32);
+    for k in 0..prev.len() {
+        let u = 2.0 * (k as f32 + 0.5) * inv_n - 1.0;
+        if check_axes[0] {
+            let ca = clamp_state(prev[k].steer);
+            let cb = clamp_state(next[k].steer);
+            if ca != cb {
+                return true;
+            }
+            if ca != 0 {
+                let p2 = 1.5 * u * u - 0.5;
+                let ds = s[0] + s[1] * u + s[4] * p2;
+                let raw_old = base[k].steer + p_old[0] + p_old[1] * u + p_old[4] * p2;
+                if ds.abs() > 1e-6 && raw_old.abs() < 1.0 + FD_EPS {
+                    return true;
+                }
+            }
+        }
+        if check_axes[1] {
+            let ca = clamp_state(prev[k].throttle);
+            let cb = clamp_state(next[k].throttle);
+            if ca != cb {
+                return true;
+            }
+            if ca != 0 {
+                let dt = s[2] + s[3] * u;
+                let raw_old = base[k].throttle + p_old[2] + p_old[3] * u;
+                if dt.abs() > 1e-6 && raw_old.abs() < 1.0 + FD_EPS {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Applies a safeguarded Broyden rank-1 update to the 12 physics rows of `jac` so that
+/// `jac[..12] * s_eff == (r_new - r_old)[..12]` (where `s_eff[j] = 0` when `zero_phys_mask[j]`),
+/// keeping masked zero-effect columns strictly `0.0` and the 5 prior rows untouched.
+/// Returns `false` without mutating `jac` when `s_eff` is zero/tiny or any value is non-finite.
+fn broyden_update_physics(
+    jac: &mut [[f32; PARAMS]; RESIDUALS],
+    s: &[f32; PARAMS],
+    zero_phys_mask: &[bool; PARAMS],
+    r_old: &[f32; RESIDUALS],
+    r_new: &[f32; RESIDUALS],
+) -> bool {
+    if !s.iter().all(|v| v.is_finite())
+        || !r_old.iter().all(|v| v.is_finite())
+        || !r_new.iter().all(|v| v.is_finite())
+    {
+        return false;
+    }
+    let mut s_eff = [0.0f32; PARAMS];
+    let mut s_norm2 = 0.0f32;
+    for j in 0..PARAMS {
+        if !zero_phys_mask[j] {
+            s_eff[j] = s[j];
+            s_norm2 += s[j] * s[j];
+        }
+    }
+    if !s_norm2.is_finite() || s_norm2 <= 1e-10 {
+        return false;
+    }
+    let inv_s_norm2 = 1.0 / s_norm2;
+    let mut next_phys = [[0.0f32; PARAMS]; 12];
+    for i in 0..12 {
+        let y_i = r_new[i] - r_old[i];
+        let mut js_i = 0.0f32;
+        for j in 0..PARAMS {
+            js_i += jac[i][j] * s_eff[j];
+        }
+        let scale = (y_i - js_i) * inv_s_norm2;
+        if !scale.is_finite() {
+            return false;
+        }
+        for j in 0..PARAMS {
+            let updated = if zero_phys_mask[j] {
+                0.0
+            } else {
+                jac[i][j] + scale * s_eff[j]
+            };
+            if !updated.is_finite() {
+                return false;
+            }
+            next_phys[i][j] = updated;
+        }
+    }
+    jac[..12].copy_from_slice(&next_phys);
     true
 }
 
@@ -614,5 +854,223 @@ mod tests {
         let err = rot_err_vec(&m0, Some(q1));
         assert!((err.length() - angle).abs() < 1e-5);
         assert!((err.z - angle).abs() < 1e-5);
+    }
+
+    #[test]
+    fn broyden_update_satisfies_secant_preserves_prior_and_rejects_bad_steps() {
+        let mut jac = [[0.0f32; PARAMS]; RESIDUALS];
+        for i in 0..12 {
+            for j in 0..PARAMS {
+                jac[i][j] = ((i * 3 + j + 1) as f32 * 0.41).sin() * 2.0;
+            }
+        }
+        for j in 0..PARAMS {
+            jac[12 + j][j] = REG[j];
+        }
+        let orig = jac;
+
+        let s = [0.2, -0.15, 0.0, 0.3, -0.1];
+        let r_old: [f32; RESIDUALS] = std::array::from_fn(|i| (i as f32 * 0.37).cos());
+        let mut r_new: [f32; RESIDUALS] = std::array::from_fn(|i| (i as f32 * 0.53).sin() * 0.8);
+        // Perturb prior residuals to verify prior rows of `jac` remain untouched.
+        for j in 0..PARAMS {
+            r_new[12 + j] = 9.0 + j as f32;
+        }
+
+        // Verify `predicted_reduction` matches exact quadratic model drop.
+        let mut r_lin = r_old;
+        for i in 0..12 {
+            for j in 0..PARAMS {
+                r_lin[i] += orig[i][j] * s[j];
+            }
+        }
+        for j in 0..PARAMS {
+            r_lin[12 + j] += REG[j] * s[j];
+        }
+        let expected_drop =
+            r_old.iter().map(|v| v * v).sum::<f32>() - r_lin.iter().map(|v| v * v).sum::<f32>();
+        assert!((predicted_reduction(&orig, &r_old, &s) - expected_drop).abs() < 1e-5);
+
+        let no_mask = [false; PARAMS];
+        assert!(broyden_update_physics(
+            &mut jac, &s, &no_mask, &r_old, &r_new
+        ));
+
+        // Secant equation holds on all 12 physics rows; orthogonal directions and zero-step column stay unchanged.
+        let ortho = [0.15, 0.2, 0.0, 0.0, 0.0];
+        for i in 0..12 {
+            let js: f32 = (0..PARAMS).map(|j| jac[i][j] * s[j]).sum();
+            let y = r_new[i] - r_old[i];
+            assert!((js - y).abs() < 1e-5, "row={i} js={js} y={y}");
+            let old_o: f32 = (0..PARAMS).map(|j| orig[i][j] * ortho[j]).sum();
+            let new_o: f32 = (0..PARAMS).map(|j| jac[i][j] * ortho[j]).sum();
+            assert!((new_o - old_o).abs() < 1e-5, "row={i} ortho drift");
+            assert_eq!(jac[i][2].to_bits(), orig[i][2].to_bits());
+        }
+        // Prior rows remain exact diagonal `REG[j]`.
+        for i in 12..RESIDUALS {
+            for j in 0..PARAMS {
+                assert_eq!(jac[i][j].to_bits(), orig[i][j].to_bits());
+            }
+        }
+
+        // Zero, sub-threshold, and non-finite steps or residuals are rejected without mutating `jac`.
+        let snapshot = jac;
+        for bad_s in [
+            [0.0; PARAMS],
+            [1e-6, 0.0, 0.0, 0.0, 0.0],
+            [f32::NAN, 0.1, 0.0, 0.0, 0.0],
+            [f32::INFINITY, 0.1, 0.0, 0.0, 0.0],
+        ] {
+            assert!(!broyden_update_physics(
+                &mut jac, &bad_s, &no_mask, &r_old, &r_new
+            ));
+            assert_eq!(jac, snapshot);
+        }
+        let mut bad_r = r_new;
+        bad_r[3] = f32::NAN;
+        assert!(!broyden_update_physics(
+            &mut jac, &s, &no_mask, &r_old, &bad_r
+        ));
+        assert_eq!(jac, snapshot);
+        bad_r[3] = f32::INFINITY;
+        assert!(!broyden_update_physics(
+            &mut jac, &s, &no_mask, &r_old, &bad_r
+        ));
+        assert_eq!(jac, snapshot);
+    }
+
+    #[test]
+    fn broyden_update_masks_zero_effect_columns_without_smear() {
+        let mut jac = [[0.0f32; PARAMS]; RESIDUALS];
+        for i in 0..12 {
+            jac[i][0] = ((i + 1) as f32 * 0.5).sin() * 1.5;
+            jac[i][1] = ((i + 2) as f32 * 0.3).cos() * 0.8;
+            jac[i][4] = ((i + 3) as f32 * 0.2).sin() * 0.4;
+        }
+        for j in 0..PARAMS {
+            jac[12 + j][j] = REG[j];
+        }
+        let orig = jac;
+        let mask = [false, false, true, true, false];
+        // Saturated throttle columns experience large prior pulls toward 0 while steer moves by 0.1.
+        let s = [0.1, 0.0, -0.5, 0.25, 0.0];
+        let r_old: [f32; RESIDUALS] = std::array::from_fn(|i| (i as f32 * 0.29).cos());
+        let mut r_new: [f32; RESIDUALS] = std::array::from_fn(|i| (i as f32 * 0.61).sin() * 1.2);
+        for j in 0..PARAMS {
+            r_new[12 + j] = 3.0 - j as f32;
+        }
+
+        assert!(broyden_update_physics(&mut jac, &s, &mask, &r_old, &r_new));
+
+        for i in 0..12 {
+            let y = r_new[i] - r_old[i];
+            assert_eq!(jac[i][2].to_bits(), 0.0f32.to_bits());
+            assert_eq!(jac[i][3].to_bits(), 0.0f32.to_bits());
+            assert!(
+                (jac[i][0] - y / s[0]).abs() < 1e-4,
+                "row={i} got={} expected={}",
+                jac[i][0],
+                y / s[0]
+            );
+            assert_eq!(jac[i][1].to_bits(), orig[i][1].to_bits());
+            assert_eq!(jac[i][4].to_bits(), orig[i][4].to_bits());
+            let js_full: f32 = (0..PARAMS).map(|j| jac[i][j] * s[j]).sum();
+            assert!(
+                (js_full - y).abs() < 1e-5,
+                "row={i} js_full={js_full} y={y}"
+            );
+        }
+        for i in 12..RESIDUALS {
+            for j in 0..PARAMS {
+                assert_eq!(jac[i][j].to_bits(), orig[i][j].to_bits());
+            }
+        }
+
+        // Purely masked step must be rejected without mutating `jac`.
+        let snapshot = jac;
+        let s_only_masked = [0.0, 0.0, -0.5, 0.25, 0.0];
+        assert!(!broyden_update_physics(
+            &mut jac,
+            &s_only_masked,
+            &mask,
+            &r_old,
+            &r_new
+        ));
+        assert_eq!(jac, snapshot);
+    }
+
+    #[test]
+    fn clamp_status_changed_detects_hit_leave_and_boundary_push() {
+        let tc = |steer: f32, throttle: f32| TickCtrl {
+            throttle,
+            steer,
+            handbrake: false,
+            boost: false,
+        };
+        let base = [tc(0.2, 1.0), tc(0.2, 1.0)];
+        let p_zero = [0.0; PARAMS];
+
+        // Interior steer move with untouched clamped throttle stays smooth.
+        let prev = [tc(0.2, 1.0), tc(0.2, 1.0)];
+        let next = [tc(0.5, 1.0), tc(0.5, 1.0)];
+        assert!(!clamp_status_changed(
+            &prev,
+            &next,
+            &base,
+            &p_zero,
+            &[0.3, 0.0, 0.0, 0.0, 0.0],
+            [true, true],
+        ));
+
+        // Hitting upper clamp on steer invalidates Broyden.
+        assert!(clamp_status_changed(
+            &[tc(0.8, 0.5), tc(0.8, 0.5)],
+            &[tc(1.0, 0.5), tc(1.0, 0.5)],
+            &[tc(0.8, 0.5), tc(0.8, 0.5)],
+            &p_zero,
+            &[0.3, 0.0, 0.0, 0.0, 0.0],
+            [true, true],
+        ));
+
+        // Leaving upper clamp on throttle invalidates when throttle is active, ignored when masked.
+        let left_thr = [tc(0.2, 0.8), tc(0.2, 0.8)];
+        let s_leave = [0.0, 0.0, -0.2, 0.0, 0.0];
+        assert!(clamp_status_changed(
+            &prev,
+            &left_thr,
+            &base,
+            &p_zero,
+            &s_leave,
+            [true, true]
+        ));
+        assert!(!clamp_status_changed(
+            &prev,
+            &left_thr,
+            &base,
+            &p_zero,
+            &s_leave,
+            [true, false],
+        ));
+
+        // Pushing clamped throttle deeper from `raw_old = 1.0` (within `FD_EPS`) invalidates,
+        // whereas stepping while deeply saturated (`raw_old = 1.2 >= 1.0 + FD_EPS`) does not.
+        assert!(clamp_status_changed(
+            &prev,
+            &next,
+            &base,
+            &p_zero,
+            &[0.3, 0.0, 0.15, 0.0, 0.0],
+            [true, true],
+        ));
+        let p_deep = [0.0, 0.0, 0.2, 0.0, 0.0];
+        assert!(!clamp_status_changed(
+            &prev,
+            &next,
+            &base,
+            &p_deep,
+            &[0.3, 0.0, 0.1, 0.0, 0.0],
+            [true, true],
+        ));
     }
 }

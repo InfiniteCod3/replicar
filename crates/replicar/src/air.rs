@@ -540,8 +540,8 @@ pub type Segment = (AirControls, u32);
 /// A forward model of free flight: the end rotation and angular velocity after consecutive segments.
 pub type ForwardModel<'f> = dyn FnMut(&[Segment]) -> (Mat3A, Vec3A) + 'f;
 
-/// The finite-difference Jacobian of the residuals at a point (with the residuals there): one column per parameter.
-type Jacobian<'f> = dyn FnMut(&[f32], &[f32; 6]) -> Vec<[f32; 6]> + 'f;
+/// The finite-difference Jacobian of the residuals at a point (with the residuals there): fills one column per parameter.
+type Jacobian<'f> = dyn FnMut(&[f32], &[f32; 6], &mut [[f32; 6]]) + 'f;
 
 /// The rotation vector (radians, world frame) that takes `from` to `to`.
 #[must_use]
@@ -631,7 +631,7 @@ fn residual_of(rot: Mat3A, omega: Vec3A, rot_end: Mat3A, omega_end: Vec3A) -> [f
 
 /// The boundary-value problem of free flight: per-segment air controls (segments of `ticks` ticks each) that
 /// carry a car from its start rotation and angular velocity to its end ones, under the analytic air model
-/// (`fly`). Returns the controls and the remaining end error (radians of rotation, rad/s of angular velocity).
+/// (`fly_locked`). Returns the controls and the remaining end error (radians of rotation, rad/s of angular velocity).
 ///
 /// Faster segment-cached variant using `fly_locked` and `FREE_LM_CONFIG`: a control of segment j cannot change
 /// the flight before segment j, so its finite difference flies from the state at segment j's start, kept from
@@ -680,7 +680,7 @@ pub fn solve_bvp(
     let u0 = to_vec(prior);
     let mut jac_segs: Vec<Segment> = Vec::with_capacity(n_seg);
     let mut starts: Vec<(Mat3A, Vec3A)> = Vec::with_capacity(n_seg);
-    let mut jacobian = |u: &[f32], r: &[f32; 6]| -> Vec<[f32; 6]> {
+    let mut jacobian = |u: &[f32], r: &[f32; 6], out: &mut [[f32; 6]]| {
         fill_segs(u, &mut jac_segs);
         starts.clear();
         let mut state = (rot_start, omega_start);
@@ -688,23 +688,21 @@ pub fn solve_bvp(
             starts.push(state);
             state = fly_locked(state.0, state.1, std::slice::from_ref(segment), lock);
         }
-        (0..u.len())
-            .map(|k| {
-                let j = k / 3;
-                let axis = k % 3;
-                let step = fd_step(u[k], DIFFERENCE, u0[k], -1.0, 1.0);
-                let orig = jac_segs[j].0;
-                match axis {
-                    0 => jac_segs[j].0.pitch = u[k] + step,
-                    1 => jac_segs[j].0.yaw = u[k] + step,
-                    _ => jac_segs[j].0.roll = u[k] + step,
-                }
-                let (rot, omega) = fly_locked(starts[j].0, starts[j].1, &jac_segs[j..], locks[j]);
-                jac_segs[j].0 = orig;
-                let rp = residual_of(rot, omega, rot_end, omega_end);
-                std::array::from_fn(|i| (rp[i] - r[i]) / step)
-            })
-            .collect()
+        for (k, col) in out.iter_mut().enumerate() {
+            let j = k / 3;
+            let axis = k % 3;
+            let step = fd_step(u[k], DIFFERENCE, u0[k], -1.0, 1.0);
+            let orig = jac_segs[j].0;
+            match axis {
+                0 => jac_segs[j].0.pitch = u[k] + step,
+                1 => jac_segs[j].0.yaw = u[k] + step,
+                _ => jac_segs[j].0.roll = u[k] + step,
+            }
+            let (rot, omega) = fly_locked(starts[j].0, starts[j].1, &jac_segs[j..], locks[j]);
+            jac_segs[j].0 = orig;
+            let rp = residual_of(rot, omega, rot_end, omega_end);
+            *col = std::array::from_fn(|i| (rp[i] - r[i]) / step);
+        }
     };
     levenberg_marquardt(&mut residual, &mut jacobian, prior, None, FREE_LM_CONFIG)
 }
@@ -727,16 +725,17 @@ pub fn solve_bvp_with(
     };
     let u0 = to_vec(prior);
     let mut residual = |u: &[f32]| residual_at(u);
-    let mut jacobian = |u: &[f32], r: &[f32; 6]| -> Vec<[f32; 6]> {
-        (0..u.len())
-            .map(|k| {
-                let step = fd_step(u[k], DIFFERENCE, u0[k], -1.0, 1.0);
-                let mut up = u.to_vec();
-                up[k] += step;
-                let rp = residual_at(&up);
-                std::array::from_fn(|i| (rp[i] - r[i]) / step)
-            })
-            .collect()
+    let mut up = vec![0.0f32; u0.len()];
+    let mut jacobian = |u: &[f32], r: &[f32; 6], out: &mut [[f32; 6]]| {
+        up.copy_from_slice(u);
+        for (k, col) in out.iter_mut().enumerate() {
+            let step = fd_step(u[k], DIFFERENCE, u0[k], -1.0, 1.0);
+            let orig = up[k];
+            up[k] = orig + step;
+            let rp = residual_at(&up);
+            up[k] = orig;
+            *col = std::array::from_fn(|i| (rp[i] - r[i]) / step);
+        }
     };
     levenberg_marquardt(&mut residual, &mut jacobian, prior, None, STEPPED_LM_CONFIG)
 }
@@ -816,10 +815,11 @@ pub(crate) fn solve_bvp_stepped_bounded<S: Clone>(
     if !current.is_finite() {
         return (from_vec(&u0), f32::NAN, f32::NAN);
     }
+    let w2 = PRIOR_WEIGHT * PRIOR_WEIGHT;
     let mut jac_valid = false;
     let mut jac = vec![[0.0f32; 6]; dim];
-    let mut a = vec![0.0f32; dim * dim];
     let mut g = vec![0.0f32; dim];
+    let clamped = vec![false; if dim > 6 { dim } else { 0 }];
     let mut candidate = vec![0.0f32; dim];
     for _ in 0..LM_MAX_ITERATIONS {
         if !jac_valid {
@@ -859,20 +859,14 @@ pub(crate) fn solve_bvp_stepped_bounded<S: Clone>(
             jac_valid = true;
         }
         for p in 0..dim {
-            let row = p * dim;
-            for q in 0..dim {
-                a[row + q] = (0..6).map(|i| jac[p][i] * jac[q][i]).sum();
-            }
-            a[row + p] += PRIOR_WEIGHT * PRIOR_WEIGHT + lambda;
-            g[p] = -((0..6).map(|i| jac[p][i] * r[i]).sum::<f32>()
-                + PRIOR_WEIGHT * PRIOR_WEIGHT * (u[p] - u0[p]));
+            g[p] = -((0..6).map(|i| jac[p][i] * r[i]).sum::<f32>() + w2 * (u[p] - u0[p]));
         }
-        if !solve_linear_flat(&mut a, &mut g, dim) || !g.iter().all(|d| d.is_finite()) {
+        if !solve_lm_step(&jac, &mut g, &clamped, w2 + lambda, &mut candidate) {
             break;
         }
         for k in 0..dim {
             let (lo, hi) = bounds.map_or((-1.0, 1.0), |b| b[k]);
-            candidate[k] = (u[k] + g[k]).clamp(lo, hi);
+            candidate[k] = (u[k] + candidate[k]).clamp(lo, hi);
         }
         let candidate_r = eval_with_starts(step_segment, &candidate, &mut cand_starts);
         let candidate_cost = cost_of(&candidate, &candidate_r);
@@ -923,43 +917,32 @@ fn levenberg_marquardt(
         return (from_vec(&u0), f32::NAN, f32::NAN);
     }
     // The Jacobian is kept while steps are rejected: `u` does not change then, only `lambda`.
-    let mut jacobian: Option<Vec<[f32; 6]>> = None;
-    let mut a = vec![0.0f32; dim * dim];
+    let mut jac = vec![[0.0f32; 6]; dim];
+    let mut jac_valid = false;
     let mut g = vec![0.0f32; dim];
+    let mut clamped = vec![false; if cfg.active_set || dim > 6 { dim } else { 0 }];
     let mut candidate = vec![0.0f32; dim];
     for _ in 0..cfg.max_iterations {
-        if jacobian.is_none() {
-            jacobian = Some(jacobian_at(&u, &r));
+        if !jac_valid {
+            jacobian_at(&u, &r, &mut jac);
+            jac_valid = true;
         }
-        let jac = jacobian.as_ref().expect("computed above");
         // (J^T J + w^2 I + lambda I) delta = -(J^T r + w^2 (u - u0)).
         for p in 0..dim {
-            let row = p * dim;
-            for q in 0..dim {
-                a[row + q] = (0..6).map(|i| jac[p][i] * jac[q][i]).sum();
-            }
-            a[row + p] += w2 + lambda;
             g[p] = -((0..6).map(|i| jac[p][i] * r[i]).sum::<f32>() + w2 * (u[p] - u0[p]));
         }
         if cfg.active_set {
             for p in 0..dim {
                 let (lo, hi) = bounds.map_or((-1.0, 1.0), |b| b[p]);
-                if (u[p] <= lo + 1e-6 && g[p] < 0.0) || (u[p] >= hi - 1e-6 && g[p] > 0.0) {
-                    for q in 0..dim {
-                        a[p * dim + q] = 0.0;
-                        a[q * dim + p] = 0.0;
-                    }
-                    a[p * dim + p] = 1.0;
-                    g[p] = 0.0;
-                }
+                clamped[p] = (u[p] <= lo + 1e-6 && g[p] < 0.0) || (u[p] >= hi - 1e-6 && g[p] > 0.0);
             }
         }
-        if !solve_linear_flat(&mut a, &mut g, dim) || !g.iter().all(|d| d.is_finite()) {
+        if !solve_lm_step(&jac, &mut g, &clamped, w2 + lambda, &mut candidate) {
             break;
         }
         for k in 0..dim {
             let (lo, hi) = bounds.map_or((-1.0, 1.0), |b| b[k]);
-            candidate[k] = (u[k] + g[k]).clamp(lo, hi);
+            candidate[k] = (u[k] + candidate[k]).clamp(lo, hi);
         }
         let candidate_r = residual(&candidate);
         let candidate_cost = cost_of(&candidate, &candidate_r);
@@ -967,7 +950,7 @@ fn levenberg_marquardt(
             let improvement = current - candidate_cost;
             std::mem::swap(&mut u, &mut candidate);
             r = candidate_r;
-            jacobian = None;
+            jac_valid = false;
             current = candidate_cost;
             lambda = (lambda * 0.3).max(1e-4);
             if improvement < 1e-4 && (!cfg.active_set || lambda <= 1.0) {
@@ -983,6 +966,157 @@ fn levenberg_marquardt(
     let rot_error = (r[0] * r[0] + r[1] * r[1] + r[2] * r[2]).sqrt() * ROT_SCALE;
     let omega_error = (r[3] * r[3] + r[4] * r[4] + r[5] * r[5]).sqrt() * OMEGA_SCALE;
     (from_vec(&u), rot_error, omega_error)
+}
+
+/// Solves the damped normal equations `(J_F^T J_F + alpha * I) out = g_F` with zero heap allocation,
+/// using a stack 6x6 matrix for `dim <= 6` and the 6x6 `f64` Woodbury identity for `dim > 6`.
+/// When `clamped` is non-empty, coordinates with `clamped[p] == true` are decoupled and set to `0.0`.
+fn solve_lm_step(
+    jac: &[[f32; 6]],
+    g: &mut [f32],
+    clamped: &[bool],
+    alpha: f32,
+    out: &mut [f32],
+) -> bool {
+    let dim = jac.len();
+    debug_assert_eq!(g.len(), dim);
+    debug_assert_eq!(out.len(), dim);
+    if dim == 0 {
+        return true;
+    }
+    if dim > 6 {
+        return solve_woodbury_6(jac, g, clamped, alpha, out);
+    }
+    let mut a = [0.0f32; 36];
+    for p in 0..dim {
+        let row = p * dim;
+        for q in 0..dim {
+            a[row + q] = (0..6).map(|i| jac[p][i] * jac[q][i]).sum();
+        }
+        a[row + p] += alpha;
+    }
+    for (p, &is_clamped) in clamped.iter().enumerate() {
+        if is_clamped {
+            for q in 0..dim {
+                a[p * dim + q] = 0.0;
+                a[q * dim + p] = 0.0;
+            }
+            a[p * dim + p] = 1.0;
+            g[p] = 0.0;
+        }
+    }
+    if !solve_linear_flat(&mut a[..dim * dim], g, dim) || !g.iter().all(|d| d.is_finite()) {
+        return false;
+    }
+    out.copy_from_slice(g);
+    true
+}
+
+/// Solves `(J_F^T J_F + alpha * I) out = g_F` via the 6x6 Woodbury identity accumulated and factored
+/// in `f64`, zeroing columns and entries where `clamped[p]` is `true`.
+fn solve_woodbury_6(
+    jac: &[[f32; 6]],
+    g: &[f32],
+    clamped: &[bool],
+    alpha: f32,
+    out: &mut [f32],
+) -> bool {
+    let dim = jac.len();
+    debug_assert_eq!(g.len(), dim);
+    debug_assert_eq!(clamped.len(), dim);
+    debug_assert_eq!(out.len(), dim);
+    if !alpha.is_finite() || alpha <= 1e-12 {
+        return false;
+    }
+    let alpha64 = f64::from(alpha);
+    let mut m = [[0.0f64; 6]; 6];
+    for r in 0..6 {
+        m[r][r] = alpha64;
+    }
+    let mut rhs6 = [0.0f64; 6];
+    for p in 0..dim {
+        if clamped[p] {
+            continue;
+        }
+        let jp = jac[p];
+        let gp = f64::from(g[p]);
+        for r in 0..6 {
+            let jpr = f64::from(jp[r]);
+            rhs6[r] += jpr * gp;
+            for c in r..6 {
+                m[r][c] += jpr * f64::from(jp[c]);
+            }
+        }
+    }
+    for r in 0..6 {
+        for c in 0..r {
+            m[r][c] = m[c][r];
+        }
+    }
+    if !solve_linear_6_f64(&mut m, &mut rhs6) {
+        return false;
+    }
+    let inv_alpha = 1.0 / alpha64;
+    for p in 0..dim {
+        if clamped[p] {
+            out[p] = 0.0;
+        } else {
+            let jp = jac[p];
+            let mut dot = 0.0f64;
+            for r in 0..6 {
+                dot += f64::from(jp[r]) * rhs6[r];
+            }
+            let val = ((f64::from(g[p]) - dot) * inv_alpha) as f32;
+            if !val.is_finite() {
+                return false;
+            }
+            out[p] = val;
+        }
+    }
+    true
+}
+
+/// Solves a 6x6 linear system `m x = b` in place in `f64` by Gaussian elimination with partial pivoting.
+fn solve_linear_6_f64(m: &mut [[f64; 6]; 6], b: &mut [f64; 6]) -> bool {
+    for col in 0..6 {
+        let mut pivot = col;
+        let mut best = m[col][col].abs();
+        for row in col + 1..6 {
+            let v = m[row][col].abs();
+            if v > best {
+                best = v;
+                pivot = row;
+            }
+        }
+        if !best.is_finite() || best < 1e-15 {
+            return false;
+        }
+        if pivot != col {
+            m.swap(col, pivot);
+            b.swap(col, pivot);
+        }
+        let diag = m[col][col];
+        for row in col + 1..6 {
+            let factor = m[row][col] / diag;
+            m[row][col] = 0.0;
+            for k in col + 1..6 {
+                m[row][k] -= factor * m[col][k];
+            }
+            b[row] -= factor * b[col];
+        }
+    }
+    for col in (0..6).rev() {
+        let mut tail = 0.0f64;
+        for k in col + 1..6 {
+            tail += m[col][k] * b[k];
+        }
+        let val = (b[col] - tail) / m[col][col];
+        if !val.is_finite() {
+            return false;
+        }
+        b[col] = val;
+    }
+    true
 }
 
 /// Solves `m x = b` in place (flat row-major `dim x dim` matrix) by Gaussian elimination with partial pivoting;
@@ -1312,5 +1446,103 @@ mod tests {
             rot_err.to_degrees()
         );
         assert!(omega_err < 0.02, "omega_err={omega_err}");
+    }
+
+    #[test]
+    fn solve_woodbury_6_matches_dense_linear_solve() {
+        let alpha = 1e-4f32;
+        let rv: [f32; 6] = std::array::from_fn(|r| 0.05 * (1.3 * (r + 1) as f32).cos());
+        for dim in [9usize, 18, 30] {
+            for mixed_clamped in [false, true] {
+                let clamped: Vec<bool> = (0..dim)
+                    .map(|p| mixed_clamped && (p % 3 == 1 || p == dim - 1))
+                    .collect();
+                let jac: Vec<[f32; 6]> = (0..dim)
+                    .map(|p| {
+                        std::array::from_fn(|r| {
+                            0.05 * (1.7 * (p + 1) as f32 + 0.9 * (r + 1) as f32).sin()
+                                + 0.03 * (0.6 * (p * (r + 1)) as f32).cos()
+                        })
+                    })
+                    .collect();
+                let g: Vec<f32> = (0..dim)
+                    .map(|p| {
+                        let dot: f32 = (0..6).map(|r| jac[p][r] * rv[r]).sum();
+                        let udiff = 0.3 * (2.1 * (p + 1) as f32).sin();
+                        -(dot + alpha * udiff)
+                    })
+                    .collect();
+
+                let mut dense_a = vec![0.0f32; dim * dim];
+                let mut dense_b = g.clone();
+                for p in 0..dim {
+                    for q in 0..dim {
+                        dense_a[p * dim + q] = (0..6).map(|r| jac[p][r] * jac[q][r]).sum();
+                    }
+                    dense_a[p * dim + p] += alpha;
+                }
+                for p in 0..dim {
+                    if clamped[p] {
+                        for q in 0..dim {
+                            dense_a[p * dim + q] = 0.0;
+                            dense_a[q * dim + p] = 0.0;
+                        }
+                        dense_a[p * dim + p] = 1.0;
+                        dense_b[p] = 0.0;
+                    }
+                }
+                assert!(solve_linear_flat(&mut dense_a, &mut dense_b, dim));
+
+                let mut got = vec![f32::NAN; dim];
+                assert!(solve_woodbury_6(&jac, &g, &clamped, alpha, &mut got));
+                let mut max_err = 0.0f32;
+                for p in 0..dim {
+                    if clamped[p] {
+                        assert_eq!(got[p], 0.0);
+                    }
+                    max_err = max_err.max((got[p] - dense_b[p]).abs());
+                }
+                assert!(
+                    max_err < 1e-4,
+                    "dim={dim} mixed_clamped={mixed_clamped} max_err={max_err}"
+                );
+
+                let mut jt_x = [0.0f64; 6];
+                for p in 0..dim {
+                    if !clamped[p] {
+                        for r in 0..6 {
+                            jt_x[r] += f64::from(jac[p][r]) * f64::from(got[p]);
+                        }
+                    }
+                }
+                for p in 0..dim {
+                    if !clamped[p] {
+                        let lhs = (0..6).map(|r| f64::from(jac[p][r]) * jt_x[r]).sum::<f64>()
+                            + f64::from(alpha) * f64::from(got[p]);
+                        let res = (lhs - f64::from(g[p])).abs();
+                        assert!(
+                            res < 1e-7,
+                            "dim={dim} mixed_clamped={mixed_clamped} p={p} res={res}"
+                        );
+                    }
+                }
+            }
+        }
+
+        let jac = vec![[1.0f32; 6]; 9];
+        let g = vec![0.5f32; 9];
+        let all_clamped = vec![true; 9];
+        let mut out = vec![1.0f32; 9];
+        assert!(solve_woodbury_6(&jac, &g, &all_clamped, alpha, &mut out));
+        assert_eq!(out, [0.0f32; 9]);
+        for bad_alpha in [0.0, -1e-2, 1e-13, f32::NAN, f32::INFINITY] {
+            assert!(!solve_woodbury_6(
+                &jac,
+                &g,
+                &all_clamped,
+                bad_alpha,
+                &mut out
+            ));
+        }
     }
 }

@@ -10,7 +10,7 @@ use super::{
     FitContext, GroundSchedule, network_controls, prepare_ball_mode, same_car, seed_car, vec3,
 };
 use crate::decode::NetworkCar;
-use crate::fast_air::{BallClearance, ball_can_touch_any_surface};
+use crate::fast_air::{BallClearance, ball_can_touch_any_surface, quantize_axis_byte};
 use crate::fast_plane::{FastPlaneCar, FastPlaneConfig, select_plane_for_pos};
 use crate::infer::FitQuery;
 
@@ -18,6 +18,12 @@ use crate::infer::FitQuery;
 /// shows another car's control changes up to 40 ticks before their effect and some 24 after it (RESULTS.md,
 /// "Client replays: the ground timing fit's shifts").
 const SHIFTS: std::ops::RangeInclusive<i64> = -24..=40;
+
+/// Early-exit cost threshold for the shift sweep: `pos * (1/3) + vel/50 + rot/0.02 + ang/0.3 < 0.004`
+/// means `< 0.012 UU`, `< 0.2 UU/s`, `< 0.0046 deg`, and `< 0.0012 rad/s` simultaneously.
+/// Early exit triggers only after `preferred`, every adjacent shift with `|shift - preferred| <= 1`
+/// present in `SHIFTS`, and shift `0` (for the midpoint-rule tie-break) have been evaluated.
+const SHIFT_EARLY_EXIT_COST: f32 = 0.004;
 
 /// The longest boost, in midpoint-rule ticks from the frame that shows it on to the one that shows it off, whose
 /// release may lie before the network's: RocketSim, like the game, keeps boosting for 0.1 s (12 ticks) after a
@@ -46,6 +52,121 @@ pub(super) struct TickCtrl {
     pub(super) steer: f32,
     pub(super) handbrake: bool,
     pub(super) boost: bool,
+}
+
+/// Packs a [`TickCtrl`] into the exact quantized representation read by RocketSim 0.4.0 on the ground.
+///
+/// RocketSim quantizes `throttle` and `steer` unnegated via `quantize_axis_input` (taking a separate SIMD
+/// path when either raw axis is `NaN`), so matching packed keys yield bit-identical steps.
+#[inline]
+fn pack_quantized_ctrl(c: TickCtrl) -> u32 {
+    u32::from(quantize_axis_byte(c.throttle))
+        | (u32::from(quantize_axis_byte(c.steer)) << 8)
+        | (u32::from(c.handbrake) << 16)
+        | (u32::from(c.boost) << 17)
+        | (u32::from(c.throttle.is_nan()) << 18)
+        | (u32::from(c.steer.is_nan()) << 19)
+}
+
+/// Packs `tape` into `out` and returns the FNV-1a hash of the quantized control keys.
+#[inline]
+fn pack_quantized_tape(tape: &[TickCtrl], out: &mut [u32]) -> u64 {
+    debug_assert_eq!(tape.len(), out.len());
+    let mut h = 0xcbf29ce484222325u64;
+    for (&c, slot) in tape.iter().zip(out.iter_mut()) {
+        let v = pack_quantized_ctrl(c);
+        *slot = v;
+        h = (h ^ u64::from(v)).wrapping_mul(0x100000001b3);
+    }
+    h
+}
+
+/// Returns `true` when `a` and `b` quantize to the exact same RocketSim 0.4.0 ground controls.
+#[inline]
+pub(super) fn quantized_tape_eq(a: &[TickCtrl], b: &[TickCtrl]) -> bool {
+    a.len() == b.len()
+        && a.iter()
+            .zip(b.iter())
+            .all(|(&x, &y)| pack_quantized_ctrl(x) == pack_quantized_ctrl(y))
+}
+
+/// Sweeps `SHIFTS` outward from `preferred`, returning `(chosen_shift, chosen_cost, recorded_shift)`.
+///
+/// Early exit fires only after evaluating `preferred`, all adjacent shifts `preferred ± 1` inside
+/// `SHIFTS`, and shift `0`, once the best finite cost so far is strictly below
+/// [`SHIFT_EARLY_EXIT_COST`]. Preserves the midpoint-rule (`shift == 0`) tie-break unless another
+/// shift improves by more than `1e-6`.
+fn sweep_shifts(
+    preferred: i64,
+    target_chained: bool,
+    mut eval_shift: impl FnMut(i64) -> f32,
+) -> Option<(i64, f32, Option<i64>)> {
+    const NUM_SHIFTS: usize = 65;
+    let mut ordered_shifts = [0i64; NUM_SHIFTS];
+    for (idx, s) in SHIFTS.enumerate() {
+        ordered_shifts[idx] = s;
+    }
+    ordered_shifts.sort_by_key(|&s| (s.abs_diff(preferred), s.unsigned_abs(), s));
+
+    let pref_minus = preferred.checked_sub(1).filter(|s| SHIFTS.contains(s));
+    let pref_center = SHIFTS.contains(&preferred).then_some(preferred);
+    let pref_plus = preferred.checked_add(1).filter(|s| SHIFTS.contains(s));
+    let mut checked_minus = pref_minus.is_none();
+    let mut checked_center = pref_center.is_none();
+    let mut checked_plus = pref_plus.is_none();
+
+    let mut costs = [(0i64, 0.0f32); NUM_SHIFTS];
+    let mut evaluated_count = 0usize;
+    let mut zero_idx: Option<usize> = None;
+    let mut best_cost = f32::INFINITY;
+
+    for &shift in &ordered_shifts {
+        let cost = eval_shift(shift);
+        if shift == 0 {
+            zero_idx = Some(evaluated_count);
+        }
+        if Some(shift) == pref_minus {
+            checked_minus = true;
+        }
+        if Some(shift) == pref_center {
+            checked_center = true;
+        }
+        if Some(shift) == pref_plus {
+            checked_plus = true;
+        }
+        if cost.is_finite() && cost < best_cost {
+            best_cost = cost;
+        }
+        costs[evaluated_count] = (shift, cost);
+        evaluated_count += 1;
+        if checked_minus
+            && checked_center
+            && checked_plus
+            && best_cost.is_finite()
+            && best_cost < SHIFT_EARLY_EXIT_COST
+        {
+            // Always ensure shift 0 is evaluated before stopping so the midpoint-rule
+            // tie-break (and `zero_cost` / `recorded_shift` when `target_chained`) stay exact.
+            if zero_idx.is_none() {
+                let c0 = eval_shift(0);
+                zero_idx = Some(evaluated_count);
+                costs[evaluated_count] = (0, c0);
+                evaluated_count += 1;
+            }
+            break;
+        }
+    }
+    // The midpoint rule (shift 0) unless another shift is strictly better.
+    let mut best = zero_idx?;
+    let zero_cost = costs[best].1;
+    for (i, &(_, cost)) in costs[..evaluated_count].iter().enumerate() {
+        if cost < costs[best].1 - 1e-6 {
+            best = i;
+        }
+    }
+    let chosen = costs[best];
+    let rec = (target_chained && chosen.1 < zero_cost - 1e-6).then_some(chosen.0);
+    Some((chosen.0, chosen.1, rec))
 }
 
 #[derive(Clone, Copy)]
@@ -408,7 +529,7 @@ pub(in crate::infer) fn fit_ground_timing(
         || entries.iter().any(|e| e.4);
     let near_ball = ball_can_touch_any_surface(state, &scratch_ball, max_horizon, can_boost, false);
     prepare_ball_mode(scratch, ball_parked, near_ball.then_some(scratch_ball));
-    let fast_cfg = FastPlaneConfig::new(*scratch.cars()[0].get_config());
+    let fast_cfg = FastPlaneConfig::for_config(*scratch.cars()[0].get_config());
     let ball_clr = BallClearance::new(state, &scratch_ball, max_horizon, can_boost, false);
     let fast_init = (FastPlaneCar::can_start(state) && ball_clr.is_clear_at(state.phys.pos, 0))
         .then(|| select_plane_for_pos(state.phys.pos))
@@ -481,64 +602,27 @@ pub(in crate::infer) fn fit_ground_timing(
             };
         }
     };
-    let tape_hash = |t: &[TickCtrl]| -> u64 {
-        let mut h = 0xcbf29ce484222325u64;
-        for c in t {
-            let v = u64::from(c.throttle.to_bits())
-                ^ (u64::from(c.steer.to_bits()) << 32)
-                ^ u64::from(c.handbrake)
-                ^ (u64::from(c.boost) << 1);
-            h = (h ^ v).wrapping_mul(0x100000001b3);
-        }
-        h
-    };
-    let tape_eq = |a: &[TickCtrl], b: &[TickCtrl]| -> bool {
-        a.iter().zip(b.iter()).all(|(x, y)| {
-            x.throttle.to_bits() == y.throttle.to_bits()
-                && x.steer.to_bits() == y.steer.to_bits()
-                && x.handbrake == y.handbrake
-                && x.boost == y.boost
-        })
-    };
     let mut cand_arr = [ZERO_CTRL; MAX_TICKS];
     let (shift, mut best_phys, recorded_shift) = if changes {
-        // Shifts whose resulting TickCtrl tapes are identical give the same simulation: one cost each.
-        // Order outward from the car's known shift (or 0) so ties prefer realistic shifts over -24.
+        // Shifts whose resulting quantized TickCtrl tapes are identical give bit-identical
+        // RocketSim states: one rollout per unique quantized tape. Order outward from the car's
+        // known shift (or 0) so ties prefer realistic shifts over -24 and early exit hits first.
         let preferred = car_shift.unwrap_or(0);
-        let mut ordered_shifts = [0i64; 65];
-        for (idx, s) in SHIFTS.enumerate() {
-            ordered_shifts[idx] = s;
-        }
-        ordered_shifts.sort_by_key(|&s| ((s - preferred).abs(), s.abs(), s));
-        let mut costs = [(0i64, 0.0f32); 65];
-        let mut simulated: Vec<([TickCtrl; MAX_TICKS], u64, f32)> = Vec::with_capacity(16);
-        for (idx, &shift) in ordered_shifts.iter().enumerate() {
+        let mut simulated: Vec<([u32; MAX_TICKS], u64, f32)> = Vec::with_capacity(16);
+        let mut cand_key = [0u32; MAX_TICKS];
+        sweep_shifts(preferred, target_chained, |shift| {
             fill_tape_for_shift(shift, None, &mut cand_arr[..n_ticks]);
-            let h = tape_hash(&cand_arr[..n_ticks]);
+            let h = pack_quantized_tape(&cand_arr[..n_ticks], &mut cand_key[..n_ticks]);
             if let Some(&(_, _, cost)) = simulated
                 .iter()
-                .find(|(k, kh, _)| *kh == h && tape_eq(&k[..n_ticks], &cand_arr[..n_ticks]))
+                .find(|(k, kh, _)| *kh == h && k[..n_ticks] == cand_key[..n_ticks])
             {
-                costs[idx] = (shift, cost);
-                continue;
+                return cost;
             }
             let (cost, _) = eval_tape(scratch, &cand_arr[..n_ticks]);
-            simulated.push((cand_arr, h, cost));
-            costs[idx] = (shift, cost);
-        }
-        // The midpoint rule (shift 0) unless another shift is strictly better.
-        let mut best = costs.iter().position(|(shift, _)| *shift == 0)?;
-        let zero_cost = Some(costs[best].1);
-        for (i, &(_, cost)) in costs.iter().enumerate() {
-            if cost < costs[best].1 - 1e-6 {
-                best = i;
-            }
-        }
-        let chosen = costs[best];
-        let rec = target_chained
-            .then(|| zero_cost.filter(|&z| chosen.1 < z - 1e-6).map(|_| chosen.0))
-            .flatten();
-        (chosen.0, chosen.1, rec)
+            simulated.push((cand_key, h, cost));
+            cost
+        })?
     } else {
         fill_tape_for_shift(shift_hint, None, &mut cand_arr[..n_ticks]);
         let (cost, _) = eval_tape(scratch, &cand_arr[..n_ticks]);
@@ -849,6 +933,7 @@ pub(in crate::infer) fn fit_ground_timing(
     let hb_total = |r: Eval2| r.phys1 + 0.30 * r.phys2.unwrap_or(0.0);
     // Independent handbrake edge/pulse timing inside [t_a + 1..=t_c] with 2-interval carryover scoring.
     let mut hb_improved = false;
+    let mut hb_base_eval: Option<Eval2> = None;
     if can_refine_hb {
         let base_p1_ev = eval_2_p1(scratch, tape);
         let base_eval = eval_2_tail(scratch, tape, base_p1_ev);
@@ -893,103 +978,113 @@ pub(in crate::infer) fn fit_ground_timing(
                 hb_improved = true;
             }
         }
+        if !hb_improved {
+            hb_base_eval = Some(base_eval);
+        }
     }
     // Independent boost edge/pulse timing inside [t_a + 1..=t_c] with 12-tick boost-latch
     // carryover guard (only when a boost edge occurs nearby).
     let mut bst_improved = false;
     if can_refine_boost {
-        let base_p1_ev = eval_2_p1(scratch, tape);
-        let base_eval = eval_2_tail(scratch, tape, base_p1_ev);
-        let base_phys = base_eval.phys1;
         let boost_pen1 =
             |eb1: f32| target_boost.map_or(0.0, |tb| ((eb1 - tb).abs() - 1.0).max(0.0) / 3.0);
-        let boost_2 = |r: Eval2| -> f32 {
-            let Some((p2, eb2, (u2, _))) = r
-                .phys2
-                .zip(r.eb2)
-                .zip(lookahead_2.as_ref())
-                .map(|((a, b), c)| (a, b, c))
-            else {
-                return 0.0;
+        let base_eval_opt = hb_base_eval.or_else(|| {
+            let base_p1_ev = eval_2_p1(scratch, tape);
+            let couple_2 = lookahead_2.is_some() && base_p1_ev.latched1;
+            let base_t1 = base_p1_ev.phys1 + boost_pen1(base_p1_ev.eb1);
+            (base_p1_ev.phys1.is_finite() && (couple_2 || (base_t1.is_finite() && base_t1 > 0.04)))
+                .then(|| eval_2_tail(scratch, tape, base_p1_ev))
+        });
+        if let Some(base_eval) = base_eval_opt {
+            let base_phys = base_eval.phys1;
+            let boost_2 = |r: Eval2| -> f32 {
+                let Some((p2, eb2, (u2, _))) = r
+                    .phys2
+                    .zip(r.eb2)
+                    .zip(lookahead_2.as_ref())
+                    .map(|((a, b), c)| (a, b, c))
+                else {
+                    return 0.0;
+                };
+                let pen2 = u2
+                    .boost
+                    .map_or(0.0, |tb2| ((eb2 - tb2).abs() - 1.0).max(0.0) / 3.0);
+                p2 + pen2
             };
-            let pen2 = u2
-                .boost
-                .map_or(0.0, |tb2| ((eb2 - tb2).abs() - 1.0).max(0.0) / 3.0);
-            p2 + pen2
-        };
-        let base_p2 = boost_2(base_eval);
-        let couple_2 = lookahead_2.is_some() && base_eval.latched1;
-        let base_total =
-            base_phys + boost_pen1(base_eval.eb1) + if couple_2 { 0.35 * base_p2 } else { 0.0 };
-        if base_phys.is_finite() && base_total.is_finite() && base_total > 0.04 {
-            let next_boost_off = !controls_at(shift, t_c + 1).4;
-            let mut best_cand: Option<(f32, f32)> = None;
-            for pat in switch_patterns(n_ticks, boost_counter_changed) {
-                if tape.iter().enumerate().all(|(k, c)| c.boost == pat.at(k)) {
-                    continue;
-                }
-                let min_drop = if pat.is_pulse { 0.08 } else { 0.04 };
-                let max_ratio = if pat.is_pulse { 0.88 } else { 0.94 };
-                let best_gain = best_cand.map_or(0.0, |b| b.1);
-                let total_limit = (base_total - min_drop)
-                    .min(base_total * max_ratio)
-                    .min(base_total - best_gain - 1e-6);
-                if total_limit <= 0.0 {
-                    continue;
-                }
-                cand_arr[..n_ticks].copy_from_slice(tape);
-                for (k, c) in cand_arr[..n_ticks].iter_mut().enumerate() {
-                    c.boost = pat.at(k);
-                }
-                let p1 = eval_2_p1(scratch, &cand_arr[..n_ticks]);
-                // Without 2-interval lookahead, never arm a brand-new 12-tick boost latch near `t_c`
-                // that will forcibly spill into the next interval when observed boost is off after `t_c`.
-                if lookahead_2.is_none()
-                    && !state.is_boosting
-                    && next_boost_off
-                    && p1.latched1
-                    && !base_eval.latched1
-                {
-                    continue;
-                }
-                let max_slack = if couple_2 && !p1.latched1 { 0.12 } else { 0.02 };
-                if !p1.phys1.is_finite() || p1.phys1 > base_phys + max_slack {
-                    continue;
-                }
-                let t1 = p1.phys1 + boost_pen1(p1.eb1);
-                if !t1.is_finite() || t1 >= total_limit {
-                    continue;
-                }
-                let need_tail = lookahead_2.is_some() && (couple_2 || p1.latched1);
-                let (total, phys1_slack) = if need_tail {
-                    let res = eval_2_tail(scratch, &cand_arr[..n_ticks], p1);
-                    let cand_p2 = boost_2(res);
-                    if !couple_2 && res.latched1 && cand_p2 > base_p2 + 0.15 {
+            let base_p2 = boost_2(base_eval);
+            let couple_2 = lookahead_2.is_some() && base_eval.latched1;
+            let base_total =
+                base_phys + boost_pen1(base_eval.eb1) + if couple_2 { 0.35 * base_p2 } else { 0.0 };
+            if base_phys.is_finite() && base_total.is_finite() && base_total > 0.04 {
+                let next_boost_off = !controls_at(shift, t_c + 1).4;
+                let mut best_cand: Option<(f32, f32)> = None;
+                for pat in switch_patterns(n_ticks, boost_counter_changed) {
+                    if tape.iter().enumerate().all(|(k, c)| c.boost == pat.at(k)) {
                         continue;
                     }
-                    let unlatch_win = couple_2 && !res.latched1 && cand_p2 < base_p2 - 0.50;
-                    let slack = if unlatch_win { 0.12 } else { 0.02 };
-                    let tot = t1 + if couple_2 { 0.35 * cand_p2 } else { 0.0 };
-                    (tot, slack)
-                } else {
-                    (t1, 0.02)
-                };
-                if !total.is_finite() || p1.phys1 > base_phys + phys1_slack {
-                    continue;
+                    let min_drop = if pat.is_pulse { 0.08 } else { 0.04 };
+                    let max_ratio = if pat.is_pulse { 0.88 } else { 0.94 };
+                    let best_gain = best_cand.map_or(0.0, |b| b.1);
+                    let total_limit = (base_total - min_drop)
+                        .min(base_total * max_ratio)
+                        .min(base_total - best_gain - 1e-6);
+                    if total_limit <= 0.0 {
+                        continue;
+                    }
+                    cand_arr[..n_ticks].copy_from_slice(tape);
+                    for (k, c) in cand_arr[..n_ticks].iter_mut().enumerate() {
+                        c.boost = pat.at(k);
+                    }
+                    let p1 = eval_2_p1(scratch, &cand_arr[..n_ticks]);
+                    // Without 2-interval lookahead, never arm a brand-new 12-tick boost latch near `t_c`
+                    // that will forcibly spill into the next interval when observed boost is off after `t_c`.
+                    if lookahead_2.is_none()
+                        && !state.is_boosting
+                        && next_boost_off
+                        && p1.latched1
+                        && !base_eval.latched1
+                    {
+                        continue;
+                    }
+                    let max_slack = if couple_2 && !p1.latched1 { 0.12 } else { 0.02 };
+                    if !p1.phys1.is_finite() || p1.phys1 > base_phys + max_slack {
+                        continue;
+                    }
+                    let t1 = p1.phys1 + boost_pen1(p1.eb1);
+                    if !t1.is_finite() || t1 >= total_limit {
+                        continue;
+                    }
+                    let need_tail = lookahead_2.is_some() && (couple_2 || p1.latched1);
+                    let (total, phys1_slack) = if need_tail {
+                        let res = eval_2_tail(scratch, &cand_arr[..n_ticks], p1);
+                        let cand_p2 = boost_2(res);
+                        if !couple_2 && res.latched1 && cand_p2 > base_p2 + 0.15 {
+                            continue;
+                        }
+                        let unlatch_win = couple_2 && !res.latched1 && cand_p2 < base_p2 - 0.50;
+                        let slack = if unlatch_win { 0.12 } else { 0.02 };
+                        let tot = t1 + if couple_2 { 0.35 * cand_p2 } else { 0.0 };
+                        (tot, slack)
+                    } else {
+                        (t1, 0.02)
+                    };
+                    if !total.is_finite() || p1.phys1 > base_phys + phys1_slack {
+                        continue;
+                    }
+                    let gain = base_total - total;
+                    if total < base_total - min_drop
+                        && total < base_total * max_ratio
+                        && gain > best_gain + 1e-6
+                    {
+                        best_arr[..n_ticks].copy_from_slice(&cand_arr[..n_ticks]);
+                        best_cand = Some((p1.phys1, gain));
+                    }
                 }
-                let gain = base_total - total;
-                if total < base_total - min_drop
-                    && total < base_total * max_ratio
-                    && gain > best_gain + 1e-6
-                {
-                    best_arr[..n_ticks].copy_from_slice(&cand_arr[..n_ticks]);
-                    best_cand = Some((p1.phys1, gain));
+                if let Some((phys, _)) = best_cand {
+                    tape.copy_from_slice(&best_arr[..n_ticks]);
+                    best_phys = phys;
+                    bst_improved = true;
                 }
-            }
-            if let Some((phys, _)) = best_cand {
-                tape.copy_from_slice(&best_arr[..n_ticks]);
-                best_phys = phys;
-                bst_improved = true;
             }
         }
     }
@@ -1103,4 +1198,161 @@ pub(in crate::infer) fn fit_ground_timing(
         shift: recorded_shift,
         jump_only: false,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ctrl(throttle: f32, steer: f32, handbrake: bool, boost: bool) -> TickCtrl {
+        TickCtrl {
+            throttle,
+            steer,
+            handbrake,
+            boost,
+        }
+    }
+
+    #[test]
+    fn quantized_tape_dedup_groups_sub_lsb_and_splits_boundaries_and_buttons() {
+        let base = [
+            ctrl(0.5039, -0.5, false, true),
+            ctrl(-0.0, 1.0, true, false),
+            ctrl(-1.0, 0.0, false, false),
+        ];
+        // Sub-quantization tweaks within the same RocketSim int8 buckets (plus -0.0/0.0 and clamp saturation).
+        let same_quant = [
+            ctrl(0.5045, -0.499, false, true),
+            ctrl(0.0, 1.2, true, false),
+            ctrl(-1.2, -0.0, false, false),
+        ];
+        let mut base_key = [0u32; 3];
+        let mut same_key = [0u32; 3];
+        let h_base = pack_quantized_tape(&base, &mut base_key);
+        let h_same = pack_quantized_tape(&same_quant, &mut same_key);
+        assert_eq!(base_key, same_key);
+        assert_eq!(h_base, h_same);
+        assert!(quantized_tape_eq(&base, &same_quant));
+
+        // Boundary-crossing throttle, boundary-crossing steer, button toggles, and NaN vs +1.0 must differ.
+        let diffs = [
+            [ctrl(0.512, -0.5, false, true), base[1], base[2]],
+            [ctrl(0.5039, -0.490, false, true), base[1], base[2]],
+            [ctrl(0.5039, -0.5, true, true), base[1], base[2]],
+            [ctrl(0.5039, -0.5, false, false), base[1], base[2]],
+            [base[0], ctrl(0.0, f32::NAN, true, false), base[2]],
+        ];
+        for diff in &diffs {
+            let mut diff_key = [0u32; 3];
+            let _ = pack_quantized_tape(diff, &mut diff_key);
+            assert_ne!(base_key, diff_key);
+            assert!(!quantized_tape_eq(&base, diff));
+        }
+    }
+
+    #[test]
+    fn shift_early_exit_checks_adjacent_and_zero_and_rejects_loose_or_nan_costs() {
+        // Must NOT abort on `preferred = 5` before checking `4`, `6`, and `0`.
+        let mut visited = Vec::new();
+        let (chosen, cost, rec) = sweep_shifts(5, true, |s| {
+            visited.push(s);
+            match s {
+                5 => 0.003,
+                4 => 0.0008,
+                6 => 0.002,
+                0 => 0.5,
+                _ => 1.0,
+            }
+        })
+        .expect("shift 0 evaluated");
+        assert_eq!(visited, [5, 4, 6, 0]);
+        assert_eq!(chosen, 4);
+        assert_eq!(cost.to_bits(), 0.0008f32.to_bits());
+        assert_eq!(rec, Some(4));
+
+        // Even when the last adjacent shift (`6`) is above threshold, `best_cost` from `5`
+        // still exits early once `5, 4, 6, 0` are checked, and exact tie-breaking keeps `0`.
+        visited.clear();
+        let (chosen, cost, rec) = sweep_shifts(5, true, |s| {
+            visited.push(s);
+            match s {
+                5 | 0 => 0.002,
+                4 | 6 => 0.05,
+                _ => 1.0,
+            }
+        })
+        .expect("shift 0 evaluated");
+        assert_eq!(visited, [5, 4, 6, 0]);
+        assert_eq!(chosen, 0);
+        assert_eq!(cost.to_bits(), 0.002f32.to_bits());
+        assert_eq!(rec, None);
+
+        // When `preferred == 0`, checks `0, -1, 1` (3 total evals, no duplicate `0`).
+        visited.clear();
+        let (chosen, cost, rec) = sweep_shifts(0, true, |s| {
+            visited.push(s);
+            match s {
+                0 => 0.003,
+                -1 => 0.05,
+                1 => 0.0005,
+                _ => 1.0,
+            }
+        })
+        .expect("shift 0 evaluated");
+        assert_eq!(visited, [0, -1, 1]);
+        assert_eq!(chosen, 1);
+        assert_eq!(cost.to_bits(), 0.0005f32.to_bits());
+        assert_eq!(rec, Some(1));
+
+        // Boundary `preferred = 40` has no `+1` inside `SHIFTS`, so waits for `39` then `0`.
+        visited.clear();
+        let (chosen, cost, rec) = sweep_shifts(40, true, |s| {
+            visited.push(s);
+            match s {
+                40 => 0.002,
+                39 => 0.001,
+                0 => 0.5,
+                _ => 1.0,
+            }
+        })
+        .expect("shift 0 evaluated");
+        assert_eq!(visited, [40, 39, 0]);
+        assert_eq!(chosen, 39);
+        assert_eq!(cost.to_bits(), 0.001f32.to_bits());
+        assert_eq!(rec, Some(39));
+
+        // Rejects `cost = 0.02 >= 0.004` (and exact threshold `0.004`) without early exit.
+        visited.clear();
+        let (chosen, cost, rec) = sweep_shifts(0, true, |s| {
+            visited.push(s);
+            match s {
+                0 => 0.02,
+                -1 | 1 => 0.03,
+                12 => SHIFT_EARLY_EXIT_COST,
+                _ => 1.0,
+            }
+        })
+        .expect("shift 0 evaluated");
+        assert_eq!(visited.len(), 65);
+        assert_eq!(chosen, 12);
+        assert_eq!(cost.to_bits(), SHIFT_EARLY_EXIT_COST.to_bits());
+        assert_eq!(rec, Some(12));
+
+        // Rejects `NaN` costs without early exit or winning the sweep.
+        visited.clear();
+        let (chosen, cost, rec) = sweep_shifts(3, true, |s| {
+            visited.push(s);
+            match s {
+                2..=4 => f32::NAN,
+                0 => 0.5,
+                -10 => 0.05,
+                _ => 1.0,
+            }
+        })
+        .expect("shift 0 evaluated");
+        assert_eq!(visited.len(), 65);
+        assert_eq!(chosen, -10);
+        assert_eq!(cost.to_bits(), 0.05f32.to_bits());
+        assert_eq!(rec, Some(-10));
+    }
 }

@@ -12,6 +12,7 @@
 #[cfg(target_arch = "x86_64")]
 use std::arch::is_x86_feature_detected;
 use std::f32::consts::FRAC_PI_4;
+use std::sync::OnceLock;
 
 use glam::{Affine3A, Mat3A, Quat, Vec3A, Vec4};
 use rocketsim::consts::{
@@ -20,13 +21,13 @@ use rocketsim::consts::{
 use rocketsim::{CarBodyConfig, CarControls, CarState, LinearPieceCurve};
 
 use crate::fast_air::{
-    air_control_ang_delta, auto_flip_delta, basis_columns_from_quat,
+    STOCK_CAR_CONFIGS, air_control_ang_delta, auto_flip_delta, basis_columns_from_quat,
     bullet_quat_from_basis_columns, car_box_geometry, dodge_direction, game_rb_state_quantize_quat,
     integrate_orientation, limit_length, limit_vels, preset_index, quantize_axis_input,
     quantize_axis_inputs, quantize_pos_ue3, quantize_vel_ue3, quat_from_basis_columns,
-    reduced_sin_cosf, round_ties_even, round_ties_even_vec3a, three_wheel_air_torque,
-    three_wheel_jump_torque_delta, torque_delta_transposed, ucrt_cosf_all, ucrt_sinf_all,
-    ue3_quat_axes, ue3_quat_rotate, uu_to_bt_round_trip_vec, world_inverse_inertia,
+    reduced_sin_cosf, round_ties_even, round_ties_even_vec3a, stock_geometry_index,
+    three_wheel_air_torque, three_wheel_jump_torque_delta, torque_delta_transposed, ucrt_cosf_all,
+    ucrt_sinf_all, ue3_quat_axes, ue3_quat_rotate, uu_to_bt_round_trip_vec, world_inverse_inertia,
     world_torque_ang_delta,
 };
 
@@ -38,6 +39,77 @@ const CONTACT_BREAKING_THRESHOLD: f32 = 0.02;
 const WHEEL_PUSHBACK_ERP: f32 = 0.1;
 const AXLE_REST_HEIGHT_SCALE: f32 = 100.0;
 const SOCCAR_SIDE_WALL_ORIGIN_Z_UU: f32 = 992.0;
+const PLANE_CLEARANCE_UU: f32 = 122.0;
+const CONVEX_DISTANCE_MARGIN_BT: f32 = 0.04;
+
+/// Convex 12-gon in the first quadrant `(ax, ay) = (|x|, |y|)`.
+#[derive(Clone, Copy)]
+struct Bevel12Gon {
+    x_max: f32,
+    y_max: f32,
+    d11: f32,
+    d12: f32,
+    d21: f32,
+}
+
+impl Bevel12Gon {
+    #[inline(always)]
+    const fn new(x_max: f32, y_max: f32, d11: f32, d12: f32, d21: f32) -> Self {
+        Self {
+            x_max,
+            y_max,
+            d11,
+            d12,
+            d21,
+        }
+    }
+
+    #[inline(always)]
+    fn contains(self, ax: f32, ay: f32) -> bool {
+        ax < self.x_max
+            && ay < self.y_max
+            && ax + ay < self.d11
+            && ax + 2.0 * ay < self.d12
+            && 2.0 * ax + ay < self.d21
+    }
+}
+
+/// Z-layered convex prisms dual-certified strictly farther than [`PLANE_CLEARANCE_UU`] (`122 UU`)
+/// from all 8,020 triangles of all 16 Soccar `.cmf` collision meshes (both exact `goal_frames`
+/// local frames and raw stored world vertices; global min certified distance `122.502 UU`).
+/// Slabs nest monotonically toward mid-height (`478..=1301`).
+const FP_FLOOR_12GON: Bevel12Gon = Bevel12Gon::new(3590.0, 4700.0, 7348.0, 11915.0, 10595.0);
+const FP_LOW_12GON: Bevel12Gon = Bevel12Gon::new(3936.0, 4997.0, 7815.0, 12510.0, 11380.0);
+const FP_LOWMID_12GON: Bevel12Gon = Bevel12Gon::new(3954.0, 4997.0, 7887.0, 12563.0, 11539.0);
+const FP_MID_12GON: Bevel12Gon = Bevel12Gon::new(3973.0, 4997.0, 7890.0, 12563.0, 11539.0);
+const FP_MIDHI_12GON: Bevel12Gon = Bevel12Gon::new(3959.0, 4983.0, 7880.0, 12563.0, 11539.0);
+const FP_HI_12GON: Bevel12Gon = Bevel12Gon::new(3862.0, 4886.0, 7748.0, 12450.0, 11380.0);
+
+#[inline]
+fn soccar_meshes_clear_122(ax: f32, ay: f32, z: f32) -> bool {
+    if z < 165.0 {
+        (ax < 2304.0 && ay < 4752.0)
+            || FP_FLOOR_12GON.contains(ax, ay)
+            || (ax < 625.0 && ay < 5232.0)
+            || (ax < 825.0 && ay < 4862.0)
+    } else if z < 285.0 {
+        FP_LOW_12GON.contains(ax, ay)
+            || (ax < 625.0 && ay < 5232.0)
+            || (z >= 205.0 && ax < 670.0 && ay < 5770.0)
+    } else if z < 478.0 {
+        FP_LOWMID_12GON.contains(ax, ay)
+            || (z <= 475.0 && ax < 625.0 && ay < 5232.0)
+            || (z <= 375.0 && ax < 670.0 && ay < 5770.0)
+    } else if z <= 1301.0 {
+        FP_MID_12GON.contains(ax, ay)
+    } else if z <= 1525.0 {
+        FP_MIDHI_12GON.contains(ax, ay)
+    } else if z <= 1725.0 {
+        FP_HI_12GON.contains(ax, ay)
+    } else {
+        ax < 3349.0 && ay < 4213.0 && ax + ay < 6846.0 && 2.0 * ax + ay < 9957.0
+    }
+}
 
 const SOCCAR_CEILING_BASIS_ROWS: [Vec3A; 3] = [
     Vec3A::new(
@@ -168,33 +240,52 @@ impl FlatPlane {
         matches!(self, Self::Floor)
     }
 
-    /// Returns `true` when a car at `pos` (in UU) is strictly outside all 16 Soccar triangle-mesh
-    /// AABBs and strictly clear of the other three static planes (margin `122 UU` covers the full
-    /// car hitbox plus wheel ray reach for every preset).
+    /// Returns `true` when a car at `pos` (in UU) is strictly farther than `122 UU` in 3D Euclidean
+    /// distance from all 8,020 triangles of all 16 Soccar `.cmf` collision meshes and strictly clear
+    /// of the other three static planes (`122 UU` exceeds the worst-case stock preset hitbox corner
+    /// plus margin and `contact_breaking_threshold` of `101.41 UU` for Hybrid, wheel ray reach of
+    /// `66.40 UU` for Dominus, plus a full `2300 / 120 = 19.17 UU` max-speed tick).
+    ///
+    /// For `Floor` inside the goal mouth (`|y| > 5141.63`), RocketSim's bounded `soccar_goal_floors()`
+    /// planes are ignored by wheel raycasts (`contact_half_extents.is_some()`) and share the exact
+    /// identity `z = 0` contact frame with `Floor`, so `chassis_clears_plane` guarantees zero goal-floor
+    /// contacts as well.
     #[inline]
     #[must_use]
     pub(crate) fn contains_pos(self, pos: Vec3A) -> bool {
-        const M: f32 = 122.0;
         if !pos.is_finite() {
             return false;
         }
         let ax = pos.x.abs();
         let ay = pos.y.abs();
-        if ay >= 4336.0 - M || (ax >= 2426.0 - M && ay >= 3326.0 - M) {
-            return false;
-        }
         match self {
             Self::Floor => {
-                ax < 3713.0 - M
+                ax < 4096.0 - PLANE_CLEARANCE_UU
                     && pos.z > -10.0
-                    && ((ax < 3472.0 - M && pos.z < 2048.0 - M) || pos.z < 1424.0 - M)
+                    && pos.z < 2048.0 - PLANE_CLEARANCE_UU
+                    && soccar_meshes_clear_122(ax, ay, pos.z)
             }
-            Self::Ceiling => ax < 3472.0 - M && pos.z > 355.0 + M && pos.z < 2058.0,
+            Self::Ceiling => {
+                ax < 4096.0 - PLANE_CLEARANCE_UU
+                    && pos.z > PLANE_CLEARANCE_UU
+                    && pos.z < 2058.0
+                    && soccar_meshes_clear_122(ax, ay, pos.z)
+            }
             Self::LeftWall => {
-                pos.x < -3000.0 && pos.x > -4106.0 && pos.z > 355.0 + M && pos.z < 1424.0 - M
+                pos.x > -4106.0
+                    && pos.x < -3000.0
+                    && pos.z > PLANE_CLEARANCE_UU
+                    && pos.z < 2048.0 - PLANE_CLEARANCE_UU
+                    && (((478.0..=1301.0).contains(&pos.z) && ay < 3203.0)
+                        || soccar_meshes_clear_122(ax, ay, pos.z))
             }
             Self::RightWall => {
-                pos.x > 3000.0 && pos.x < 4106.0 && pos.z > 355.0 + M && pos.z < 1424.0 - M
+                pos.x > 3000.0
+                    && pos.x < 4106.0
+                    && pos.z > PLANE_CLEARANCE_UU
+                    && pos.z < 2048.0 - PLANE_CLEARANCE_UU
+                    && (((478.0..=1301.0).contains(&pos.z) && ay < 3203.0)
+                        || soccar_meshes_clear_122(ax, ay, pos.z))
             }
         }
     }
@@ -290,6 +381,7 @@ pub(crate) struct FastPlaneConfig {
     wheel_max_sus: [f32; 4],
     wheel_pushback_thresh: [f32; 4],
     three_wheels: bool,
+    within_plane_margin: bool,
     dodge_deadzone: f32,
     steer_angle_curve: LinearPieceCurve<6>,
     powerslide_steer_angle_curve: LinearPieceCurve<2>,
@@ -318,7 +410,7 @@ impl FastPlaneConfig {
             front_wheels.connection_point_offset.x * UU_TO_BT,
             back_wheels.connection_point_offset.x * UU_TO_BT,
         );
-        let stock = preset_index(config.preset()).is_some();
+        let stock = stock_geometry_index(&config).is_some();
         let hitbox_z = config.hitbox_pos_offset().z;
         let wheel_pairs = [front_wheels, back_wheels].map(|mut pair| {
             pair.suspension_rest_length -= bullet_vehicle::MAX_SUSPENSION_TRAVEL;
@@ -383,6 +475,60 @@ impl FastPlaneConfig {
             None
         };
 
+        let hitbox_size = config.hitbox_size();
+        let hitbox_pos_offset = config.hitbox_pos_offset();
+        let box_valid = hitbox_size.is_finite()
+            && hitbox_size.cmpge(Vec3A::ZERO).all()
+            && hitbox_pos_offset.is_finite()
+            && full_half.is_finite()
+            && full_half.cmpge(Vec3A::ZERO).all()
+            && contact_breaking_threshold.is_finite()
+            && contact_breaking_threshold >= 0.0;
+        let box_reach_bt = (hitbox_offset_bt.abs() + full_half).length();
+        let box_margin_bt = (0.1 * full_half.min_element()).min(CONVEX_DISTANCE_MARGIN_BT);
+        let box_total_uu = (box_reach_bt + contact_breaking_threshold + box_margin_bt) * BT_TO_UU;
+        let mut wheels_valid = [front_wheels, back_wheels].into_iter().all(|pair| {
+            pair.connection_point_offset.is_finite()
+                && pair.suspension_rest_length.is_finite()
+                && pair.suspension_rest_length >= 0.0
+                && pair.wheel_radius.is_finite()
+                && pair.wheel_radius >= 0.0
+        });
+        let mut wheel_total_uu = 0.0f32;
+        for i in 0..4 {
+            let wc = wheel_pairs[i / 2];
+            let src = wheel_conn_cs[i];
+            let ray_len = wheel_ray_len[i];
+            let tip = Vec3A::new(src.x, src.y, src.z - ray_len);
+            let src_uu = src.length() * BT_TO_UU;
+            let tip_uu = tip.length() * BT_TO_UU;
+            if !wc.connection_point_offset.is_finite()
+                || !wc.suspension_rest_length.is_finite()
+                || !wc.wheel_radius.is_finite()
+                || wc.wheel_radius < 0.0
+                || !ray_len.is_finite()
+                || ray_len < 0.0
+                || !src.is_finite()
+                || !tip.is_finite()
+                || !src_uu.is_finite()
+                || !tip_uu.is_finite()
+            {
+                wheels_valid = false;
+                break;
+            }
+            wheel_total_uu = wheel_total_uu.max(src_uu).max(tip_uu);
+        }
+        // `1.0 UU` absorbs UE3 quantization (`<= 0.018 UU`), GJK rounding (`0.1 UU`), and triangle
+        // ray `EDGE_TOLERANCE` overhang (`<= 0.384 UU`). All 7 stock presets are `<= 102.5 UU`.
+        let within_plane_margin = box_valid
+            && wheels_valid
+            && box_margin_bt.is_finite()
+            && box_margin_bt >= 0.0
+            && box_total_uu.is_finite()
+            && wheel_total_uu.is_finite()
+            && box_total_uu + 1.0 <= PLANE_CLEARANCE_UU
+            && wheel_total_uu + 1.0 <= PLANE_CLEARANCE_UU;
+
         Self {
             inv_inertia_local,
             hitbox_offset_bt,
@@ -397,11 +543,26 @@ impl FastPlaneConfig {
             wheel_max_sus,
             wheel_pushback_thresh,
             three_wheels: config.three_wheels(),
+            within_plane_margin,
             dodge_deadzone: config.dodge_deadzone(),
             steer_angle_curve: steer_curve,
             powerslide_steer_angle_curve: ps_curve,
             stock_steer_deg,
         }
+    }
+
+    /// Returns a cached [`FastPlaneConfig`] for unmodified stock presets, falling back to
+    /// [`Self::new`] for custom or overridden [`CarBodyConfig`] values.
+    #[inline]
+    #[must_use]
+    pub(crate) fn for_config(config: CarBodyConfig) -> Self {
+        static CACHE: OnceLock<[FastPlaneConfig; 7]> = OnceLock::new();
+        if let Some(idx) = preset_index(config.preset())
+            && config == STOCK_CAR_CONFIGS[idx]
+        {
+            return CACHE.get_or_init(|| STOCK_CAR_CONFIGS.map(Self::new))[idx];
+        }
+        Self::new(config)
     }
 }
 
@@ -631,8 +792,11 @@ impl FastPlaneCar {
             self.ang_vel = limit_length(self.ang_vel, car_consts::MAX_ANG_SPEED);
         }
 
-        // Verify start-of-tick region & zero chassis-plane contact.
-        if !self.plane.contains_pos(self.pos_bt * BT_TO_UU) || !self.chassis_clears_plane(cfg) {
+        // Verify start-of-tick region, preset margin, & zero chassis-plane contact.
+        if !cfg.within_plane_margin
+            || !self.plane.contains_pos(self.pos_bt * BT_TO_UU)
+            || !self.chassis_clears_plane(cfg)
+        {
             return false;
         }
 
@@ -1927,6 +2091,660 @@ mod tests {
         assert!(
             !fast_unknown.step_tick(&fast_cfg, CarControls::default()),
             "FastPlaneCar must bail out to Arena when jump_elapsed_unknown on flat ground"
+        );
+    }
+
+    #[test]
+    fn fast_plane_config_for_config_caches_stock_and_rejects_oversized_custom() {
+        let stock = [
+            CarBodyConfig::OCTANE,
+            CarBodyConfig::DOMINUS,
+            CarBodyConfig::PLANK,
+            CarBodyConfig::BREAKOUT,
+            CarBodyConfig::HYBRID,
+            CarBodyConfig::MERC,
+            CarBodyConfig::PSYCLOPS,
+        ];
+        for cfg in stock {
+            let direct = FastPlaneConfig::new(cfg);
+            let cached = FastPlaneConfig::for_config(cfg);
+            assert!(direct.within_plane_margin);
+            assert!(cached.within_plane_margin);
+            assert_vec_bits(direct.inv_inertia_local, cached.inv_inertia_local, "inv_i");
+            assert_vec_bits(direct.hitbox_offset_bt, cached.hitbox_offset_bt, "off");
+            assert_vec_bits(
+                direct.hitbox_support_half_bt,
+                cached.hitbox_support_half_bt,
+                "half",
+            );
+            assert_eq!(
+                direct.contact_breaking_threshold.to_bits(),
+                cached.contact_breaking_threshold.to_bits()
+            );
+            assert_eq!(
+                direct.dodge_deadzone.to_bits(),
+                cached.dodge_deadzone.to_bits()
+            );
+            assert_eq!(
+                direct.wheel_ray_len.map(f32::to_bits),
+                cached.wheel_ray_len.map(f32::to_bits)
+            );
+        }
+
+        // Tuned preset keeps `preset() == Some(Dominus)` in RocketSim; must bypass stock cache.
+        let tuned = CarBodyConfig::DOMINUS.with_dodge_deadzone(0.35);
+        let tuned_cfg = FastPlaneConfig::for_config(tuned);
+        assert_eq!(tuned_cfg.dodge_deadzone.to_bits(), 0.35f32.to_bits());
+        assert!(tuned_cfg.within_plane_margin);
+
+        // Oversized custom body exceeds `PLANE_CLEARANCE_UU` (122 UU) and must bail out cleanly.
+        let giant = CarBodyConfig::OCTANE.with_hitbox_size(Vec3A::splat(300.0));
+        let giant_cfg = FastPlaneConfig::for_config(giant);
+        assert!(!giant_cfg.within_plane_margin);
+        let mut st = CarState::DEFAULT;
+        st.phys.pos = Vec3A::new(0.0, 0.0, 400.0);
+        st.phys.rot_mat = Mat3A::IDENTITY;
+        let mut fast = FastPlaneCar::new(st, &giant_cfg, FlatPlane::Floor);
+        assert!(!fast.step_tick(&giant_cfg, CarControls::default()));
+    }
+
+    #[test]
+    fn fast_plane_config_rejects_non_finite_and_negative_custom_fields() {
+        for (idx, cfg) in STOCK_CAR_CONFIGS.into_iter().enumerate() {
+            assert!(
+                FastPlaneConfig::new(cfg).within_plane_margin,
+                "stock preset {idx} direct config should be within plane margin"
+            );
+            assert!(
+                FastPlaneConfig::for_config(cfg).within_plane_margin,
+                "stock preset {idx} cached config should be within plane margin"
+            );
+        }
+
+        let base = CarBodyConfig::OCTANE;
+        let sz = base.hitbox_size();
+        let off = base.hitbox_pos_offset();
+        let fw = base.front_wheels();
+        let bw = base.back_wheels();
+
+        let bad_configs = [
+            base.with_hitbox_size(Vec3A::NAN),
+            base.with_hitbox_size(Vec3A::new(f32::NAN, sz.y, sz.z)),
+            base.with_hitbox_size(Vec3A::new(sz.x, f32::NAN, sz.z)),
+            base.with_hitbox_size(Vec3A::new(sz.x, sz.y, f32::NAN)),
+            base.with_hitbox_size(Vec3A::new(f32::INFINITY, sz.y, sz.z)),
+            base.with_hitbox_size(Vec3A::new(-1.0, sz.y, sz.z)),
+            base.with_hitbox_size(Vec3A::new(sz.x, -1.0, sz.z)),
+            base.with_hitbox_size(Vec3A::new(sz.x, sz.y, -1.0)),
+            base.with_hitbox_pos_offset(Vec3A::new(f32::NAN, off.y, off.z)),
+            base.with_hitbox_pos_offset(Vec3A::new(off.x, f32::INFINITY, off.z)),
+            base.with_front_wheels(rocketsim::WheelPairConfig {
+                wheel_radius: f32::NAN,
+                ..fw
+            }),
+            base.with_back_wheels(rocketsim::WheelPairConfig {
+                wheel_radius: f32::NAN,
+                ..bw
+            }),
+            base.with_front_wheels(rocketsim::WheelPairConfig {
+                wheel_radius: -1.0,
+                ..fw
+            }),
+            base.with_front_wheels(rocketsim::WheelPairConfig {
+                suspension_rest_length: f32::NAN,
+                ..fw
+            }),
+            base.with_back_wheels(rocketsim::WheelPairConfig {
+                suspension_rest_length: f32::NAN,
+                ..bw
+            }),
+            base.with_back_wheels(rocketsim::WheelPairConfig {
+                suspension_rest_length: -1.0,
+                ..bw
+            }),
+            base.with_front_wheels(rocketsim::WheelPairConfig {
+                suspension_rest_length: f32::MAX,
+                wheel_radius: f32::MAX,
+                ..fw
+            }),
+            base.with_front_wheels(rocketsim::WheelPairConfig {
+                connection_point_offset: Vec3A::new(
+                    f32::NAN,
+                    fw.connection_point_offset.y,
+                    fw.connection_point_offset.z,
+                ),
+                ..fw
+            }),
+            base.with_back_wheels(rocketsim::WheelPairConfig {
+                connection_point_offset: Vec3A::new(
+                    bw.connection_point_offset.x,
+                    bw.connection_point_offset.y,
+                    f32::NAN,
+                ),
+                ..bw
+            }),
+            base.with_back_wheels(rocketsim::WheelPairConfig {
+                connection_point_offset: Vec3A::new(
+                    bw.connection_point_offset.x,
+                    f32::INFINITY,
+                    bw.connection_point_offset.z,
+                ),
+                ..bw
+            }),
+        ];
+        for (idx, cfg) in bad_configs.into_iter().enumerate() {
+            assert!(
+                !FastPlaneConfig::new(cfg).within_plane_margin,
+                "bad config {idx} must be rejected by FastPlaneConfig::new"
+            );
+            assert!(
+                !FastPlaneConfig::for_config(cfg).within_plane_margin,
+                "bad config {idx} must be rejected by FastPlaneConfig::for_config"
+            );
+        }
+    }
+
+    #[test]
+    fn fast_plane_expanded_regions_are_bit_exact_to_rocketsim_soccar() {
+        let meshes =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../collision_meshes");
+        let alt_meshes = std::path::Path::new(r"C:\stainless2\collision_meshes");
+        let mesh_dir = if meshes.join("soccar").is_dir() {
+            meshes
+        } else if alt_meshes.join("soccar").is_dir() {
+            alt_meshes.to_path_buf()
+        } else {
+            eprintln!("skipping fast_plane expanded region test: local meshes missing");
+            return;
+        };
+        crate::Meshes::load(&mesh_dir).expect("meshes");
+
+        // Verify key newly unlocked positions across all 4 quadrants.
+        let accept_q1: &[(FlatPlane, f32, f32, f32)] = &[
+            // Back kickoff, inner/outer demo respawns, corner & side big pads, back center pad.
+            (FlatPlane::Floor, 0.0, 4608.0, 17.0),
+            (FlatPlane::Floor, 2304.0, 4608.0, 36.0),
+            (FlatPlane::Floor, 2688.0, 4608.0, 36.0),
+            (FlatPlane::Floor, 3072.0, 4096.0, 17.0),
+            (FlatPlane::Floor, 3584.0, 0.0, 17.0),
+            (FlatPlane::Floor, 0.0, 4240.0, 17.0),
+            // Floor back strip, 12-gon corner diagonal, near-sidewall.
+            (FlatPlane::Floor, 1800.0, 4750.0, 17.0),
+            (FlatPlane::Floor, 2303.0, 4750.0, 17.0),
+            (FlatPlane::Floor, 2500.0, 4698.0, 17.0),
+            (FlatPlane::Floor, 2780.0, 4565.0, 17.0),
+            (FlatPlane::Floor, 3200.0, 4146.0, 17.0),
+            (FlatPlane::Floor, 3450.0, 3692.0, 17.0),
+            (FlatPlane::Floor, 3589.0, 3414.0, 17.0),
+            (FlatPlane::Floor, 3589.0, 1000.0, 17.0),
+            // Goal line, inside goal mouth (overlapping `soccar_goal_floors()`), apron, goal air.
+            (FlatPlane::Floor, 0.0, 5120.0, 17.0),
+            (FlatPlane::Floor, 0.0, 5230.0, 17.0),
+            (FlatPlane::Floor, 623.0, 5230.0, 17.0),
+            (FlatPlane::Floor, 823.0, 4860.0, 17.0),
+            (FlatPlane::Floor, 668.0, 5768.0, 250.0),
+            (FlatPlane::Floor, 668.0, 5768.0, 370.0),
+            // Elevated Floor Z-slabs.
+            (FlatPlane::Floor, 3934.0, 3500.0, 200.0),
+            (FlatPlane::Floor, 3100.0, 4700.0, 200.0),
+            (FlatPlane::Floor, 1500.0, 4995.0, 200.0),
+            (FlatPlane::Floor, 3952.0, 3620.0, 350.0),
+            (FlatPlane::Floor, 3250.0, 4635.0, 350.0),
+            (FlatPlane::Floor, 1500.0, 4995.0, 350.0),
+            (FlatPlane::Floor, 3971.0, 3590.0, 800.0),
+            (FlatPlane::Floor, 3250.0, 4638.0, 800.0),
+            (FlatPlane::Floor, 1500.0, 4995.0, 800.0),
+            (FlatPlane::Floor, 3957.0, 3620.0, 1400.0),
+            (FlatPlane::Floor, 3250.0, 4628.0, 1400.0),
+            (FlatPlane::Floor, 1500.0, 4980.0, 1400.0),
+            (FlatPlane::Floor, 3860.0, 3655.0, 1600.0),
+            (FlatPlane::Floor, 3100.0, 4645.0, 1600.0),
+            (FlatPlane::Floor, 1500.0, 4884.0, 1600.0),
+            // Ceiling corner diagonal & drop-off interior.
+            (FlatPlane::Ceiling, 2635.0, 4208.0, 2031.0),
+            (FlatPlane::Ceiling, 3000.0, 3844.0, 2031.0),
+            (FlatPlane::Ceiling, 3347.0, 3260.0, 2031.0),
+            (FlatPlane::Ceiling, 3347.0, 0.0, 2031.0),
+            (FlatPlane::Ceiling, 0.0, 4211.0, 2031.0),
+            (FlatPlane::Ceiling, 3250.0, 4638.0, 800.0),
+        ];
+        for &(plane, x, y, z) in accept_q1 {
+            for sx in [-1.0f32, 1.0] {
+                for sy in [-1.0f32, 1.0] {
+                    let p = Vec3A::new(sx * x, sy * y, z);
+                    assert!(plane.contains_pos(p), "{plane:?} should accept {p:?}");
+                    if plane == FlatPlane::Floor || z > 1926.0 {
+                        assert_eq!(select_plane_for_pos(p), Some(plane));
+                    }
+                }
+            }
+        }
+        for &(plane, x, y, z) in &[
+            (FlatPlane::LeftWall, -4079.0f32, 3201.0f32, 480.0f32),
+            (FlatPlane::LeftWall, -4079.0, 3201.0, 1299.0),
+            (FlatPlane::LeftWall, -3900.0, 3650.0, 800.0),
+            (FlatPlane::LeftWall, -3500.0, 3500.0, 200.0),
+            (FlatPlane::LeftWall, -3800.0, 3700.0, 1600.0),
+            (FlatPlane::RightWall, 4079.0, 3201.0, 480.0),
+            (FlatPlane::RightWall, 4079.0, 3201.0, 1299.0),
+            (FlatPlane::RightWall, 3900.0, 3650.0, 800.0),
+        ] {
+            for sy in [-1.0f32, 1.0] {
+                let p = Vec3A::new(x, sy * y, z);
+                assert!(plane.contains_pos(p), "{plane:?} should accept {p:?}");
+                if x.abs() >= 3974.0 {
+                    assert_eq!(select_plane_for_pos(p), Some(plane));
+                }
+            }
+        }
+
+        // Verify just-outside and non-finite positions are rejected.
+        for &(plane, x, y, z) in &[
+            (FlatPlane::Floor, 3591.0f32, 0.0f32, 17.0f32),
+            (FlatPlane::Floor, 1500.0, 4755.0, 17.0),
+            (FlatPlane::Floor, 3200.0, 4150.0, 17.0),
+            (FlatPlane::Floor, 0.0, 5235.0, 17.0),
+            (FlatPlane::Floor, 630.0, 5200.0, 17.0),
+            (FlatPlane::Floor, 830.0, 4850.0, 17.0),
+            (FlatPlane::Floor, 3975.0, 0.0, 800.0),
+            (FlatPlane::Floor, 0.0, 5000.0, 800.0),
+            (FlatPlane::Floor, 0.0, 5775.0, 300.0),
+            (FlatPlane::Ceiling, 3350.0, 0.0, 2031.0),
+            (FlatPlane::Ceiling, 0.0, 4215.0, 2031.0),
+            (FlatPlane::Ceiling, 3100.0, 3760.0, 2031.0),
+            (FlatPlane::Ceiling, 0.0, 0.0, 120.0),
+            (FlatPlane::LeftWall, -4079.0, 3205.0, 800.0),
+            (FlatPlane::LeftWall, -4079.0, 0.0, 476.0),
+            (FlatPlane::LeftWall, -4079.0, 0.0, 1303.0),
+            (FlatPlane::RightWall, 4079.0, 3205.0, 800.0),
+            (FlatPlane::RightWall, 4079.0, 0.0, 476.0),
+            (FlatPlane::RightWall, 4079.0, 0.0, 1303.0),
+        ] {
+            assert!(
+                !plane.contains_pos(Vec3A::new(x, y, z)),
+                "{plane:?} must reject ({x}, {y}, {z})"
+            );
+        }
+        assert!(select_plane_for_pos(Vec3A::NAN).is_none());
+        assert!(select_plane_for_pos(Vec3A::INFINITY).is_none());
+
+        // Multi-tick bit-exact parity across all 7 stock presets inside newly unlocked regions.
+        let hitboxes = [
+            Hitbox::Octane,
+            Hitbox::Dominus,
+            Hitbox::Plank,
+            Hitbox::Breakout,
+            Hitbox::Hybrid,
+            Hitbox::Merc,
+            Hitbox::Psyclops,
+        ];
+        let scenarios: &[(FlatPlane, Vec3A)] = &[
+            // Newly unlocked Floor near-goal back strip & kickoff/respawns.
+            (FlatPlane::Floor, Vec3A::new(0.0, 4608.0, 21.0)),
+            (FlatPlane::Floor, Vec3A::new(2250.0, 4710.0, 21.0)),
+            (FlatPlane::Floor, Vec3A::new(2688.0, 4608.0, 36.0)),
+            // Newly unlocked Floor goal mouth crossing into `soccar_goal_floors()` (|y| > 5141.63).
+            (FlatPlane::Floor, Vec3A::new(0.0, 5130.0, 21.0)),
+            (FlatPlane::Floor, Vec3A::new(580.0, 5200.0, 21.0)),
+            (FlatPlane::Floor, Vec3A::new(790.0, 4830.0, 21.0)),
+            // Newly unlocked Floor 45-deg corners & corner big boost pad.
+            (FlatPlane::Floor, Vec3A::new(3072.0, 4096.0, 21.0)),
+            (FlatPlane::Floor, Vec3A::new(2780.0, 4540.0, 21.0)),
+            (FlatPlane::Floor, Vec3A::new(3420.0, 3680.0, 21.0)),
+            // Near sidewall floor edge.
+            (FlatPlane::Floor, Vec3A::new(3575.0, 3380.0, 21.0)),
+            (FlatPlane::Floor, Vec3A::new(3578.0, 1200.0, 21.0)),
+            // Elevated Floor bands & deep goal air.
+            (FlatPlane::Floor, Vec3A::new(3920.0, 3480.0, 210.0)),
+            (FlatPlane::Floor, Vec3A::new(3220.0, 4620.0, 820.0)),
+            (FlatPlane::Floor, Vec3A::new(3840.0, 3640.0, 1600.0)),
+            (FlatPlane::Floor, Vec3A::new(630.0, 5720.0, 290.0)),
+            // Newly unlocked Ceiling corner diagonal.
+            (FlatPlane::Ceiling, Vec3A::new(2620.0, 4180.0, 2027.0)),
+            (FlatPlane::Ceiling, Vec3A::new(2980.0, 3820.0, 2027.0)),
+            (FlatPlane::Ceiling, Vec3A::new(3325.0, 3250.0, 2027.0)),
+            // LeftWall / RightWall boundary & inward jump into newly unlocked volume.
+            (FlatPlane::LeftWall, Vec3A::new(-4074.0, 3180.0, 490.0)),
+            (FlatPlane::LeftWall, Vec3A::new(-4074.0, 3180.0, 1285.0)),
+            (FlatPlane::LeftWall, Vec3A::new(-3890.0, 3640.0, 800.0)),
+            (FlatPlane::RightWall, Vec3A::new(4074.0, 3180.0, 490.0)),
+            (FlatPlane::RightWall, Vec3A::new(4074.0, 3180.0, 1285.0)),
+            (FlatPlane::RightWall, Vec3A::new(3890.0, 3640.0, 800.0)),
+        ];
+
+        let mut rng = Lcg(0x0bad_f00d_cafe_4242);
+        let mut checked_ticks = 0usize;
+        let mut goal_floor_ticks = 0usize;
+
+        for (h_idx, &hb) in hitboxes.iter().enumerate() {
+            let mut cfg = ArenaConfig::new(GameMode::Soccar);
+            cfg.mem_weight_mode = ArenaMemWeightMode::Light;
+            cfg.mutators.demo_mode = DemoMode::Disabled;
+            cfg.mutators.boost_pads_enabled = false;
+            cfg.custom_boost_pads = Some(vec![BoostPadConfig {
+                pos: Vec3A::new(0.0, 0.0, -10_000.0),
+                is_big: false,
+            }]);
+            let mut arena = Arena::new_with_config(cfg);
+            arena.add_car(Team::Blue, hb.config());
+            let mut b = BallState::default();
+            b.phys.pos = Vec3A::new(5200.0, 5600.0, 1800.0);
+            arena.set_ball_state(b);
+            arena.sleep_ball();
+            let fast_cfg = FastPlaneConfig::for_config(hb.config());
+
+            for (s_idx, &(plane, base_pos)) in scenarios.iter().enumerate() {
+                let sx = match plane {
+                    FlatPlane::LeftWall | FlatPlane::RightWall => 1.0,
+                    _ if (h_idx + s_idx) % 2 == 0 => 1.0,
+                    _ => -1.0,
+                };
+                let sy = if (h_idx + s_idx / 2) % 2 == 0 {
+                    1.0
+                } else {
+                    -1.0
+                };
+                let pos = Vec3A::new(base_pos.x * sx, base_pos.y * sy, base_pos.z);
+                assert!(
+                    plane.contains_pos(pos),
+                    "scenario {s_idx} {plane:?} {pos:?}"
+                );
+
+                let mut st = CarState::DEFAULT;
+                let (rot, vel, grounded) = match plane {
+                    FlatPlane::Floor if pos.z < 50.0 => {
+                        let yaw = rng.f32(-std::f32::consts::PI, std::f32::consts::PI);
+                        let pitch = rng.f32(-0.08, 0.08);
+                        let roll = rng.f32(-0.08, 0.08);
+                        // Drive smoothly across goal line / inside goal box rather than immediately exiting.
+                        let (vx, vy) = if pos.y.abs() > 5160.0 {
+                            (-sx * 100.0, -sy * 80.0)
+                        } else if pos.y.abs() > 5100.0 {
+                            (rng.f32(-120.0, 120.0), sy * 400.0)
+                        } else {
+                            (rng.f32(-500.0, 500.0), rng.f32(-500.0, 500.0))
+                        };
+                        (
+                            Mat3A::from_euler(glam::EulerRot::ZYX, yaw, pitch, roll),
+                            Vec3A::new(vx, vy, rng.f32(-20.0, 20.0)),
+                            true,
+                        )
+                    }
+                    FlatPlane::Floor => (
+                        Mat3A::from_euler(
+                            glam::EulerRot::ZYX,
+                            rng.f32(-std::f32::consts::PI, std::f32::consts::PI),
+                            rng.f32(-1.2, 1.2),
+                            rng.f32(-1.2, 1.2),
+                        ),
+                        Vec3A::new(
+                            -sx * rng.f32(50.0, 300.0),
+                            -sy * rng.f32(50.0, 300.0),
+                            rng.f32(-100.0, 150.0),
+                        ),
+                        false,
+                    ),
+                    FlatPlane::Ceiling => {
+                        let up = Vec3A::NEG_Z;
+                        let ang = rng.f32(-std::f32::consts::PI, std::f32::consts::PI);
+                        let fwd = Vec3A::new(ang.cos(), ang.sin(), 0.0);
+                        (
+                            Mat3A::from_cols(fwd, up.cross(fwd), up),
+                            Vec3A::new(
+                                -sx * rng.f32(50.0, 400.0),
+                                -sy * rng.f32(50.0, 400.0),
+                                rng.f32(-10.0, 10.0),
+                            ),
+                            true,
+                        )
+                    }
+                    FlatPlane::LeftWall | FlatPlane::RightWall => {
+                        let up = if plane == FlatPlane::LeftWall {
+                            Vec3A::X
+                        } else {
+                            Vec3A::NEG_X
+                        };
+                        let ang = rng.f32(-std::f32::consts::PI, std::f32::consts::PI);
+                        let fwd = Vec3A::new(0.0, ang.cos(), ang.sin());
+                        let on_wall = pos.x.abs() > 4000.0;
+                        (
+                            Mat3A::from_cols(fwd, up.cross(fwd), up),
+                            Vec3A::new(
+                                if on_wall { 0.0 } else { up.x * 150.0 },
+                                -sy * rng.f32(50.0, 400.0),
+                                rng.f32(-150.0, 150.0),
+                            ),
+                            on_wall,
+                        )
+                    }
+                };
+                st.phys.pos = pos;
+                st.phys.rot_mat = rot;
+                st.phys.vel = vel;
+                st.phys.ang_vel =
+                    Vec3A::new(rng.f32(-1.5, 1.5), rng.f32(-1.5, 1.5), rng.f32(-2.0, 2.0));
+                st.set_contact_flags(grounded, [grounded; 4]);
+                st.boost = 60.0;
+                st.handbrake_val = if rng.bool(0.3) { 0.6 } else { 0.0 };
+                st.flip_time = 0.0;
+
+                arena.clear_persistent_manifolds();
+                arena.reset_car_transient_contacts(0);
+                arena.seed_car_state(0, st);
+                arena.refresh_car_sticky_gate(0);
+                let mut fast = FastPlaneCar::new(st, &fast_cfg, plane);
+
+                for tick in 0..16 {
+                    let ctrl = CarControls {
+                        throttle: if tick % 5 == 0 { -0.5 } else { 1.0 },
+                        steer: rng.f32(-1.0, 1.0),
+                        pitch: rng.f32(-1.0, 1.0),
+                        yaw: rng.f32(-1.0, 1.0),
+                        roll: rng.f32(-1.0, 1.0),
+                        jump: tick == 6 || tick == 7 || tick == 11,
+                        boost: tick % 3 != 0,
+                        handbrake: tick % 4 == 0,
+                    };
+                    if !fast.step_tick(&fast_cfg, ctrl) {
+                        break;
+                    }
+                    arena.set_car_controls(0, ctrl);
+                    arena.step_tick();
+                    let rs = arena.get_car_state(0);
+                    assert!(
+                        rs.world_contact_normal().is_none(),
+                        "unexpected world contact hb={h_idx} s={s_idx} tick={tick} pos={:?}",
+                        rs.phys.pos
+                    );
+                    let tag = format!("expanded hb={h_idx} s={s_idx} plane={plane:?} tick={tick}");
+                    assert_car_bit_exact(&fast.state, rs, &tag);
+                    checked_ticks += 1;
+                    if plane == FlatPlane::Floor
+                        && rs.phys.pos.y.abs() > 5141.63
+                        && rs.phys.pos.z < 50.0
+                    {
+                        goal_floor_ticks += 1;
+                    }
+                }
+            }
+        }
+        assert!(
+            checked_ticks > 1_200,
+            "too few expanded ticks verified: {checked_ticks}"
+        );
+        assert!(
+            goal_floor_ticks > 50,
+            "too few in-goal-floor ticks verified: {goal_floor_ticks}"
+        );
+    }
+
+    #[test]
+    fn fast_plane_boundary_scan_has_zero_mesh_contact() {
+        let meshes =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../collision_meshes");
+        let alt_meshes = std::path::Path::new(r"C:\stainless2\collision_meshes");
+        let mesh_dir = if meshes.join("soccar").is_dir() {
+            meshes
+        } else if alt_meshes.join("soccar").is_dir() {
+            alt_meshes.to_path_buf()
+        } else {
+            eprintln!("skipping fast_plane boundary scan test: local meshes missing");
+            return;
+        };
+        crate::Meshes::load(&mesh_dir).expect("meshes");
+
+        // Hybrid has the largest 3D hitbox corner reach (101.41 UU incl. margin + cbt);
+        // Dominus has the longest wheel ray tip reach (66.40 UU).
+        let boundary_pts: &[(FlatPlane, f32, f32, f32, bool)] = &[
+            // (plane, x, y, z, allow_extreme_3d_tilt)
+            (FlatPlane::Floor, 3589.5, 0.0, 20.0, false),
+            (FlatPlane::Floor, 3589.5, 3415.0, 20.0, false),
+            (FlatPlane::Floor, 3589.5, 3415.0, 110.0, true),
+            (FlatPlane::Floor, 3247.0, 4100.0, 20.0, false),
+            (FlatPlane::Floor, 3247.0, 4100.0, 110.0, true),
+            (FlatPlane::Floor, 2782.0, 4565.0, 20.0, false),
+            (FlatPlane::Floor, 2782.0, 4565.0, 110.0, true),
+            (FlatPlane::Floor, 2516.0, 4699.0, 20.0, false),
+            (FlatPlane::Floor, 2303.5, 4751.5, 20.0, false),
+            (FlatPlane::Floor, 2303.5, 4751.5, 110.0, true),
+            (FlatPlane::Floor, 824.5, 4861.5, 20.0, false),
+            (FlatPlane::Floor, 624.5, 5231.5, 20.0, false),
+            (FlatPlane::Floor, 624.5, 5231.5, 110.0, true),
+            (FlatPlane::Floor, 0.0, 5231.5, 20.0, false),
+            (FlatPlane::Floor, 669.5, 5769.5, 206.0, true),
+            (FlatPlane::Floor, 669.5, 5769.5, 374.0, true),
+            (FlatPlane::Floor, 3935.5, 3508.0, 166.0, true),
+            (FlatPlane::Floor, 3953.5, 3631.0, 286.0, true),
+            (FlatPlane::Floor, 3972.5, 3593.0, 479.0, true),
+            (FlatPlane::Floor, 3972.5, 3593.0, 1300.5, true),
+            (FlatPlane::Floor, 3250.0, 4638.0, 800.0, true),
+            (FlatPlane::Floor, 3958.5, 3621.0, 1524.5, true),
+            (FlatPlane::Floor, 3861.5, 3656.0, 1724.5, true),
+            (FlatPlane::Ceiling, 3348.5, 3259.0, 2028.0, false),
+            (FlatPlane::Ceiling, 3348.5, 3259.0, 1938.0, true),
+            (FlatPlane::Ceiling, 3110.0, 3735.0, 2028.0, false),
+            (FlatPlane::Ceiling, 2634.0, 4211.0, 2028.0, false),
+            (FlatPlane::Ceiling, 0.0, 4212.5, 2028.0, false),
+            (FlatPlane::LeftWall, -4076.0, 3202.5, 478.5, false),
+            (FlatPlane::LeftWall, -4076.0, 3202.5, 1300.5, false),
+            (FlatPlane::LeftWall, -3985.0, 3202.5, 478.5, true),
+            (FlatPlane::RightWall, 4076.0, 3202.5, 478.5, false),
+            (FlatPlane::RightWall, 4076.0, 3202.5, 1300.5, false),
+            (FlatPlane::RightWall, 3985.0, 3202.5, 1300.5, true),
+        ];
+
+        let mut verified = 0usize;
+        for &hb in &[Hitbox::Hybrid, Hitbox::Dominus] {
+            let mut cfg = ArenaConfig::new(GameMode::Soccar);
+            cfg.mem_weight_mode = ArenaMemWeightMode::Light;
+            cfg.mutators.demo_mode = DemoMode::Disabled;
+            cfg.mutators.boost_pads_enabled = false;
+            cfg.custom_boost_pads = Some(vec![BoostPadConfig {
+                pos: Vec3A::new(0.0, 0.0, -10_000.0),
+                is_big: false,
+            }]);
+            let mut arena = Arena::new_with_config(cfg);
+            arena.add_car(Team::Blue, hb.config());
+            let mut b = BallState::default();
+            b.phys.pos = Vec3A::new(5200.0, 5600.0, 1800.0);
+            arena.set_ball_state(b);
+            arena.sleep_ball();
+            let fast_cfg = FastPlaneConfig::for_config(hb.config());
+
+            for &(plane, bx, by, bz, extreme_tilt) in boundary_pts {
+                let x_signs: &[f32] = match plane {
+                    FlatPlane::LeftWall | FlatPlane::RightWall => &[1.0],
+                    _ if bx == 0.0 => &[1.0],
+                    _ => &[-1.0, 1.0],
+                };
+                let y_signs: &[f32] = if by == 0.0 { &[1.0] } else { &[-1.0, 1.0] };
+                for &sx in x_signs {
+                    for &sy in y_signs {
+                        let pos = Vec3A::new(bx * sx, by * sy, bz);
+                        assert!(plane.contains_pos(pos), "boundary {plane:?} {pos:?}");
+                        let orientations: [Mat3A; 4] = if extreme_tilt {
+                            [
+                                Mat3A::from_euler(glam::EulerRot::ZYX, 0.78, 0.65, 0.55),
+                                Mat3A::from_euler(glam::EulerRot::ZYX, 2.35, -0.75, 1.10),
+                                Mat3A::from_euler(glam::EulerRot::ZYX, -0.78, 0.90, -0.85),
+                                Mat3A::from_euler(glam::EulerRot::ZYX, -2.35, -0.50, 2.40),
+                            ]
+                        } else {
+                            match plane {
+                                FlatPlane::Floor => [
+                                    Mat3A::from_euler(glam::EulerRot::ZYX, 0.0, 0.0, 0.0),
+                                    Mat3A::from_euler(glam::EulerRot::ZYX, 0.785, 0.0, 0.0),
+                                    Mat3A::from_euler(glam::EulerRot::ZYX, 1.571, 0.0, 0.0),
+                                    Mat3A::from_euler(glam::EulerRot::ZYX, -2.356, 0.0, 0.0),
+                                ],
+                                FlatPlane::Ceiling => [0.0f32, 0.785, 1.571, -2.356].map(|a| {
+                                    let fwd = Vec3A::new(a.cos(), a.sin(), 0.0);
+                                    Mat3A::from_cols(fwd, Vec3A::NEG_Z.cross(fwd), Vec3A::NEG_Z)
+                                }),
+                                FlatPlane::LeftWall | FlatPlane::RightWall => {
+                                    let up = if plane == FlatPlane::LeftWall {
+                                        Vec3A::X
+                                    } else {
+                                        Vec3A::NEG_X
+                                    };
+                                    [0.0f32, 0.785, 1.571, -2.356].map(|a| {
+                                        let fwd = Vec3A::new(0.0, a.cos(), a.sin());
+                                        Mat3A::from_cols(fwd, up.cross(fwd), up)
+                                    })
+                                }
+                            }
+                        };
+                        for (o_idx, rot) in orientations.into_iter().enumerate() {
+                            let mut st = CarState::DEFAULT;
+                            st.phys.pos = pos;
+                            st.phys.rot_mat = rot;
+                            // Slight inward bias so post-step `contains_pos` also stays inside.
+                            st.phys.vel = Vec3A::new(
+                                if bx.abs() > 100.0 {
+                                    -pos.x.signum() * 120.0
+                                } else {
+                                    0.0
+                                },
+                                if by.abs() > 100.0 {
+                                    -pos.y.signum() * 120.0
+                                } else {
+                                    0.0
+                                },
+                                if extreme_tilt {
+                                    if bz > 1000.0 { -60.0 } else { 60.0 }
+                                } else {
+                                    0.0
+                                },
+                            );
+                            st.set_contact_flags(!extreme_tilt, [!extreme_tilt; 4]);
+
+                            arena.clear_persistent_manifolds();
+                            arena.reset_car_transient_contacts(0);
+                            arena.seed_car_state(0, st);
+                            arena.refresh_car_sticky_gate(0);
+                            let mut fast = FastPlaneCar::new(st, &fast_cfg, plane);
+                            let ok = fast.step_tick(&fast_cfg, CarControls::default());
+                            if !ok {
+                                continue;
+                            }
+                            arena.set_car_controls(0, CarControls::default());
+                            arena.step_tick();
+                            let rs = arena.get_car_state(0);
+                            assert!(
+                                rs.world_contact_normal().is_none(),
+                                "mesh contact at boundary {plane:?} {pos:?} hb={hb:?} o={o_idx}"
+                            );
+                            let tag = format!("bnd {hb:?} {plane:?} {pos:?} o={o_idx}");
+                            assert_car_bit_exact(&fast.state, rs, &tag);
+                            verified += 1;
+                        }
+                    }
+                }
+            }
+        }
+        assert!(
+            verified > 700,
+            "too few boundary poses verified: {verified}"
         );
     }
 }

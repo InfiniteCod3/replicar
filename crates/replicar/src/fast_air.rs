@@ -217,6 +217,27 @@ pub(crate) fn uu_to_bt_round_trip_vec(value: Vec3A) -> Vec3A {
     )
 }
 
+/// The seven stock RocketSim body configurations ordered to match `HITBOX_UNPADDED_SIZES_UU`.
+pub(crate) const STOCK_CAR_CONFIGS: [CarBodyConfig; 7] = [
+    CarBodyConfig::OCTANE,
+    CarBodyConfig::DOMINUS,
+    CarBodyConfig::PLANK,
+    CarBodyConfig::BREAKOUT,
+    CarBodyConfig::HYBRID,
+    CarBodyConfig::MERC,
+    CarBodyConfig::PSYCLOPS,
+];
+
+#[inline]
+#[must_use]
+fn same_body_geometry(a: &CarBodyConfig, b: &CarBodyConfig) -> bool {
+    a.hitbox_size() == b.hitbox_size()
+        && a.hitbox_pos_offset() == b.hitbox_pos_offset()
+        && a.front_wheels() == b.front_wheels()
+        && a.back_wheels() == b.back_wheels()
+        && a.three_wheels() == b.three_wheels()
+}
+
 #[inline]
 #[must_use]
 pub(crate) fn preset_index(preset: Option<CarBodyPreset>) -> Option<usize> {
@@ -232,10 +253,25 @@ pub(crate) fn preset_index(preset: Option<CarBodyPreset>) -> Option<usize> {
     }
 }
 
+/// Returns the stock preset index iff `config`'s collision and wheel geometry exactly match that
+/// stock preset, mirroring RocketSim's `CarBodyConfig::preset_index()`.
+#[inline]
+#[must_use]
+pub(crate) fn stock_geometry_index(config: &CarBodyConfig) -> Option<usize> {
+    if let Some(idx) = preset_index(config.preset())
+        && same_body_geometry(config, &STOCK_CAR_CONFIGS[idx])
+    {
+        return Some(idx);
+    }
+    STOCK_CAR_CONFIGS
+        .iter()
+        .position(|stock| same_body_geometry(config, stock))
+}
+
 #[inline]
 #[must_use]
 pub(crate) fn car_box_half_extent_bt(config: CarBodyConfig) -> Vec3A {
-    if let Some(index) = preset_index(config.preset()) {
+    if let Some(index) = stock_geometry_index(&config) {
         let unpadded = HITBOX_UNPADDED_SIZES_UU[index];
         let half_padding_bt = (HITBOX_PADDING_UU * 0.5) / BT_TO_UU;
         let setup_half = (unpadded * UU_TO_BT) * 0.5 + Vec3A::splat(half_padding_bt);
@@ -1382,43 +1418,160 @@ impl FreeAirCar {
     }
 }
 
-/// Returns `true` when the oriented car `(p, rot_mat, config)` has >= 6 UU vertical clearance (for all 8
-/// hitbox corners and all 4 wheel ray tips) from the floor, ceiling, and side ramps, and >= 108 UU
-/// horizontal clearance from all walls and corners, guaranteeing zero chassis contacts and zero wheel ray
-/// hits in Soccar.
+/// Convex 12-gon in the first quadrant `(ax, ay) = (|x|, |y|)`.
+#[derive(Clone, Copy)]
+struct AirBevel12Gon {
+    x_max: f32,
+    y_max: f32,
+    d11: f32,
+    d12: f32,
+    d21: f32,
+}
+
+impl AirBevel12Gon {
+    #[inline(always)]
+    const fn new(x_max: f32, y_max: f32, d11: f32, d12: f32, d21: f32) -> Self {
+        Self {
+            x_max,
+            y_max,
+            d11,
+            d12,
+            d21,
+        }
+    }
+
+    #[inline(always)]
+    fn contains(self, ax: f32, ay: f32, d11: f32, d12: f32, d21: f32) -> bool {
+        ax < self.x_max && ay < self.y_max && d11 < self.d11 && d12 < self.d12 && d21 < self.d21
+    }
+}
+
+/// Z-layered convex prisms dual-certified strictly farther than `2.0 UU` (`min = 2.505 UU`) in 3D
+/// Euclidean distance from all 8,020 triangles of all 16 Soccar `.cmf` collision meshes (both
+/// exact `goal_frames` local frames and stored world vertices) over their respective closed Z
+/// intervals:
+/// - `S0`: `[0, 162]` (with back strip `ax < 2424, ay < 4935`)
+/// - `S1`: `[162, 357]`
+/// - `S2`: `[357, 1422]`
+/// - `S3`: `[1422, 1648]`
+/// - `S4`: `[1648, 1848]`
+/// - `S5`: `[1848, 2044]`
+///
+/// Monotonic nesting (`S0 ⊂ S1 ⊂ S2` and `S5 ⊂ S4 ⊂ S3 ⊂ S2`) ensures testing only the outermost
+/// overlapped low and high slices proves clearance across the entire `[min_z, max_z]` span.
+const AIR_S0_12GON: AirBevel12Gon = AirBevel12Gon::new(3815.0, 4935.0, 7660.0, 12280.0, 11000.0);
+const AIR_S1_12GON: AirBevel12Gon = AirBevel12Gon::new(4074.0, 5117.0, 8034.0, 12803.0, 11755.0);
+const AIR_S2_12GON: AirBevel12Gon = AirBevel12Gon::new(4093.0, 5117.0, 8060.0, 12805.0, 11781.0);
+const AIR_S3_12GON: AirBevel12Gon = AirBevel12Gon::new(4079.0, 5103.0, 8041.0, 12794.0, 11770.0);
+const AIR_S4_12GON: AirBevel12Gon = AirBevel12Gon::new(3982.0, 5006.0, 7905.0, 12616.0, 11592.0);
+const AIR_S5_12GON: AirBevel12Gon = AirBevel12Gon::new(3598.0, 4622.0, 7325.0, 11800.0, 10650.0);
+
+/// Returns `true` when every point `(x, y, z)` with `|x| <= ax`, `|y| <= ay`, `|x| + |y| <= d11`,
+/// `|x| + 2 * |y| <= d12`, `2 * |x| + |y| <= d21`, and `min_z <= z <= max_z` (caller must enforce
+/// `0.0 < min_z <= max_z < 2044.0` and finite inputs) clears all 16 Soccar `.cmf` meshes by
+/// `>= 2.505 UU` and both side wall planes `|x| = 4096` by `>= 3.0 UU`.
+#[inline]
+fn soccar_xy_slab_clear(
+    ax: f32,
+    ay: f32,
+    d11: f32,
+    d12: f32,
+    d21: f32,
+    min_z: f32,
+    max_z: f32,
+) -> bool {
+    // Goal mouth/apron (`z in [0, 598]`) and elevated goal interior (`z in [82, 498]`).
+    if max_z < 598.0
+        && ((ax < 770.0 && ay < 5352.0)
+            || (ax < 947.0 && ay < 4970.0)
+            || (min_z > 82.0 && max_z < 498.0 && ax < 797.0 && ay < 5778.0))
+    {
+        return true;
+    }
+    if min_z < 162.0 {
+        if !((ax < 2424.0 && ay < 4935.0) || AIR_S0_12GON.contains(ax, ay, d11, d12, d21)) {
+            return false;
+        }
+    } else if min_z < 357.0 && !AIR_S1_12GON.contains(ax, ay, d11, d12, d21) {
+        return false;
+    }
+    if max_z > 1848.0 {
+        AIR_S5_12GON.contains(ax, ay, d11, d12, d21)
+    } else if max_z > 1648.0 {
+        AIR_S4_12GON.contains(ax, ay, d11, d12, d21)
+    } else if max_z > 1422.0 {
+        AIR_S3_12GON.contains(ax, ay, d11, d12, d21)
+    } else if min_z >= 357.0 {
+        AIR_S2_12GON.contains(ax, ay, d11, d12, d21)
+    } else {
+        true
+    }
+}
+
+/// Returns `true` when the oriented car `(p, rot, config)` has `>= 8 UU` vertical clearance (for
+/// all 8 hitbox corners and all 4 wheel ray tips) from the floor, ceiling, and Z-layered mesh
+/// slabs, and `>= 108 UU` horizontal Euclidean clearance (`>= 110.5 UU` to every `.cmf` triangle,
+/// `>= 111 UU` to side walls) using tight 12-gon corner bounds and goal-mouth pockets,
+/// guaranteeing zero chassis contacts and zero wheel ray hits in Soccar.
+#[allow(clippy::neg_cmp_op_on_partial_ord)]
 #[inline]
 #[must_use]
 pub(crate) fn in_free_air_oriented(p: Vec3A, rot: Mat3A, config: &CarBodyConfig) -> bool {
     const M_XY: f32 = 108.0;
+    // Rounded strictly upward above `108 * sqrt(2) = 152.7351` and `108 * sqrt(5) = 241.4953`.
+    const M_XY_DIAG: f32 = 152.74;
+    const M_XY_BEVEL: f32 = 241.50;
     const M_Z: f32 = 8.0;
-    if !p.is_finite() {
+    const MAX_STOCK_REACH_SQ: f32 = 98.0 * 98.0;
+    if !p.is_finite()
+        || !rot.x_axis.is_finite()
+        || !rot.y_axis.is_finite()
+        || !rot.z_axis.is_finite()
+    {
         return false;
     }
     let ax = p.x.abs();
     let ay = p.y.abs();
-    if ax >= 4096.0 - M_XY || ay >= 4336.0 - M_XY {
-        return false;
-    }
-    // Outside corner mesh AABBs (`mesh_0..3`: |x| >= 2426 && |y| >= 3326).
-    if ax >= 2426.0 - M_XY && ay >= 3326.0 - M_XY {
+    if ax >= 4093.0 - M_XY || ay >= 5778.0 - M_XY {
         return false;
     }
     let rx = rot.x_axis.z;
     let ry = rot.y_axis.z;
     let rz = rot.z_axis.z;
-    let half = config.hitbox_size() * 0.5;
+    let hitbox_size = config.hitbox_size();
     let off = config.hitbox_pos_offset();
-    let hb_cz = p.z + rx * off.x + rz * off.z;
+    if !hitbox_size.is_finite() || !hitbox_size.cmpge(Vec3A::ZERO).all() || !off.is_finite() {
+        return false;
+    }
+    let half = hitbox_size * 0.5;
+    let box_reach_sq = (off.abs() + half).length_squared();
+    if !(box_reach_sq <= MAX_STOCK_REACH_SQ) {
+        return false;
+    }
+    let hb_cz = p.z + rx * off.x + ry * off.y + rz * off.z;
     let hb_hz = rx.abs() * half.x + ry.abs() * half.y + rz.abs() * half.z;
     let hb_min_z = hb_cz - hb_hz;
     let hb_max_z = hb_cz + hb_hz;
 
     let front_wheels = config.front_wheels();
     let back_wheels = config.back_wheels();
+    for wheels in [front_wheels, back_wheels] {
+        if !wheels.connection_point_offset.is_finite()
+            || !wheels.suspension_rest_length.is_finite()
+            || wheels.suspension_rest_length < 0.0
+            || !wheels.wheel_radius.is_finite()
+            || wheels.wheel_radius < 0.0
+        {
+            return false;
+        }
+    }
     let ray_len = front_wheels
         .suspension_rest_length
         .max(back_wheels.suspension_rest_length)
         + front_wheels.wheel_radius.max(back_wheels.wheel_radius);
+    if !ray_len.is_finite() || ray_len < 0.0 {
+        return false;
+    }
     let wx_max = front_wheels
         .connection_point_offset
         .x
@@ -1432,52 +1585,78 @@ pub(crate) fn in_free_air_oriented(p: Vec3A, rot: Mat3A, config: &CarBodyConfig)
     let wz_hi = front_wheels
         .connection_point_offset
         .z
-        .max(back_wheels.connection_point_offset.z);
+        .max(back_wheels.connection_point_offset.z)
+        .max(off.z);
     let wz_lo = front_wheels
         .connection_point_offset
         .z
         .min(back_wheels.connection_point_offset.z)
+        .min(off.z)
         - ray_len;
+    if !wz_hi.is_finite() || !wz_lo.is_finite() {
+        return false;
+    }
+    let wz_abs = wz_hi.abs().max(wz_lo.abs());
+    let wheel_reach_sq = wx_max * wx_max + wy_max * wy_max + wz_abs * wz_abs;
+    if !(wheel_reach_sq <= MAX_STOCK_REACH_SQ) {
+        return false;
+    }
     let w_xy = rx.abs() * wx_max + ry.abs() * wy_max;
     let w_z0 = rz * wz_hi;
     let w_z1 = rz * wz_lo;
-    let min_z = hb_min_z.min(p.z + w_z0.min(w_z1) - w_xy) - M_Z;
-    let max_z = hb_max_z.max(p.z + w_z0.max(w_z1) + w_xy) + M_Z;
+    if !hb_min_z.is_finite()
+        || !hb_max_z.is_finite()
+        || !w_xy.is_finite()
+        || !w_z0.is_finite()
+        || !w_z1.is_finite()
+    {
+        return false;
+    }
+    let w_min_z = p.z + w_z0.min(w_z1) - w_xy;
+    let w_max_z = p.z + w_z0.max(w_z1) + w_xy;
+    if !w_min_z.is_finite() || !w_max_z.is_finite() {
+        return false;
+    }
+    let min_z = hb_min_z.min(w_min_z) - M_Z;
+    let max_z = hb_max_z.max(w_max_z) + M_Z;
 
-    if min_z <= 0.0 || max_z >= 2044.0 {
+    if !min_z.is_finite() || !max_z.is_finite() || min_z <= 0.0 || max_z >= 2044.0 {
         return false;
     }
-    // Outside side floor curves (`mesh_10..13`: |x| >= 3713, z <= 355) and ceiling curves
-    // (`mesh_8,9,14,15`: |x| >= 3472, z >= 1424).
-    if ax >= 3472.0 - M_XY && max_z >= 1424.0 {
-        return false;
-    }
-    if ax >= 3713.0 - M_XY && min_z <= 355.0 {
-        return false;
-    }
-    true
+    soccar_xy_slab_clear(
+        ax + M_XY,
+        ay + M_XY,
+        ax + ay + M_XY_DIAG,
+        ax + 2.0 * ay + M_XY_BEVEL,
+        2.0 * ax + ay + M_XY_BEVEL,
+        min_z,
+        max_z,
+    )
 }
 
-/// Returns `true` when the entire AABB `[min, max]` (which already includes the car hitbox/wheel pad) stays
-/// strictly inside the Soccar interior with zero plane or triangle-mesh contacts.
+/// Returns `true` when the entire AABB `[min, max]` (which already includes the car hitbox/wheel
+/// or ball sweep pad) stays strictly inside the Soccar interior (`>= 2.505 UU` clear of all 8,020
+/// `.cmf` triangles and strictly inside all static planes).
 #[inline]
 #[must_use]
 pub(crate) fn aabb_in_free_air_interior(min: Vec3A, max: Vec3A) -> bool {
+    if !min.is_finite()
+        || !max.is_finite()
+        || !(min.x <= max.x && min.y <= max.y && min.z <= max.z)
+        || min.z <= 0.0
+        || max.z >= 2044.0
+    {
+        return false;
+    }
     let ax = min.x.abs().max(max.x.abs());
     let ay = min.y.abs().max(max.y.abs());
-    if min.z <= 0.0 || max.z >= 2044.0 || ay >= 4336.0 || ax >= 4096.0 {
-        return false;
-    }
-    if ax >= 2426.0 && ay >= 3326.0 {
-        return false;
-    }
-    if ax >= 3472.0 && max.z >= 1424.0 {
-        return false;
-    }
-    if ax >= 3713.0 && min.z <= 355.0 {
-        return false;
-    }
-    true
+    soccar_xy_slab_clear(ax, ay, ax + ay, ax + 2.0 * ay, 2.0 * ax + ay, min.z, max.z)
+}
+
+#[inline]
+fn ball_stays_in_free_air(bp: Vec3A, b_disp: f32) -> bool {
+    let r = Vec3A::splat(b_disp + 110.0);
+    aabb_in_free_air_interior(bp - r, bp + r)
 }
 
 /// Sound directional AABB `[min, max]` of the car's center plus hitbox/wheel margin (`115 UU`) over `steps`
@@ -1619,11 +1798,7 @@ pub(crate) fn ball_can_touch_tight(
     let ball_spd = bv.length().min(6000.0);
     let b_disp = (ball_spd * dt + 0.5 * 650.0 * dt * dt).min(6000.0 * dt);
     // Check whether the ball cannot bounce off any wall, floor, ceiling, or corner during `dt`.
-    let ball_free = bp.z - b_disp > 110.0
-        && bp.z + b_disp < 2044.0 - 110.0
-        && bp.x.abs() + b_disp < 3470.0 - 110.0
-        && bp.y.abs() + b_disp < 4330.0 - 110.0
-        && !(bp.x.abs() + b_disp >= 2420.0 - 110.0 && bp.y.abs() + b_disp >= 3320.0 - 110.0);
+    let ball_free = ball_stays_in_free_air(bp, b_disp);
 
     // Ball radius (92.75) + drag/quantization pad. (Car margin 120 UU is already inside `c_min..c_max`.)
     const BALL_PAD: f32 = 115.0;
@@ -1738,11 +1913,7 @@ impl BallClearance {
         let dt = steps as f32 * TICK_TIME;
         let spd = bv.length().min(6000.0);
         let b_disp = (spd * dt + 0.5 * 650.0 * dt * dt).min(6000.0 * dt);
-        let ball_free = bp.z - b_disp > 110.0
-            && bp.z + b_disp < 2044.0 - 110.0
-            && bp.x.abs() + b_disp < 3470.0 - 110.0
-            && bp.y.abs() + b_disp < 4330.0 - 110.0
-            && !(bp.x.abs() + b_disp >= 2420.0 - 110.0 && bp.y.abs() + b_disp >= 3320.0 - 110.0);
+        let ball_free = ball_stays_in_free_air(bp, b_disp);
         if ball_free {
             Self::Parabolic { bp, bv, spd }
         } else {
@@ -2134,5 +2305,383 @@ mod tests {
             (resumed_started.state.phys.ang_vel.y - arena.get_car_state(0).phys.ang_vel.y).abs()
                 > 0.5
         );
+    }
+
+    #[test]
+    fn free_air_expanded_soccar_interior_is_bit_exact_to_rocketsim() {
+        let meshes =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../collision_meshes");
+        let alt_meshes = std::path::Path::new(r"C:\stainless2\collision_meshes");
+        let mesh_dir = if meshes.join("soccar").is_dir() {
+            meshes
+        } else if alt_meshes.join("soccar").is_dir() {
+            alt_meshes.to_path_buf()
+        } else {
+            eprintln!("skipping fast_air expanded soccar test: local meshes missing");
+            return;
+        };
+        crate::Meshes::load(&mesh_dir).expect("meshes");
+
+        let hitboxes = [
+            Hitbox::Octane,
+            Hitbox::Dominus,
+            Hitbox::Plank,
+            Hitbox::Breakout,
+            Hitbox::Hybrid,
+            Hitbox::Merc,
+            Hitbox::Psyclops,
+        ];
+        // Newly unlocked boundary positions across all 6 Z-slabs and goal pockets.
+        let accept_pts: &[(f32, f32, f32)] = &[
+            (3700.0, 0.0, 80.0),
+            (1500.0, 4820.0, 80.0),
+            (3200.0, 4300.0, 80.0),
+            (3600.0, 3550.0, 80.0),
+            (655.0, 5240.0, 80.0),
+            (835.0, 4858.0, 80.0),
+            (685.0, 5665.0, 250.0),
+            (685.0, 5665.0, 420.0),
+            (3960.0, 0.0, 260.0),
+            (1500.0, 5005.0, 260.0),
+            (3400.0, 4475.0, 260.0),
+            (3980.0, 0.0, 800.0),
+            (1500.0, 5005.0, 800.0),
+            (3400.0, 4500.0, 800.0),
+            (3900.0, 3730.0, 800.0),
+            (3965.0, 0.0, 1520.0),
+            (1500.0, 4990.0, 1520.0),
+            (3400.0, 4480.0, 1520.0),
+            (3870.0, 0.0, 1740.0),
+            (1500.0, 4895.0, 1740.0),
+            (3200.0, 4545.0, 1740.0),
+            (3485.0, 0.0, 1950.0),
+            (1500.0, 4510.0, 1950.0),
+            (3100.0, 4065.0, 1950.0),
+            (3450.0, 3500.0, 1950.0),
+        ];
+        let reject_pts: &[(f32, f32, f32)] = &[
+            (3710.0, 0.0, 80.0),
+            (1500.0, 4830.0, 80.0),
+            (3400.0, 4200.0, 80.0),
+            (670.0, 5240.0, 80.0),
+            (3988.0, 0.0, 800.0),
+            (1500.0, 5012.0, 800.0),
+            (3500.0, 4500.0, 800.0),
+            (0.0, 5675.0, 250.0),
+            (3495.0, 0.0, 1950.0),
+            (1500.0, 4520.0, 1950.0),
+            (3300.0, 3950.0, 1950.0),
+        ];
+
+        // Oversized custom body and invalid/non-finite AABBs must be rejected.
+        let giant = CarBodyConfig::OCTANE.with_hitbox_size(Vec3A::splat(250.0));
+        assert!(!in_free_air_oriented(
+            Vec3A::new(0.0, 0.0, 800.0),
+            Mat3A::IDENTITY,
+            &giant
+        ));
+        assert!(!aabb_in_free_air_interior(
+            Vec3A::new(0.0, 0.0, 500.0),
+            Vec3A::new(100.0, 100.0, 400.0)
+        ));
+        assert!(!aabb_in_free_air_interior(Vec3A::NAN, Vec3A::splat(500.0)));
+        // Expanded `aabb_in_free_air_interior` accepts mid-air back/corner, goal air, and cross-slab `S0..S5`.
+        assert!(aabb_in_free_air_interior(
+            Vec3A::new(-2800.0, -4900.0, 400.0),
+            Vec3A::new(2800.0, 4900.0, 1400.0)
+        ));
+        assert!(aabb_in_free_air_interior(
+            Vec3A::new(3000.0, 4200.0, 400.0),
+            Vec3A::new(3350.0, 4550.0, 1400.0)
+        ));
+        assert!(aabb_in_free_air_interior(
+            Vec3A::new(2800.0, 3800.0, 100.0),
+            Vec3A::new(3000.0, 4000.0, 1950.0)
+        ));
+        assert!(!aabb_in_free_air_interior(
+            Vec3A::new(3000.0, 4000.0, 100.0),
+            Vec3A::new(3500.0, 4000.0, 1950.0)
+        ));
+        assert!(aabb_in_free_air_interior(
+            Vec3A::new(-700.0, 5000.0, 100.0),
+            Vec3A::new(700.0, 5700.0, 480.0)
+        ));
+        assert!(!aabb_in_free_air_interior(
+            Vec3A::new(-700.0, 5000.0, 100.0),
+            Vec3A::new(700.0, 5700.0, 620.0)
+        ));
+        assert!(ball_stays_in_free_air(
+            Vec3A::new(0.0, 4500.0, 800.0),
+            100.0
+        ));
+        assert!(ball_stays_in_free_air(
+            Vec3A::new(3100.0, 4200.0, 800.0),
+            100.0
+        ));
+        assert!(!ball_stays_in_free_air(
+            Vec3A::new(0.0, 5050.0, 800.0),
+            100.0
+        ));
+
+        let mut rng = Lcg(0xa17c_0ffe_9876_5432);
+        let mut checked_ticks = 0usize;
+
+        for (h_idx, &hb) in hitboxes.iter().enumerate() {
+            let body_cfg = hb.config();
+            for &(x, y, z) in accept_pts {
+                for sx in [-1.0f32, 1.0] {
+                    for sy in [-1.0f32, 1.0] {
+                        let p = Vec3A::new(sx * x, sy * y, z);
+                        assert!(
+                            in_free_air_oriented(p, Mat3A::IDENTITY, &body_cfg),
+                            "{hb:?} should accept upright {p:?}"
+                        );
+                    }
+                }
+            }
+            for &(x, y, z) in reject_pts {
+                assert!(
+                    !in_free_air_oriented(Vec3A::new(x, y, z), Mat3A::IDENTITY, &body_cfg),
+                    "{hb:?} must reject upright ({x}, {y}, {z})"
+                );
+            }
+
+            let mut cfg = ArenaConfig::new(GameMode::Soccar);
+            cfg.mem_weight_mode = ArenaMemWeightMode::Light;
+            cfg.mutators.demo_mode = rocketsim::DemoMode::Disabled;
+            cfg.mutators.boost_pads_enabled = false;
+            cfg.custom_boost_pads = Some(vec![BoostPadConfig {
+                pos: Vec3A::new(0.0, 0.0, -10_000.0),
+                is_big: false,
+            }]);
+            let mut arena = Arena::new_with_config(cfg);
+            arena.add_car(Team::Blue, body_cfg);
+            let mut b = BallState::default();
+            b.phys.pos = Vec3A::new(5200.0, 5600.0, 1800.0);
+            arena.set_ball_state(b);
+            arena.sleep_ball();
+
+            for (p_idx, &(bx, by, bz)) in accept_pts.iter().enumerate() {
+                let sx = if (h_idx + p_idx) % 2 == 0 { 1.0 } else { -1.0 };
+                let sy = if (h_idx + p_idx / 2) % 2 == 0 {
+                    1.0
+                } else {
+                    -1.0
+                };
+                let pos = Vec3A::new(bx * sx, by * sy, bz);
+
+                // Test both upright and an arbitrary 3D orientation (when vertically clear).
+                let rand_q = Quat::from_xyzw(
+                    rng.f32(-1.0, 1.0),
+                    rng.f32(-1.0, 1.0),
+                    rng.f32(-1.0, 1.0),
+                    rng.f32(-1.0, 1.0),
+                )
+                .normalize();
+                for (o_idx, rot) in [Mat3A::IDENTITY, Mat3A::from_quat(rand_q)]
+                    .into_iter()
+                    .enumerate()
+                {
+                    if !in_free_air_oriented(pos, rot, &body_cfg) {
+                        continue;
+                    }
+                    let mut st = CarState::DEFAULT;
+                    st.set_contact_flags(false, [false; 4]);
+                    st.phys.pos = pos;
+                    st.phys.rot_mat = rot;
+                    st.phys.vel = Vec3A::new(
+                        -sx * rng.f32(50.0, 400.0),
+                        -sy * rng.f32(50.0, 400.0),
+                        if bz > 1800.0 {
+                            -200.0
+                        } else if bz < 200.0 {
+                            200.0
+                        } else {
+                            rng.f32(-150.0, 150.0)
+                        },
+                    );
+                    st.phys.ang_vel =
+                        Vec3A::new(rng.f32(-4.0, 4.0), rng.f32(-4.0, 4.0), rng.f32(-4.0, 4.0));
+                    st.boost = 50.0;
+                    st.has_jumped = true;
+                    st.air_time = 0.25;
+                    st.air_time_since_jump = 0.2;
+
+                    arena.clear_persistent_manifolds();
+                    arena.reset_car_transient_contacts(0);
+                    arena.seed_car_state(0, st);
+                    arena.refresh_car_sticky_gate(0);
+                    let mut fast = FreeAirCar::new(st, body_cfg);
+
+                    for tick in 0..8 {
+                        let ctrl = CarControls {
+                            throttle: rng.f32(-1.0, 1.0),
+                            steer: rng.f32(-1.0, 1.0),
+                            pitch: rng.f32(-1.0, 1.0),
+                            yaw: rng.f32(-1.0, 1.0),
+                            roll: rng.f32(-1.0, 1.0),
+                            jump: tick == 3,
+                            boost: tick % 2 == 0,
+                            handbrake: false,
+                        };
+                        let case = (h_idx * 100 + p_idx) * 2 + o_idx;
+                        fast.step_tick(ctrl);
+                        if !in_free_air_oriented(
+                            fast.state.phys.pos,
+                            fast.state.phys.rot_mat,
+                            &body_cfg,
+                        ) {
+                            break;
+                        }
+                        arena.set_car_controls(0, ctrl);
+                        arena.step_tick();
+                        let rs = arena.get_car_state(0);
+                        assert!(
+                            !rs.is_on_ground()
+                                && rs.wheels_with_contact().iter().all(Option::is_none)
+                                && rs.world_contact_normal().is_none(),
+                            "unexpected contact case={case} tick={tick} pos={:?}",
+                            rs.phys.pos
+                        );
+                        assert_car_bit_exact(&fast.state, rs, case, tick);
+                        checked_ticks += 1;
+                    }
+                }
+            }
+        }
+        assert!(
+            checked_ticks > 1_000,
+            "too few expanded free-air ticks verified: {checked_ticks}"
+        );
+    }
+
+    #[test]
+    fn in_free_air_oriented_and_aabb_reject_invalid_configs_and_bounds() {
+        let center = Vec3A::new(0.0, 0.0, 800.0);
+        for (idx, cfg) in STOCK_CAR_CONFIGS.iter().enumerate() {
+            assert!(
+                in_free_air_oriented(center, Mat3A::IDENTITY, cfg),
+                "stock preset {idx} should pass in_free_air_oriented"
+            );
+        }
+
+        let base = CarBodyConfig::OCTANE;
+        let sz = base.hitbox_size();
+        let off = base.hitbox_pos_offset();
+        let fw = base.front_wheels();
+        let bw = base.back_wheels();
+
+        let bad_configs = [
+            base.with_hitbox_size(Vec3A::NAN),
+            base.with_hitbox_size(Vec3A::new(f32::NAN, sz.y, sz.z)),
+            base.with_hitbox_size(Vec3A::new(sz.x, f32::NAN, sz.z)),
+            base.with_hitbox_size(Vec3A::new(sz.x, sz.y, f32::NAN)),
+            base.with_hitbox_size(Vec3A::new(f32::INFINITY, sz.y, sz.z)),
+            base.with_hitbox_size(Vec3A::new(-1.0, sz.y, sz.z)),
+            base.with_hitbox_size(Vec3A::new(sz.x, -1.0, sz.z)),
+            base.with_hitbox_size(Vec3A::new(sz.x, sz.y, -1.0)),
+            base.with_hitbox_pos_offset(Vec3A::new(150.0, 0.0, 20.0))
+                .with_hitbox_size(Vec3A::new(-300.0, sz.y, sz.z)),
+            base.with_hitbox_pos_offset(Vec3A::new(f32::NAN, off.y, off.z)),
+            base.with_hitbox_pos_offset(Vec3A::new(off.x, f32::INFINITY, off.z)),
+            base.with_front_wheels(rocketsim::WheelPairConfig {
+                wheel_radius: f32::NAN,
+                ..fw
+            }),
+            base.with_back_wheels(rocketsim::WheelPairConfig {
+                wheel_radius: f32::NAN,
+                ..bw
+            }),
+            base.with_front_wheels(rocketsim::WheelPairConfig {
+                wheel_radius: -1.0,
+                ..fw
+            }),
+            base.with_front_wheels(rocketsim::WheelPairConfig {
+                suspension_rest_length: f32::NAN,
+                ..fw
+            }),
+            base.with_back_wheels(rocketsim::WheelPairConfig {
+                suspension_rest_length: f32::NAN,
+                ..bw
+            }),
+            base.with_back_wheels(rocketsim::WheelPairConfig {
+                suspension_rest_length: -1.0,
+                ..bw
+            }),
+            base.with_front_wheels(rocketsim::WheelPairConfig {
+                suspension_rest_length: f32::MAX,
+                wheel_radius: f32::MAX,
+                ..fw
+            }),
+            base.with_front_wheels(rocketsim::WheelPairConfig {
+                connection_point_offset: Vec3A::new(
+                    f32::NAN,
+                    fw.connection_point_offset.y,
+                    fw.connection_point_offset.z,
+                ),
+                ..fw
+            }),
+            base.with_back_wheels(rocketsim::WheelPairConfig {
+                connection_point_offset: Vec3A::new(
+                    bw.connection_point_offset.x,
+                    bw.connection_point_offset.y,
+                    f32::NAN,
+                ),
+                ..bw
+            }),
+            base.with_back_wheels(rocketsim::WheelPairConfig {
+                connection_point_offset: Vec3A::new(
+                    bw.connection_point_offset.x,
+                    f32::INFINITY,
+                    bw.connection_point_offset.z,
+                ),
+                ..bw
+            }),
+        ];
+        for (idx, cfg) in bad_configs.iter().enumerate() {
+            assert!(
+                !in_free_air_oriented(center, Mat3A::IDENTITY, cfg),
+                "bad config {idx} must be rejected"
+            );
+        }
+
+        // Non-finite positions and rotation columns must be rejected.
+        for bad_pos in [
+            Vec3A::new(f32::NAN, 0.0, 800.0),
+            Vec3A::new(0.0, f32::INFINITY, 800.0),
+            Vec3A::new(0.0, 0.0, f32::NEG_INFINITY),
+        ] {
+            assert!(!in_free_air_oriented(bad_pos, Mat3A::IDENTITY, &base));
+        }
+        for bad_rot in [
+            Mat3A::from_cols(Vec3A::new(f32::NAN, 0.0, 0.0), Vec3A::Y, Vec3A::Z),
+            Mat3A::from_cols(Vec3A::X, Vec3A::new(0.0, f32::INFINITY, 0.0), Vec3A::Z),
+            Mat3A::from_cols(Vec3A::X, Vec3A::Y, Vec3A::new(0.0, 0.0, f32::NAN)),
+        ] {
+            assert!(!in_free_air_oriented(center, bad_rot, &base));
+        }
+
+        // Inverted X/Y/Z and non-finite AABB bounds must be rejected.
+        assert!(aabb_in_free_air_interior(center, center));
+        assert!(!aabb_in_free_air_interior(
+            Vec3A::new(100.0, 0.0, 400.0),
+            Vec3A::new(0.0, 100.0, 500.0),
+        ));
+        assert!(!aabb_in_free_air_interior(
+            Vec3A::new(0.0, 100.0, 400.0),
+            Vec3A::new(100.0, 0.0, 500.0),
+        ));
+        assert!(!aabb_in_free_air_interior(
+            Vec3A::new(0.0, 0.0, 500.0),
+            Vec3A::new(100.0, 100.0, 400.0),
+        ));
+        assert!(!aabb_in_free_air_interior(
+            Vec3A::new(f32::NAN, 0.0, 400.0),
+            Vec3A::new(100.0, 100.0, 500.0),
+        ));
+        assert!(!aabb_in_free_air_interior(
+            Vec3A::new(0.0, 0.0, 400.0),
+            Vec3A::new(100.0, f32::INFINITY, 500.0),
+        ));
     }
 }
