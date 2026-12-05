@@ -218,6 +218,7 @@ pub(crate) fn infer_with_bridges(
     let mut ball_runs = chain_runs(
         &timeline,
         &ball_packets,
+        1.0,
         |a, b| {
             // The implied interval is a displacement along the mean velocity: exact for constant
             // acceleration and biased only at second order in the turn angle, so smooth motion (rolling and
@@ -321,6 +322,7 @@ pub(crate) fn infer_with_bridges(
         let runs = chain_runs(
             &timeline,
             packets,
+            0.75,
             |a, b| {
                 let (na, nb) = (norm(a.vel), norm(b.vel));
                 bridge_ok(a.frame, b.frame)
@@ -563,5 +565,16 @@ mod tests {
             let expected = (ft.round() as i64 - st) as u32;
             assert_eq!(ticks.ball[i], Some(expected), "frame {i}");
         }
+    }
+
+    /// The early-arrival jitter margin keeps chains intact, but the run's exposed `lo..=hi` range must stay
+    /// near the minimum window violation so downstream placement cannot shift the run into clamped ticks.
+    #[test]
+    fn run_bounds_exclude_high_violation_jitter_starts() {
+        let ticks = infer(&ball_replay(), true, Withheld::default());
+        assert_eq!(ticks.ball_runs.len(), 1);
+        let run = &ticks.ball_runs[0];
+        assert_eq!(run.lo, run.start);
+        assert_eq!(run.hi, run.start);
     }
 }

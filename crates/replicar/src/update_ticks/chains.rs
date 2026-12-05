@@ -54,14 +54,14 @@ impl<'a> Timeline<'a> {
     }
 
     /// The integer bounds on a run's start from one update at cumulative interval `k`: the update is no later
-    /// than its frame (`round(real_tick(f))`) and no earlier than the previous frame minus a half-tick of
-    /// arrival jitter (`ceil(real_tick(f - 1) - 1.0)`), so sub-tick frame-timestamp rounding and slight packet
-    /// delay do not shatter exact physics chains or pin runs late.
-    fn bounds(&self, frame: usize, k: i64) -> (i64, i64) {
+    /// than its frame (`round(real_tick(f))`) and no earlier than the previous frame minus `early_jitter` ticks
+    /// (`ceil(real_tick(f - 1) - early_jitter)`), so sub-tick frame-timestamp rounding and slight packet delay
+    /// do not shatter physics chains or pin runs late.
+    fn bounds(&self, frame: usize, k: i64, early_jitter: f64) -> (i64, i64) {
         let earliest = if frame == 0 {
-            (self.real_tick(0) - self.window(0) - 1.0).ceil() as i64
+            (self.real_tick(0) - self.window(0) - early_jitter).ceil() as i64
         } else {
-            (self.real_tick(frame - 1) - 1.0).ceil() as i64
+            (self.real_tick(frame - 1) - early_jitter).ceil() as i64
         };
         let latest = (self.real_tick(frame) + 0.5).floor() as i64;
         (earliest - k, latest - k)
@@ -93,6 +93,7 @@ fn implied_interval_ticks(a: &ChainPacket, b: &ChainPacket) -> Option<f32> {
 pub(super) fn chain_runs(
     timeline: &Timeline,
     packets: &[ChainPacket],
+    early_jitter: f64,
     valid: impl Fn(&ChainPacket, &ChainPacket) -> bool,
     mut fallback: impl FnMut(&ChainPacket, &ChainPacket, i64, i64) -> Option<i64>,
 ) -> Vec<RawRun> {
@@ -116,10 +117,22 @@ pub(super) fn chain_runs(
             .filter(|&&(_, v)| v <= best + 1e-9)
             .map(|&(s, _)| s)
             .collect();
+        // Restrict the exposed feasible range `lo..=hi` to starts near the minimum window violation so
+        // downstream run placement (`place_ball_runs`, `align_contacts`) cannot shift a whole run into the
+        // early-arrival jitter margin and clamp its updates.
+        let tight_lo = scores
+            .iter()
+            .find(|&&(_, v)| v <= best + 0.25)
+            .map_or(tied[0], |&(s, _)| s);
+        let tight_hi = scores
+            .iter()
+            .rev()
+            .find(|&&(_, v)| v <= best + 0.25)
+            .map_or(*tied.last().unwrap(), |&(s, _)| s);
         runs.push(RawRun {
             entries: run.to_vec(),
-            lo,
-            hi,
+            lo: tight_lo,
+            hi: tight_hi,
             start: tied[tied.len() / 2],
         });
     };
@@ -148,19 +161,19 @@ pub(super) fn chain_runs(
             continue;
         };
         if run.is_empty() {
-            (lo, hi) = timeline.bounds(a.frame, 0);
+            (lo, hi) = timeline.bounds(a.frame, 0, early_jitter);
             run.push((a.frame, 0));
         }
         let k_next = run.last().map_or(0, |entry| entry.1) + interval;
-        let (l, h) = timeline.bounds(b.frame, k_next);
+        let (l, h) = timeline.bounds(b.frame, k_next, early_jitter);
         let (new_lo, new_hi) = (lo.max(l), hi.min(h));
         if new_lo <= new_hi {
             run.push((b.frame, k_next));
             (lo, hi) = (new_lo, new_hi);
         } else {
             finish(&run, lo, hi, &mut runs);
-            let (la, ha) = timeline.bounds(a.frame, 0);
-            let (lb, hb) = timeline.bounds(b.frame, interval);
+            let (la, ha) = timeline.bounds(a.frame, 0, early_jitter);
+            let (lb, hb) = timeline.bounds(b.frame, interval, early_jitter);
             let (start_lo, start_hi) = (la.max(lb), ha.min(hb));
             if start_lo <= start_hi {
                 run = vec![(a.frame, 0), (b.frame, interval)];

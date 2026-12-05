@@ -15,7 +15,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use glam::{Mat3A, Vec3A};
 use replicar_format::FrameIndex;
 use rocketsim::{
-    Arena, ArenaConfig, ArenaMemWeightMode, BallState, CarControls, CarState, GameMode,
+    Arena, ArenaConfig, ArenaMemWeightMode, BallState, BoostPadConfig, CarControls, CarState,
+    GameMode,
 };
 
 use crate::annotate::{Annotator, ball_intervals};
@@ -45,6 +46,9 @@ const SOFT_MAX_VEL: f32 = 60.0;
 const SOFT_MIN_GAIN: f32 = 80.0;
 /// Never shift a run so an entry lands more than this many ticks past its frame's real time.
 const MIN_SOFT_REAL_LAG: f64 = -0.85;
+/// Other non-demoed cars within this distance (UU) of the ball at `fa` or `fb` are included in a
+/// multi-car scratch arena so kickoffs and 50/50 challenges reproduce the combined ball impulse.
+const NEAR_CAR_RADIUS: f32 = 550.0;
 
 /// What the alignment did.
 #[derive(Debug, Default, Clone, PartialEq, Eq, serde::Serialize)]
@@ -122,6 +126,152 @@ struct BoundaryStats {
 fn clamp_before(tick_f: i64, prev_tick: Option<i64>, server_tick: i64) -> u32 {
     let gap = prev_tick.map_or(i64::MAX, |prev| (tick_f - prev).max(0));
     (tick_f - server_tick).clamp(0, gap) as u32
+}
+
+/// True when the unshifted evaluation (`shift == 0` / `(0, 0)`) is already within `TIE` of zero cost.
+/// Since every candidate cost is non-negative (`vel_err + POS_WEIGHT * pos_err >= 0`), this guarantees
+/// `0 <= best_cost <= s0_zero_cost <= unshifted_cost <= TIE`, hence `s0_zero_cost <= best_cost + TIE`
+/// (`chosen == 0`), `best_vel <= unshifted_cost <= MAX_RESIDUAL`, and `gain == 0.0 < SOFT_MIN_GAIN`,
+/// so no other shift can change the vote.
+fn can_early_exit_unshifted(unshifted_cost: f32) -> bool {
+    unshifted_cost.is_finite() && unshifted_cost <= TIE
+}
+
+/// Selects `(chosen, best_vel, gain)` for the primary car from `(s0, cost, vel_err, total_abs_shift)`
+/// residuals, comparing `best_cost` against the best `s0 == 0` cost so another car's shift `s1` is
+/// never attributed to `s0`.
+fn select_contact_shift(residuals: &[(i64, f32, f32, i64)]) -> Option<(i64, f32, f32)> {
+    if !residuals.iter().any(|r| r.3 == 0) {
+        return None;
+    }
+    let s0_zero_cost = residuals
+        .iter()
+        .filter(|r| r.0 == 0)
+        .map(|r| r.1)
+        .min_by(f32::total_cmp)?;
+    let &(_, best_cost, best_vel, _) = residuals.iter().min_by(|a, b| a.1.total_cmp(&b.1))?;
+    // Only a shift that reproduces the ball's velocity is believed.
+    if best_vel > MAX_RESIDUAL {
+        return None;
+    }
+    let chosen = if s0_zero_cost <= best_cost + TIE {
+        0
+    } else if s0_zero_cost - best_cost >= MIN_IMPROVEMENT {
+        residuals
+            .iter()
+            .filter(|r| r.1 <= best_cost + TIE)
+            .min_by(|a, b| {
+                a.3.cmp(&b.3)
+                    .then(a.0.abs().cmp(&b.0.abs()))
+                    .then(a.1.total_cmp(&b.1))
+            })
+            .map_or(0, |r| r.0)
+    } else {
+        // Ambiguous: slightly favors a non-zero shift without meeting MIN_IMPROVEMENT; abstain rather
+        // than diluting strong votes with a synthetic 0.
+        return None;
+    };
+    let gain = if chosen == 0 {
+        0.0
+    } else {
+        s0_zero_cost - best_cost
+    };
+    Some((chosen, best_vel, gain))
+}
+
+/// Light arena config with boost pads disabled (`align_contacts` never seeds pad cooldowns or scores
+/// boost, so disabling pads avoids 34 pad checks per tick and prevents cross-contact pad cooldown
+/// leakage across cached arenas).
+fn make_light_arena_config(mode: GameMode) -> ArenaConfig {
+    let mut cfg = ArenaConfig::new(mode);
+    cfg.mem_weight_mode = ArenaMemWeightMode::Balanced;
+    cfg.mutators.boost_pads_enabled = false;
+    if !matches!(mode, GameMode::TheVoid) {
+        cfg.custom_boost_pads = Some(vec![BoostPadConfig {
+            pos: Vec3A::new(0.0, 0.0, -10_000.0),
+            is_big: false,
+        }]);
+    }
+    cfg
+}
+
+fn make_light_soccar() -> ArenaConfig {
+    make_light_arena_config(GameMode::Soccar)
+}
+
+/// Creates a scratch arena warmed up by `EXTRA_HIT_WARMUP_TICKS` before adding cars so rebasing
+/// active `last_extra_hit_tick` ages (`<= 24` ticks) never underflows tick 0 on the first shift.
+/// Each entry pairs a car's hitbox with whether it shares the primary car's team (`true` => Blue,
+/// `false` => Orange) so `DemoMode::Normal` preserves teammate demo immunity.
+fn make_warmed_arena(mode: GameMode, cars: &[(Hitbox, bool)]) -> Arena {
+    let mut arena = Arena::new_with_config(make_light_arena_config(mode));
+    for _ in 0..crate::restore::EXTRA_HIT_WARMUP_TICKS {
+        arena.step_tick();
+    }
+    for &(hitbox, same_team) in cars {
+        let team = if same_team {
+            rocketsim::Team::Blue
+        } else {
+            rocketsim::Team::Orange
+        };
+        arena.add_car(team, hitbox.config());
+    }
+    arena
+}
+
+fn cached_multi_arena<'a>(
+    cache: &'a mut HashMap<Vec<(Hitbox, bool)>, Arena>,
+    key: &[(Hitbox, bool)],
+    mode: GameMode,
+) -> &'a mut Arena {
+    cache
+        .entry(key.to_vec())
+        .or_insert_with(|| make_warmed_arena(mode, key))
+}
+
+fn rebased_extra_hit_tick(
+    exported_hit: Option<u64>,
+    source_tick: u64,
+    arena_tick: u64,
+) -> Option<u64> {
+    exported_hit.and_then(|lt| arena_tick.checked_sub(source_tick.checked_sub(lt)?))
+}
+
+/// Remaps `cs.bump_cooldown_victim` from global player index to the local index in `local_players`
+/// (`[player, others[0].player, ...]`). When the victim is absent from the scratch arena, clears both
+/// victim and timer so `timer > 0` with `None` does not block bumps against every car.
+fn remap_bump_cooldown(cs: &mut CarState, local_players: &[usize]) {
+    let Some(global_victim) = cs.bump_cooldown_victim else {
+        return;
+    };
+    if let Some(local_victim) = local_players.iter().position(|&p| p == global_victim) {
+        cs.bump_cooldown_victim = Some(local_victim);
+    } else {
+        cs.bump_cooldown_victim = None;
+        cs.bump_cooldown_timer = 0.0;
+    }
+}
+
+fn ensure_ball_prefix(
+    ball_arena: &mut Arena,
+    ball_prefix: &mut Vec<BallState>,
+    ball_a: Update,
+    tick_a: i64,
+    target_tick: i64,
+) {
+    if target_tick < tick_a {
+        return;
+    }
+    let need = (target_tick - tick_a) as usize + 1;
+    if ball_prefix.is_empty() {
+        ball_arena.clear_persistent_manifolds();
+        ball_arena.set_ball_state(ball_a.ball());
+        ball_prefix.push(*ball_arena.get_ball_state());
+    }
+    while ball_prefix.len() < need {
+        ball_arena.step_tick();
+        ball_prefix.push(*ball_arena.get_ball_state());
+    }
 }
 
 fn run_boundary_stats(
@@ -281,18 +431,14 @@ pub fn align_contacts(
         }
     };
     let before_at = |f: usize, server_tick: i64| {
-        clamp_before(timeline(f), f.checked_sub(1).map(&timeline), server_tick)
-    };
-    let make_light_soccar = || {
-        let mut cfg = ArenaConfig::new(GameMode::Soccar);
-        cfg.mem_weight_mode = ArenaMemWeightMode::Balanced;
-        cfg
+        clamp_before(timeline(f), f.checked_sub(1).map(timeline), server_tick)
     };
     let mut ball_arena = Arena::new_with_config(make_light_soccar());
-    // One scratch arena, its car rebuilt when the hitbox changes; its tick count carries over.
-    let mut arena = Arena::new_with_config(make_light_soccar());
-    arena.add_car(rocketsim::Team::Blue, Hitbox::Octane.config());
-    let mut arena_hitbox = Hitbox::Octane;
+    // Replay-scoped warmed scratch arenas keyed by hitbox and relative-team signature so each
+    // configuration is built once and `tick_count` starts at `EXTRA_HIT_WARMUP_TICKS` (no tick-0
+    // underflow on first shift).
+    let mut single_arenas: HashMap<Hitbox, Arena> = HashMap::new();
+    let mut multi_arenas: HashMap<Vec<(Hitbox, bool)>, Arena> = HashMap::new();
 
     struct ContactVote {
         car_run: Option<usize>,
@@ -304,7 +450,23 @@ pub fn align_contacts(
         best_vel: f32,
         gain: f32,
     }
+    struct OtherCar {
+        player: usize,
+        hitbox: Hitbox,
+        same_team: bool,
+        car_tick: i64,
+        source_tick: u64,
+        exported_last_extra_hit_tick: Option<u64>,
+        car_state: CarState,
+        fallback_controls: CarControls,
+    }
     let mut contact_votes: Vec<ContactVote> = Vec::new();
+    let mut others: Vec<OtherCar> = Vec::new();
+    let mut multi_key: Vec<(Hitbox, bool)> = Vec::new();
+    let mut local_players: Vec<usize> = Vec::new();
+    // (shift, combined_cost, vel_err, total_abs_shift)
+    let mut residuals: Vec<(i64, f32, f32, i64)> = Vec::new();
+    let mut ball_prefix: Vec<BallState> = Vec::new();
 
     for contact in &contacts {
         let Contact {
@@ -385,18 +547,10 @@ pub fn align_contacts(
         if tick_b <= tick_a || tick_b - tick_a > 40 {
             continue;
         }
-        if sim_player.hitbox != arena_hitbox {
-            arena = Arena::new_with_config(make_light_soccar());
-            arena.add_car(rocketsim::Team::Blue, sim_player.hitbox.config());
-            arena_hitbox = sim_player.hitbox;
-        }
         if exported.is_demoed {
             continue;
         }
         let mut car_state = exported;
-        car_state.last_extra_hit_tick = car_state
-            .last_extra_hit_tick
-            .and_then(|t| arena.tick_count().checked_sub(source_tick.checked_sub(t)?));
         car_state.phys.pos = car_update.pos;
         car_state.phys.vel = car_update.vel;
         car_state.phys.rot_mat = car_update.rot;
@@ -412,82 +566,355 @@ pub fn align_contacts(
                 .is_some_and(|v| v.value % 2 == 1),
             ..CarControls::default()
         };
-        let player_controls = tick_controls.get(player);
-        let player_controls_oob = tick_controls_oob.get(player);
+        let lookup_ctl = |p: usize, key: i64, fallback: CarControls| -> CarControls {
+            if let Some(i) = usize::try_from(key + CTL_BASE)
+                .ok()
+                .filter(|&i| i < ctl_slots)
+            {
+                tick_controls.get(p).and_then(|v| v[i]).unwrap_or(fallback)
+            } else {
+                tick_controls_oob
+                    .get(p)
+                    .and_then(|m| m.get(&key).copied())
+                    .unwrap_or(fallback)
+            }
+        };
+        // Collect any other non-demoed cars near the ball during [fa, fb] for multi-car contacts.
+        others.clear();
+        for (q, other_sim) in simulation.players.iter().enumerate() {
+            if q == player {
+                continue;
+            }
+            let near_fa = states
+                .get(fa)
+                .and_then(|(_, cars)| cars.get(q))
+                .is_some_and(|c| {
+                    !c.is_demoed && (c.phys.pos - ball_a.pos).length() < NEAR_CAR_RADIUS
+                });
+            let near_fb = states
+                .get(fb)
+                .and_then(|(_, cars)| cars.get(q))
+                .is_some_and(|c| {
+                    !c.is_demoed && (c.phys.pos - ball_b.pos).length() < NEAR_CAR_RADIUS
+                });
+            if !near_fa && !near_fb {
+                continue;
+            }
+            let Some(other_life) = frames[fb]
+                .current_cars()
+                .into_iter()
+                .find(|c| c.player.as_ref() == Some(&other_sim.key))
+                .map(|c| c.life)
+            else {
+                continue;
+            };
+            let other_at = |gg: usize| frames[gg].cars.iter().find(|c| c.life == other_life);
+            let mut found_q = None;
+            let mut gq = fb;
+            loop {
+                if let Some(oc) = other_at(gq)
+                    && Update::at(&oc.body, gq).is_some()
+                {
+                    let gap = (timeline(gq) - timeline(gq.saturating_sub(1))).max(0) as u32;
+                    let before = ticks
+                        .cars
+                        .get(&(other_life, FrameIndex(gq as u32)))
+                        .copied()
+                        .or(ticks.car_median.get(gq).copied().flatten())
+                        .unwrap_or(gap / 2);
+                    let tick = timeline(gq) - i64::from(before);
+                    if tick <= hit_tick + 1 && tick < tick_b {
+                        found_q = Some((gq, tick));
+                        break;
+                    }
+                }
+                if gq == 0 || timeline(fa) - timeline(gq) > LOOKBACK_TICKS {
+                    break;
+                }
+                gq -= 1;
+            }
+            let Some((gq, other_tick)) = found_q else {
+                continue;
+            };
+            if hit_tick - other_tick > MAX_LEAD_TICKS {
+                continue;
+            }
+            let oc = other_at(gq).expect("found above");
+            let oc_upd = Update::at(&oc.body, gq).expect("checked above");
+            let (other_src_tick, other_exp) = updated_tick_states
+                .get(q)
+                .and_then(|v| {
+                    let pos = v.partition_point(|e| e.0 <= other_tick);
+                    let i = pos.checked_sub(1)?;
+                    (v[i].0 == other_tick).then_some((v[i].1, v[i].2))
+                })
+                .or_else(|| {
+                    let (st, cars) = states.get(gq)?;
+                    Some((*st, *cars.get(q)?))
+                })
+                .unwrap_or_else(|| (0, CarState::default()));
+            if (other_src_tick == 0 && other_exp.phys.pos == Vec3A::ZERO) || other_exp.is_demoed {
+                continue;
+            }
+            let mut ocs = other_exp;
+            ocs.phys.pos = oc_upd.pos;
+            ocs.phys.vel = oc_upd.vel;
+            ocs.phys.rot_mat = oc_upd.rot;
+            ocs.phys.ang_vel = oc_upd.ang;
+            let oin = &oc.inputs;
+            let ofb = CarControls {
+                throttle: oin.throttle.as_ref().map_or(0.0, |v| v.value),
+                steer: oin.steer.as_ref().map_or(0.0, |v| v.value),
+                handbrake: oin.handbrake.as_ref().is_some_and(|v| v.value),
+                boost: oin
+                    .boost_active_raw
+                    .as_ref()
+                    .is_some_and(|v| v.value % 2 == 1),
+                ..CarControls::default()
+            };
+            others.push(OtherCar {
+                player: q,
+                hitbox: other_sim.hitbox,
+                same_team: other_sim.team == sim_player.team,
+                car_tick: other_tick,
+                source_tick: other_src_tick,
+                exported_last_extra_hit_tick: other_exp.last_extra_hit_tick,
+                car_state: ocs,
+                fallback_controls: ofb,
+            });
+        }
         // Where the ball waits while the car runs alone: out of reach (a car on the ceiling would touch it
         // at the centre).
         let mut parked = BallState::default();
         parked.phys.pos = Vec3A::new(0.0, 0.0, 1800.0);
-        if (car_state.phys.pos - parked.phys.pos).length() < 600.0 {
+        if (car_state.phys.pos - parked.phys.pos).length() < 600.0
+            || others
+                .iter()
+                .any(|o| (o.car_state.phys.pos - parked.phys.pos).length() < 600.0)
+        {
             parked.phys.pos = Vec3A::new(3000.0, 4000.0, 300.0);
         }
-        // (shift, combined_cost, vel_err)
-        let mut residuals: Vec<(i64, f32, f32)> = Vec::new();
-        for shift in SHIFTS {
-            let tick_c = car_tick + shift;
-            if tick_c >= tick_b {
+        residuals.clear();
+        if !others.is_empty() {
+            multi_key.clear();
+            multi_key.push((sim_player.hitbox, true));
+            multi_key.extend(others.iter().map(|o| (o.hitbox, o.same_team)));
+            local_players.clear();
+            local_players.push(player);
+            local_players.extend(others.iter().map(|o| o.player));
+            let ma = cached_multi_arena(&mut multi_arenas, &multi_key, GameMode::Soccar);
+            // Place waiting cars in the opposite Y half from play so the `250 * (k + 1)` X-spread
+            // stays inside the arena and well clear of the ball and `NEAR_CAR_RADIUS` cars.
+            let sy = if ball_a.pos.y + ball_b.pos.y < 0.0 {
+                1.0
+            } else {
+                -1.0
+            };
+            let mut parked_car = CarState::default();
+            parked_car.phys.pos = Vec3A::new(3200.0 * sy, 4200.0 * sy, 1600.0);
+            let eval_multi = |ma: &mut Arena, s0: i64, s1: i64| -> Option<(f32, f32)> {
+                let tick_c = car_tick + s0;
+                if tick_c >= tick_b {
+                    return None;
+                }
+                let mut t_start = tick_a.min(tick_c);
+                for (k, o) in others.iter().enumerate() {
+                    let ot = o.car_tick + if k == 0 { s1 } else { 0 };
+                    if ot >= tick_b {
+                        return None;
+                    }
+                    t_start = t_start.min(ot);
+                }
+                if tick_b - t_start > 64 {
+                    return None;
+                }
+                ma.clear_persistent_manifolds();
+                for ci in 0..=others.len() {
+                    ma.reset_car_transient_contacts(ci);
+                }
+                if t_start < tick_a {
+                    ma.set_ball_state(parked);
+                }
+                if t_start < tick_c {
+                    ma.seed_car_state(0, parked_car);
+                }
+                for (k, o) in others.iter().enumerate() {
+                    let ot = o.car_tick + if k == 0 { s1 } else { 0 };
+                    if t_start < ot {
+                        let mut pc = parked_car;
+                        let dir = if pc.phys.pos.x > 0.0 { -1.0 } else { 1.0 };
+                        pc.phys.pos.x += 250.0 * (k as f32 + 1.0) * dir;
+                        ma.seed_car_state(k + 1, pc);
+                    }
+                }
+                for t in t_start..tick_b {
+                    if t == tick_a {
+                        ma.set_ball_state(ball_a.ball());
+                    }
+                    if t == tick_c {
+                        let mut cs = car_state;
+                        cs.last_extra_hit_tick = rebased_extra_hit_tick(
+                            exported.last_extra_hit_tick,
+                            source_tick,
+                            ma.tick_count(),
+                        );
+                        remap_bump_cooldown(&mut cs, &local_players);
+                        ma.seed_car_state(0, cs);
+                        ma.refresh_car_sticky_gate(0);
+                    }
+                    for (k, o) in others.iter().enumerate() {
+                        let ot = o.car_tick + if k == 0 { s1 } else { 0 };
+                        if t == ot {
+                            let mut ocs = o.car_state;
+                            ocs.last_extra_hit_tick = rebased_extra_hit_tick(
+                                o.exported_last_extra_hit_tick,
+                                o.source_tick,
+                                ma.tick_count(),
+                            );
+                            remap_bump_cooldown(&mut ocs, &local_players);
+                            ma.seed_car_state(k + 1, ocs);
+                            ma.refresh_car_sticky_gate(k + 1);
+                        }
+                    }
+                    ma.set_car_controls(
+                        0,
+                        if t >= tick_c {
+                            lookup_ctl(player, t - s0, fallback_controls)
+                        } else {
+                            CarControls::default()
+                        },
+                    );
+                    for (k, o) in others.iter().enumerate() {
+                        let os = if k == 0 { s1 } else { 0 };
+                        let ot = o.car_tick + os;
+                        ma.set_car_controls(
+                            k + 1,
+                            if t >= ot {
+                                lookup_ctl(o.player, t - os, o.fallback_controls)
+                            } else {
+                                CarControls::default()
+                            },
+                        );
+                    }
+                    ma.step_tick();
+                }
+                let end_ball = ma.get_ball_state();
+                let vel_err = (end_ball.phys.vel - ball_b.vel).length();
+                let pos_err = (end_ball.phys.pos - ball_b.pos).length();
+                let cost = vel_err + POS_WEIGHT * pos_err;
+                (vel_err.is_finite() && cost.is_finite()).then_some((cost, vel_err))
+            };
+            let Some((unshifted_cost, unshifted_vel)) = eval_multi(ma, 0, 0) else {
+                continue;
+            };
+            if can_early_exit_unshifted(unshifted_cost) {
+                residuals.push((0, unshifted_cost, unshifted_vel, 0));
+            } else if others.len() == 1 {
+                for s0 in -2..=2 {
+                    for s1 in -2..=2 {
+                        if s0 == 0 && s1 == 0 {
+                            residuals.push((0, unshifted_cost, unshifted_vel, 0));
+                        } else if let Some((cost, vel_err)) = eval_multi(ma, s0, s1) {
+                            residuals.push((s0, cost, vel_err, s0.abs() + s1.abs()));
+                        }
+                    }
+                }
+            } else {
+                for s0 in SHIFTS {
+                    if s0 == 0 {
+                        residuals.push((0, unshifted_cost, unshifted_vel, 0));
+                    } else if let Some((cost, vel_err)) = eval_multi(ma, s0, 0) {
+                        residuals.push((s0, cost, vel_err, s0.abs()));
+                    }
+                }
+            }
+        } else {
+            if car_tick >= tick_b {
                 continue;
             }
-            let ctl_at = |t: i64| -> CarControls {
-                let key = t - shift;
-                if let Some(i) = usize::try_from(key + CTL_BASE)
-                    .ok()
-                    .filter(|&i| i < ctl_slots)
-                {
-                    player_controls
-                        .and_then(|v| v[i])
-                        .unwrap_or(fallback_controls)
-                } else {
-                    player_controls_oob
-                        .and_then(|m| m.get(&key).copied())
-                        .unwrap_or(fallback_controls)
-                }
+            let arena = single_arenas.entry(sim_player.hitbox).or_insert_with(|| {
+                make_warmed_arena(GameMode::Soccar, &[(sim_player.hitbox, true)])
+            });
+            let eval_single =
+                |arena: &mut Arena, ball_prefix: &[BallState], shift: i64| -> Option<(f32, f32)> {
+                    let tick_c = car_tick + shift;
+                    if tick_c >= tick_b {
+                        return None;
+                    }
+                    let ctl_at = |t: i64| -> CarControls {
+                        lookup_ctl(player, t - shift, fallback_controls)
+                    };
+                    arena.clear_persistent_manifolds();
+                    arena.reset_car_transient_contacts(0);
+                    // The earlier body runs alone until the later one starts.
+                    if tick_a <= tick_c {
+                        arena.set_ball_state(ball_prefix[(tick_c - tick_a) as usize]);
+                        let mut cs = car_state;
+                        cs.last_extra_hit_tick = rebased_extra_hit_tick(
+                            exported.last_extra_hit_tick,
+                            source_tick,
+                            arena.tick_count(),
+                        );
+                        arena.seed_car_state(0, cs);
+                        arena.refresh_car_sticky_gate(0);
+                    } else {
+                        arena.set_ball_state(parked);
+                        let mut cs = car_state;
+                        cs.last_extra_hit_tick = rebased_extra_hit_tick(
+                            exported.last_extra_hit_tick,
+                            source_tick,
+                            arena.tick_count(),
+                        );
+                        arena.seed_car_state(0, cs);
+                        arena.refresh_car_sticky_gate(0);
+                        for t in tick_c..tick_a {
+                            arena.set_car_controls(0, ctl_at(t));
+                            arena.step_tick();
+                        }
+                        arena.set_ball_state(ball_a.ball());
+                    }
+                    for t in tick_a.max(tick_c)..tick_b {
+                        arena.set_car_controls(0, ctl_at(t));
+                        arena.step_tick();
+                    }
+                    let end_ball = *arena.get_ball_state();
+                    let vel_err = (end_ball.phys.vel - ball_b.vel).length();
+                    let pos_err = (end_ball.phys.pos - ball_b.pos).length();
+                    let cost = vel_err + POS_WEIGHT * pos_err;
+                    (vel_err.is_finite() && cost.is_finite()).then_some((cost, vel_err))
+                };
+            ball_prefix.clear();
+            ensure_ball_prefix(&mut ball_arena, &mut ball_prefix, ball_a, tick_a, car_tick);
+            let Some((unshifted_cost, unshifted_vel)) = eval_single(arena, &ball_prefix, 0) else {
+                continue;
             };
-            arena.clear_persistent_manifolds();
-            arena.reset_car_transient_contacts(0);
-            // The earlier body runs alone until the later one starts.
-            if tick_a <= tick_c {
-                ball_arena.set_ball_state(ball_a.ball());
-                for _ in tick_a..tick_c {
-                    ball_arena.step_tick();
-                }
-                arena.set_ball_state(*ball_arena.get_ball_state());
-                arena.seed_car_state(0, car_state);
-                arena.refresh_car_sticky_gate(0);
+            if can_early_exit_unshifted(unshifted_cost) {
+                residuals.push((0, unshifted_cost, unshifted_vel, 0));
             } else {
-                arena.set_ball_state(parked);
-                arena.seed_car_state(0, car_state);
-                arena.refresh_car_sticky_gate(0);
-                for t in tick_c..tick_a {
-                    arena.set_car_controls(0, ctl_at(t));
-                    arena.step_tick();
+                let max_tick_c = (car_tick + *SHIFTS.end()).min(tick_b - 1);
+                ensure_ball_prefix(
+                    &mut ball_arena,
+                    &mut ball_prefix,
+                    ball_a,
+                    tick_a,
+                    max_tick_c,
+                );
+                for shift in SHIFTS {
+                    if shift == 0 {
+                        residuals.push((0, unshifted_cost, unshifted_vel, 0));
+                    } else if let Some((cost, vel_err)) = eval_single(arena, &ball_prefix, shift) {
+                        residuals.push((shift, cost, vel_err, shift.abs()));
+                    }
                 }
-                arena.set_ball_state(ball_a.ball());
-            }
-            for t in tick_a.max(tick_c)..tick_b {
-                arena.set_car_controls(0, ctl_at(t));
-                arena.step_tick();
-            }
-            let end_ball = arena.get_ball_state();
-            let vel_err = (end_ball.phys.vel - ball_b.vel).length();
-            let pos_err = (end_ball.phys.pos - ball_b.pos).length();
-            let cost = vel_err + POS_WEIGHT * pos_err;
-            if vel_err.is_finite() && cost.is_finite() {
-                residuals.push((shift, cost, vel_err));
             }
         }
-        let Some(&(_, unshifted_cost, _)) = residuals.iter().find(|r| r.0 == 0) else {
+        if !residuals.iter().any(|r| r.3 == 0) {
             continue;
-        };
-        let Some(&(_, best_cost, best_vel)) = residuals.iter().min_by(|a, b| a.1.total_cmp(&b.1))
-        else {
-            continue;
-        };
+        }
         summary.fitted += 1;
-        // Only a shift that reproduces the ball's velocity is believed.
-        if best_vel > MAX_RESIDUAL {
+        let Some((chosen, best_vel, gain)) = select_contact_shift(&residuals) else {
             continue;
-        }
+        };
         let car_run = ticks.car_run_of.get(&(life, FrameIndex(g as u32))).copied();
         // Only vote on a ball run when both pre-hit and post-hit ball updates share that run (shifting it
         // preserves `tick_b - tick_a`).
@@ -498,19 +925,6 @@ pub fn align_contacts(
             (Some(ra), Some(rb)) if ra == rb => Some(ra),
             _ => None,
         };
-        let chosen = if unshifted_cost <= best_cost + TIE {
-            0
-        } else if unshifted_cost - best_cost >= MIN_IMPROVEMENT {
-            residuals
-                .iter()
-                .filter(|r| r.1 <= best_cost + TIE)
-                .min_by(|a, b| a.0.abs().cmp(&b.0.abs()).then(a.1.total_cmp(&b.1)))
-                .map_or(0, |r| r.0)
-        } else {
-            // Ambiguous: slightly favors a non-zero shift without meeting MIN_IMPROVEMENT; abstain rather
-            // than diluting strong votes with a synthetic 0.
-            continue;
-        };
         contact_votes.push(ContactVote {
             car_run,
             ball_run,
@@ -519,7 +933,7 @@ pub fn align_contacts(
             car_tick,
             shift: chosen,
             best_vel,
-            gain: unshifted_cost - best_cost,
+            gain,
         });
         if chosen != 0 {
             summary.shifted += 1;
@@ -781,5 +1195,184 @@ mod tests {
         assert_eq!(s1.oob, 3);
         assert_eq!(s1.max_over, 1);
         assert!((s1.min_rlag - (-1.0)).abs() < 1e-6);
+    }
+
+    #[test]
+    fn can_early_exit_unshifted_respects_tie_and_finiteness() {
+        assert!(can_early_exit_unshifted(0.0));
+        assert!(can_early_exit_unshifted(TIE - 0.5));
+        assert!(can_early_exit_unshifted(TIE));
+        assert!(!can_early_exit_unshifted(TIE + 0.001));
+        assert!(!can_early_exit_unshifted(MAX_RESIDUAL));
+        assert!(!can_early_exit_unshifted(f32::NAN));
+        assert!(!can_early_exit_unshifted(f32::INFINITY));
+        assert!(!can_early_exit_unshifted(f32::NEG_INFINITY));
+    }
+
+    #[test]
+    fn select_contact_shift_compares_against_best_s0_zero() {
+        // Case 1: s1 alone fixes the residual; s0 stays 0 with gain 0.0 (< SOFT_MIN_GAIN).
+        let c1 = select_contact_shift(&[(0, 300.0, 200.0, 0), (0, 5.0, 3.0, 1)]);
+        assert_eq!(c1, Some((0, 3.0, 0.0)));
+        assert!(c1.is_some_and(|(_, _, gain)| gain < SOFT_MIN_GAIN));
+
+        // Case 2: marginal gain beyond best s0 == 0 (18 - 7 = 11) < MIN_IMPROVEMENT (30).
+        let c2 =
+            select_contact_shift(&[(0, 300.0, 200.0, 0), (0, 18.0, 10.0, 1), (-1, 7.0, 4.0, 2)]);
+        assert_eq!(c2, None);
+
+        // Case 3: shifting s0 beats best s0 == 0 by 250 - 5 = 245 >= MIN_IMPROVEMENT.
+        let c3 = select_contact_shift(&[
+            (0, 300.0, 200.0, 0),
+            (0, 250.0, 150.0, 1),
+            (-1, 5.0, 3.0, 2),
+        ]);
+        assert_eq!(c3, Some((-1, 3.0, 245.0)));
+
+        // Missing unshifted (0, 0) entry and excessive velocity residual both abstain.
+        assert_eq!(select_contact_shift(&[(0, 5.0, 3.0, 1)]), None);
+        assert_eq!(
+            select_contact_shift(&[(0, 300.0, 200.0, 0), (-1, 120.0, MAX_RESIDUAL + 1.0, 1)]),
+            None
+        );
+    }
+
+    #[test]
+    fn remap_bump_cooldown_maps_present_clears_absent_and_keeps_none() {
+        let local_players = [4usize, 1, 7];
+
+        // Present victim remaps to local arena index and preserves cooldown timer.
+        let mut present = CarState::default();
+        present.bump_cooldown_victim = Some(7);
+        present.bump_cooldown_timer = 0.25;
+        remap_bump_cooldown(&mut present, &local_players);
+        assert_eq!(present.bump_cooldown_victim, Some(2));
+        assert_eq!(present.bump_cooldown_timer, 0.25);
+
+        // Primary player remaps to local index 0 when targeted by another car.
+        let mut hit_primary = CarState::default();
+        hit_primary.bump_cooldown_victim = Some(4);
+        hit_primary.bump_cooldown_timer = 0.25;
+        remap_bump_cooldown(&mut hit_primary, &local_players);
+        assert_eq!(hit_primary.bump_cooldown_victim, Some(0));
+        assert_eq!(hit_primary.bump_cooldown_timer, 0.25);
+
+        // Absent victim clears both victim and timer so timer > 0 with None does not block all cars.
+        let mut absent = CarState::default();
+        absent.bump_cooldown_victim = Some(3);
+        absent.bump_cooldown_timer = 0.25;
+        remap_bump_cooldown(&mut absent, &local_players);
+        assert_eq!(absent.bump_cooldown_victim, None);
+        assert_eq!(absent.bump_cooldown_timer, 0.0);
+
+        // Existing None is left untouched.
+        let mut none_victim = CarState::default();
+        none_victim.bump_cooldown_victim = None;
+        none_victim.bump_cooldown_timer = 0.125;
+        remap_bump_cooldown(&mut none_victim, &local_players);
+        assert_eq!(none_victim.bump_cooldown_victim, None);
+        assert_eq!(none_victim.bump_cooldown_timer, 0.125);
+    }
+
+    #[test]
+    fn warmed_cached_multi_arena_preserves_extra_hit_age() {
+        let soccar_cfg = make_light_soccar();
+        assert!(!soccar_cfg.mutators.boost_pads_enabled);
+        assert_eq!(soccar_cfg.custom_boost_pads.as_ref().map(Vec::len), Some(1));
+
+        let mut cache: HashMap<Vec<(Hitbox, bool)>, Arena> = HashMap::new();
+        let key = [
+            (Hitbox::Octane, true),
+            (Hitbox::Dominus, false),
+            (Hitbox::Octane, true),
+        ];
+        let ma = cached_multi_arena(&mut cache, &key, GameMode::TheVoid);
+        assert_eq!(ma.num_cars(), 3);
+        assert_eq!(ma.get_car_info(0).team, rocketsim::Team::Blue);
+        assert_eq!(ma.get_car_info(1).team, rocketsim::Team::Orange);
+        assert_eq!(ma.get_car_info(2).team, rocketsim::Team::Blue);
+        assert!(ma.tick_count() >= crate::restore::EXTRA_HIT_WARMUP_TICKS);
+
+        let source_tick = 1_000u64;
+        for car_idx in 0..key.len() {
+            for age in [0u64, 1, 12, 24] {
+                let now = ma.tick_count();
+                let rebased = rebased_extra_hit_tick(Some(source_tick - age), source_tick, now);
+                assert_eq!(
+                    rebased,
+                    Some(now - age),
+                    "car {car_idx} age {age} underflowed"
+                );
+                let mut cs = CarState::default();
+                cs.last_extra_hit_tick = rebased;
+                ma.seed_car_state(car_idx, cs);
+                assert_eq!(
+                    ma.get_car_state(car_idx).last_extra_hit_tick,
+                    Some(now - age)
+                );
+            }
+            assert_eq!(
+                rebased_extra_hit_tick(None, source_tick, ma.tick_count()),
+                None
+            );
+            assert_eq!(
+                rebased_extra_hit_tick(Some(source_tick + 1), source_tick, ma.tick_count()),
+                None
+            );
+        }
+
+        // Cache hit reuses the warmed arena with the same tick_count and avoids duplicate inserts.
+        let tick_before = ma.tick_count();
+        let ma_again = cached_multi_arena(&mut cache, &key, GameMode::TheVoid);
+        assert_eq!(ma_again.tick_count(), tick_before);
+        assert_eq!(cache.len(), 1);
+
+        // Same hitboxes with a different relative team layout cache separately with matching teams.
+        let alt_key = [
+            (Hitbox::Octane, true),
+            (Hitbox::Dominus, true),
+            (Hitbox::Octane, false),
+        ];
+        let ma_alt = cached_multi_arena(&mut cache, &alt_key, GameMode::TheVoid);
+        assert_eq!(ma_alt.get_car_info(0).team, rocketsim::Team::Blue);
+        assert_eq!(ma_alt.get_car_info(1).team, rocketsim::Team::Blue);
+        assert_eq!(ma_alt.get_car_info(2).team, rocketsim::Team::Orange);
+        assert_eq!(cache.len(), 2);
+    }
+
+    #[test]
+    fn ensure_ball_prefix_matches_individual_ball_arena_steps() {
+        let mut ball_arena = Arena::new_with_config(make_light_arena_config(GameMode::TheVoid));
+        let mut ref_arena = Arena::new_with_config(make_light_arena_config(GameMode::TheVoid));
+        let ball_a = Update {
+            pos: Vec3A::new(100.0, -200.0, 500.0),
+            vel: Vec3A::new(600.0, 300.0, 400.0),
+            rot: Mat3A::IDENTITY,
+            ang: Vec3A::new(1.0, -0.5, 0.25),
+        };
+        let mut prefix = Vec::new();
+        // Extend incrementally to tick_a + 3 (as on shift = 0), then extend to tick_a + 6.
+        ensure_ball_prefix(&mut ball_arena, &mut prefix, ball_a, 100, 103);
+        assert_eq!(prefix.len(), 4);
+        ensure_ball_prefix(&mut ball_arena, &mut prefix, ball_a, 100, 106);
+        assert_eq!(prefix.len(), 7);
+        for (steps, cached) in prefix.iter().enumerate() {
+            ref_arena.clear_persistent_manifolds();
+            ref_arena.set_ball_state(ball_a.ball());
+            for _ in 0..steps {
+                ref_arena.step_tick();
+            }
+            let expected = ref_arena.get_ball_state();
+            assert_eq!(
+                cached.phys.pos.to_array().map(f32::to_bits),
+                expected.phys.pos.to_array().map(f32::to_bits),
+                "pos mismatch at step {steps}"
+            );
+            assert_eq!(
+                cached.phys.vel.to_array().map(f32::to_bits),
+                expected.phys.vel.to_array().map(f32::to_bits),
+                "vel mismatch at step {steps}"
+            );
+        }
     }
 }

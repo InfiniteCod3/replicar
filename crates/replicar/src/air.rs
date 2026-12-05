@@ -559,8 +559,36 @@ const OMEGA_SCALE: f32 = 0.05;
 const PRIOR_WEIGHT: f32 = 0.05;
 // The step of the finite differences.
 const DIFFERENCE: f32 = 0.02;
-// Maximum Levenberg-Marquardt iterations.
+// Maximum Levenberg-Marquardt iterations for quantized/stepped models.
 const LM_MAX_ITERATIONS: usize = 16;
+
+/// Levenberg-Marquardt tuning parameters.
+#[derive(Clone, Copy)]
+struct LmConfig {
+    prior_weight: f32,
+    init_lambda: f32,
+    max_iterations: usize,
+    active_set: bool,
+}
+
+/// Conservative LM config for quantized/stepped forward models (`solve_bvp_with`; `solve_bvp_stepped_bounded`
+/// mirrors these constants in its inline segment-cached LM loop).
+const STEPPED_LM_CONFIG: LmConfig = LmConfig {
+    prior_weight: PRIOR_WEIGHT,
+    init_lambda: 1.0,
+    max_iterations: LM_MAX_ITERATIONS,
+    active_set: false,
+};
+
+/// Smooth analytic free-flight LM config (`solve_bvp`): lower initial damping matches the rotation-mode
+/// curvature of `fly_locked`, active-set clamping prevents bound-projected steps from corrupting coupled
+/// segments, and a slightly stronger prior weight keeps underdetermined multi-segment controls smooth.
+const FREE_LM_CONFIG: LmConfig = LmConfig {
+    prior_weight: 0.10,
+    init_lambda: 1e-2,
+    max_iterations: 32,
+    active_set: true,
+};
 
 /// A finite-difference step that stays inside `[lo, hi]` so control clamping never zeroes the derivative,
 /// preferring `prefer_sign`'s half-space when interior (needed for one-sided flip cancel near 0).
@@ -605,10 +633,10 @@ fn residual_of(rot: Mat3A, omega: Vec3A, rot_end: Mat3A, omega_end: Vec3A) -> [f
 /// carry a car from its start rotation and angular velocity to its end ones, under the analytic air model
 /// (`fly`). Returns the controls and the remaining end error (radians of rotation, rad/s of angular velocity).
 ///
-/// The same fit as `solve_bvp_with` with `fly` as the forward model, faster: a control of segment j cannot change
+/// Faster segment-cached variant using `fly_locked` and `FREE_LM_CONFIG`: a control of segment j cannot change
 /// the flight before segment j, so its finite difference flies from the state at segment j's start, kept from
-/// the unperturbed flight. `fly` is a pure function stepped segment by segment, so the result is the same to
-/// the bit.
+/// the unperturbed flight. `fly_locked` is a pure function stepped segment by segment, so the finite-difference
+/// residuals match full rollouts to the bit while using `FREE_LM_CONFIG`'s lower damping and active-set clamping.
 #[must_use]
 pub fn solve_bvp(
     rot_start: Mat3A,
@@ -678,7 +706,7 @@ pub fn solve_bvp(
             })
             .collect()
     };
-    levenberg_marquardt(&mut residual, &mut jacobian, prior, None)
+    levenberg_marquardt(&mut residual, &mut jacobian, prior, None, FREE_LM_CONFIG)
 }
 
 /// `solve_bvp` with the forward model as a function of the segments (RocketSim itself for a flipping car): a
@@ -710,7 +738,7 @@ pub fn solve_bvp_with(
             })
             .collect()
     };
-    levenberg_marquardt(&mut residual, &mut jacobian, prior, None)
+    levenberg_marquardt(&mut residual, &mut jacobian, prior, None, STEPPED_LM_CONFIG)
 }
 
 /// `solve_bvp_with` for a segment-stepped forward model with copyable state `S`: caches the state at each
@@ -878,15 +906,17 @@ fn levenberg_marquardt(
     jacobian_at: &mut Jacobian<'_>,
     prior: &[AirControls],
     bounds: Option<&[(f32, f32)]>,
+    cfg: LmConfig,
 ) -> (Vec<AirControls>, f32, f32) {
     let u0 = to_vec(prior);
     let dim = u0.len();
+    let w2 = cfg.prior_weight * cfg.prior_weight;
     let cost_of = |u: &[f32], r: &[f32; 6]| -> f32 {
         let prior_cost: f32 = u.iter().zip(&u0).map(|(a, b)| (a - b) * (a - b)).sum();
-        r.iter().map(|x| x * x).sum::<f32>() + PRIOR_WEIGHT * PRIOR_WEIGHT * prior_cost
+        r.iter().map(|x| x * x).sum::<f32>() + w2 * prior_cost
     };
     let mut u = u0.clone();
-    let mut lambda = 1.0f32;
+    let mut lambda = cfg.init_lambda;
     let mut r = residual(&u);
     let mut current = cost_of(&u, &r);
     if !current.is_finite() {
@@ -897,7 +927,7 @@ fn levenberg_marquardt(
     let mut a = vec![0.0f32; dim * dim];
     let mut g = vec![0.0f32; dim];
     let mut candidate = vec![0.0f32; dim];
-    for _ in 0..LM_MAX_ITERATIONS {
+    for _ in 0..cfg.max_iterations {
         if jacobian.is_none() {
             jacobian = Some(jacobian_at(&u, &r));
         }
@@ -908,9 +938,21 @@ fn levenberg_marquardt(
             for q in 0..dim {
                 a[row + q] = (0..6).map(|i| jac[p][i] * jac[q][i]).sum();
             }
-            a[row + p] += PRIOR_WEIGHT * PRIOR_WEIGHT + lambda;
-            g[p] = -((0..6).map(|i| jac[p][i] * r[i]).sum::<f32>()
-                + PRIOR_WEIGHT * PRIOR_WEIGHT * (u[p] - u0[p]));
+            a[row + p] += w2 + lambda;
+            g[p] = -((0..6).map(|i| jac[p][i] * r[i]).sum::<f32>() + w2 * (u[p] - u0[p]));
+        }
+        if cfg.active_set {
+            for p in 0..dim {
+                let (lo, hi) = bounds.map_or((-1.0, 1.0), |b| b[p]);
+                if (u[p] <= lo + 1e-6 && g[p] < 0.0) || (u[p] >= hi - 1e-6 && g[p] > 0.0) {
+                    for q in 0..dim {
+                        a[p * dim + q] = 0.0;
+                        a[q * dim + p] = 0.0;
+                    }
+                    a[p * dim + p] = 1.0;
+                    g[p] = 0.0;
+                }
+            }
         }
         if !solve_linear_flat(&mut a, &mut g, dim) || !g.iter().all(|d| d.is_finite()) {
             break;
@@ -928,7 +970,7 @@ fn levenberg_marquardt(
             jacobian = None;
             current = candidate_cost;
             lambda = (lambda * 0.3).max(1e-4);
-            if improvement < 1e-4 {
+            if improvement < 1e-4 && (!cfg.active_set || lambda <= 1.0) {
                 break;
             }
         } else {

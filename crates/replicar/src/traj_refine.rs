@@ -99,6 +99,8 @@ pub(crate) const MIN_REL_GAIN: f32 = 0.02;
 pub(crate) const PARETO_BOOST_STRICT: f32 = 1e-4;
 /// Minimum improvement required to accept a discrete `boost`/`handbrake` switch move.
 pub(crate) const DISC_MIN_GAIN: f32 = 0.18;
+/// Minimum improvement required to invent a handbrake pulse when no nearby handbrake is observed.
+pub(crate) const DISC_HB_INVENT_MIN_GAIN: f32 = 0.45;
 /// Pre-touch post-contact ball residual scales (`2 UU` pos / `20 UU/s` vel = 1 unit, capped by Huber).
 pub(crate) const BALL_RES_POS: f32 = 0.50;
 pub(crate) const BALL_RES_VEL: f32 = 0.05;
@@ -702,12 +704,14 @@ pub(crate) fn probe_has_zero_physics_effect(
     true
 }
 
-/// Per-tick fast-stepper snapshots recorded during a rollout so Stage 2 LM preview FD columns
-/// (`pr.lo > 0`) can skip the unchanged prefix bit-exactly without losing hidden RocketSim 0.4.0
-/// state (`flip_clock_started`, `boost_amount`, Bullet-meter rounding, or wheel/jump timers).
+/// Per-tick fast-stepper snapshots recorded during a rollout so Stage 1 discrete candidates and
+/// Stage 2 LM preview FD columns (`from_step > 0`) can skip the unchanged prefix bit-exactly
+/// without losing hidden RocketSim 0.4.0 state (`flip_clock_started`, `boost_amount`,
+/// Bullet-meter rounding, or wheel/jump timers).
 struct FastRollSnaps {
     air: Vec<FreeAirCar>,
     plane: Vec<FastPlaneCar>,
+    pads_checked: bool,
 }
 
 impl FastRollSnaps {
@@ -715,13 +719,26 @@ impl FastRollSnaps {
         Self {
             air: Vec::with_capacity(cap),
             plane: Vec::with_capacity(cap),
+            pads_checked: false,
         }
     }
 
     fn clear(&mut self) {
         self.air.clear();
         self.plane.clear();
+        self.pads_checked = false;
     }
+}
+
+/// Outcome of a prefix-skipping fast-stepper rollout with an optional interval-0 guard.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PrefixRoll {
+    /// Rollout completed through `tape.len()` bit-exact to a full rollout.
+    Completed,
+    /// Prefix and `[from_step..l0)` stayed bit-exact, and `check_l0` rejected the candidate at `l0`.
+    AbortedAtGuard,
+    /// Fast stepper could not cover the rollout (bounds, pad sweep, ball clearance, or domain exit).
+    Fallback,
 }
 
 /// Cached arena snapshot for a window anchor `a` to avoid repeated `restore::car_state` (`serde_json`) and `Arena::clone`.
@@ -1008,10 +1025,14 @@ impl TrajArena {
                     }
                 }
                 if ok {
+                    if let Some(fs) = fast_snaps {
+                        fs.pads_checked = need_pads;
+                    }
                     return (snap.ball, true, true);
                 }
                 if let Some(fs) = fast_snaps.as_deref_mut() {
                     fs.air.clear();
+                    fs.pads_checked = false;
                 }
             }
         }
@@ -1063,10 +1084,14 @@ impl TrajArena {
                     }
                 }
                 if ok {
+                    if let Some(fs) = fast_snaps {
+                        fs.pads_checked = need_pads;
+                    }
                     return (snap.ball, false, true);
                 }
                 if let Some(fs) = fast_snaps {
                     fs.plane.clear();
+                    fs.pads_checked = false;
                 }
             }
         }
@@ -1225,35 +1250,44 @@ impl TrajArena {
         }
     }
 
-    /// Prefix-skipping pure-Rust `FreeAirCar` rollout for Stage 2 LM FD columns whose parameter starts at
-    /// `from_step > 0`, reusing the already-verified free-air snapshot `air_snaps[from_step - 1]` and
-    /// prefix `cur_rolled[..from_step]`.
-    /// Returns `true` if the perturbed suffix also stayed strictly in free air (bit-exact to full rollout).
-    fn try_roll_free_air_from(
+    /// Prefix-skipping pure-Rust `FreeAirCar` rollout for `from_step > 0`, reusing the already-verified
+    /// free-air snapshot `snaps.air[from_step - 1]` and prefix `cur_rolled[..from_step]`, with an
+    /// optional interval-0 guard `check_l0` evaluated right after tick `l0` (`step + 1 == l0 < steps`).
+    #[allow(clippy::too_many_arguments)]
+    fn try_roll_free_air_from_guarded<F>(
         &self,
         snap: &FrameSnap,
         cur_rolled: &[CarState],
-        air_snaps: &[FreeAirCar],
+        snaps: &FastRollSnaps,
         tape: &[Controls],
         from_step: usize,
         car_out: &mut Vec<CarState>,
-    ) -> bool {
+        guard_l0: Option<usize>,
+        mut check_l0: F,
+    ) -> PrefixRoll
+    where
+        F: FnMut(&[CarState]) -> bool,
+    {
         let steps = tape.len();
         if from_step == 0
+            || from_step > steps
             || from_step > cur_rolled.len()
-            || from_step > air_snaps.len()
+            || from_step > snaps.air.len()
             || steps > cur_rolled.len()
         {
-            return false;
+            return PrefixRoll::Fallback;
         }
-        let mut fast = air_snaps[from_step - 1];
         let (can_boost, can_jump) = tape_action_flags(tape);
-        let ball_clr = BallClearance::new(&snap.car, &snap.ball, steps, can_boost, can_jump);
-        if !ball_clr.is_clear_at(fast.state.phys.pos, from_step) {
-            return false;
-        }
         let need_pads =
             snap.use_pads && (can_boost || snap.car.is_boosting || snap.car.boost < 100.0);
+        if need_pads && !snaps.pads_checked {
+            return PrefixRoll::Fallback;
+        }
+        let mut fast = snaps.air[from_step - 1];
+        let ball_clr = BallClearance::new(&snap.car, &snap.ball, steps, can_boost, can_jump);
+        if !ball_clr.is_clear_at(fast.state.phys.pos, from_step) {
+            return PrefixRoll::Fallback;
+        }
         let mut prev_pad_frame = if need_pads {
             let prev_start = if from_step == 1 {
                 snap.car.phys.pos
@@ -1268,6 +1302,13 @@ impl TrajArena {
         car_out.clear();
         car_out.reserve(steps);
         car_out.extend_from_slice(&cur_rolled[..from_step]);
+        let l0_stop = guard_l0.filter(|&l0| l0 > 0 && l0 < steps);
+        if let Some(l0) = l0_stop
+            && l0 <= from_step
+            && !check_l0(&car_out[..l0])
+        {
+            return PrefixRoll::AbortedAtGuard;
+        }
         for (off, c) in tape[from_step..].iter().enumerate() {
             let prev_p = fast.state.phys.pos;
             fast.step_tick(restore::controls(c));
@@ -1283,40 +1324,79 @@ impl TrajArena {
                 || pad_hit
                 || !ball_clr.is_clear_at(p, from_step + off + 1)
             {
-                return false;
+                return PrefixRoll::Fallback;
             }
             car_out.push(fast.state);
+            if l0_stop == Some(from_step + off + 1) && !check_l0(car_out) {
+                return PrefixRoll::AbortedAtGuard;
+            }
         }
-        true
+        PrefixRoll::Completed
     }
 
-    /// Prefix-skipping pure-Rust `FastPlaneCar` rollout for Stage 2 LM FD columns with `from_step > 0`,
-    /// reusing the already-verified flat-plane snapshot `plane_snaps[from_step - 1]` and prefix `cur_rolled[..from_step]`.
-    fn try_roll_fast_plane_from(
+    /// Prefix-skipping pure-Rust `FreeAirCar` rollout for Stage 2 LM FD columns whose parameter starts at
+    /// `from_step > 0`, reusing the already-verified free-air snapshot `snaps.air[from_step - 1]` and
+    /// prefix `cur_rolled[..from_step]`.
+    /// Returns `true` if the perturbed suffix also stayed strictly in free air (bit-exact to full rollout).
+    fn try_roll_free_air_from(
         &self,
         snap: &FrameSnap,
         cur_rolled: &[CarState],
-        plane_snaps: &[FastPlaneCar],
+        snaps: &FastRollSnaps,
         tape: &[Controls],
         from_step: usize,
         car_out: &mut Vec<CarState>,
     ) -> bool {
+        self.try_roll_free_air_from_guarded(
+            snap,
+            cur_rolled,
+            snaps,
+            tape,
+            from_step,
+            car_out,
+            None,
+            |_| true,
+        ) == PrefixRoll::Completed
+    }
+
+    /// Prefix-skipping pure-Rust `FastPlaneCar` rollout for `from_step > 0`, reusing the already-verified
+    /// flat-plane snapshot `snaps.plane[from_step - 1]` and prefix `cur_rolled[..from_step]`, with an
+    /// optional interval-0 guard `check_l0` evaluated right after tick `l0` (`step + 1 == l0 < steps`).
+    #[allow(clippy::too_many_arguments)]
+    fn try_roll_fast_plane_from_guarded<F>(
+        &self,
+        snap: &FrameSnap,
+        cur_rolled: &[CarState],
+        snaps: &FastRollSnaps,
+        tape: &[Controls],
+        from_step: usize,
+        car_out: &mut Vec<CarState>,
+        guard_l0: Option<usize>,
+        mut check_l0: F,
+    ) -> PrefixRoll
+    where
+        F: FnMut(&[CarState]) -> bool,
+    {
         let steps = tape.len();
         if from_step == 0
+            || from_step > steps
             || from_step > cur_rolled.len()
-            || from_step > plane_snaps.len()
+            || from_step > snaps.plane.len()
             || steps > cur_rolled.len()
         {
-            return false;
+            return PrefixRoll::Fallback;
         }
-        let mut fast = plane_snaps[from_step - 1];
         let (can_boost, can_jump) = tape_action_flags(tape);
-        let ball_clr = BallClearance::new(&snap.car, &snap.ball, steps, can_boost, can_jump);
-        if !ball_clr.is_clear_at(fast.state.phys.pos, from_step) {
-            return false;
-        }
         let need_pads =
             snap.use_pads && (can_boost || snap.car.is_boosting || snap.car.boost < 100.0);
+        if need_pads && !snaps.pads_checked {
+            return PrefixRoll::Fallback;
+        }
+        let mut fast = snaps.plane[from_step - 1];
+        let ball_clr = BallClearance::new(&snap.car, &snap.ball, steps, can_boost, can_jump);
+        if !ball_clr.is_clear_at(fast.state.phys.pos, from_step) {
+            return PrefixRoll::Fallback;
+        }
         let mut prev_pad_frame = if need_pads {
             let prev_start = if from_step == 1 {
                 snap.car.phys.pos
@@ -1331,10 +1411,17 @@ impl TrajArena {
         car_out.clear();
         car_out.reserve(steps);
         car_out.extend_from_slice(&cur_rolled[..from_step]);
+        let l0_stop = guard_l0.filter(|&l0| l0 > 0 && l0 < steps);
+        if let Some(l0) = l0_stop
+            && l0 <= from_step
+            && !check_l0(&car_out[..l0])
+        {
+            return PrefixRoll::AbortedAtGuard;
+        }
         for (off, c) in tape[from_step..].iter().enumerate() {
             let prev_p = fast.state.phys.pos;
             if !fast.step_tick(&self.fast_plane_cfg, restore::controls(c)) {
-                return false;
+                return PrefixRoll::Fallback;
             }
             let p = fast.state.phys.pos;
             let pad_hit = if need_pads {
@@ -1345,11 +1432,37 @@ impl TrajArena {
                 false
             };
             if pad_hit || !ball_clr.is_clear_at(p, from_step + off + 1) {
-                return false;
+                return PrefixRoll::Fallback;
             }
             car_out.push(fast.state);
+            if l0_stop == Some(from_step + off + 1) && !check_l0(car_out) {
+                return PrefixRoll::AbortedAtGuard;
+            }
         }
-        true
+        PrefixRoll::Completed
+    }
+
+    /// Prefix-skipping pure-Rust `FastPlaneCar` rollout for Stage 2 LM FD columns with `from_step > 0`,
+    /// reusing the already-verified flat-plane snapshot `snaps.plane[from_step - 1]` and prefix `cur_rolled[..from_step]`.
+    fn try_roll_fast_plane_from(
+        &self,
+        snap: &FrameSnap,
+        cur_rolled: &[CarState],
+        snaps: &FastRollSnaps,
+        tape: &[Controls],
+        from_step: usize,
+        car_out: &mut Vec<CarState>,
+    ) -> bool {
+        self.try_roll_fast_plane_from_guarded(
+            snap,
+            cur_rolled,
+            snaps,
+            tape,
+            from_step,
+            car_out,
+            None,
+            |_| true,
+        ) == PrefixRoll::Completed
     }
 
     /// Rolls `tape` from `snap` into reusable `car_out` and optional `ball_out` buffers (recording `ball` at
@@ -2061,6 +2174,89 @@ pub(crate) fn pareto_end0_ok(
     ce.is_finite() && boost_ok && pos_ok && vel_ok && rot_ok && ang_ok && err_ok
 }
 
+/// Returns whether handbrake is active or observed in `frames` for player `p` within
+/// `[a.saturating_sub(DISC_REACH) ..= (b + DISC_REACH).min(frames.len() - 1)]` in the same segment
+/// as `frames[a]`.
+pub(crate) fn has_nearby_handbrake(frames: &[Frame], p: usize, a: usize, b: usize) -> bool {
+    let Some(anchor) = frames.get(a) else {
+        return false;
+    };
+    let seg = anchor.segment;
+    let lo = a.saturating_sub(DISC_REACH);
+    let hi = b.saturating_add(DISC_REACH).min(frames.len() - 1);
+    (lo..=hi).any(|r| {
+        frames[r].segment == seg
+            && car_at(frames, r, p)
+                .is_some_and(|c| c.controls.handbrake || c.internals.handbrake_value > 0.01)
+    })
+}
+
+/// Kinematic and replay-observation signals gating Stage 1 handbrake pulse search and Pareto slack.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct HbPulseSignals {
+    pub(crate) start_gnd: bool,
+    pub(crate) end0_gnd: bool,
+    pub(crate) hb_active: bool,
+    pub(crate) hb_near: bool,
+    pub(crate) lat_speed0: f32,
+    pub(crate) lat_vel_err: f32,
+    pub(crate) rot_err0: f32,
+    pub(crate) ang_err0: f32,
+}
+
+impl HbPulseSignals {
+    /// Whether handbrake is active in interval 0 or observed nearby in the replay.
+    #[inline]
+    pub(crate) fn has_hb_evidence(self) -> bool {
+        self.hb_active || self.hb_near
+    }
+
+    /// Whether kinematics show clear lateral slip or heading/yaw mismatch without nearby handbrake.
+    #[inline]
+    pub(crate) fn has_unobserved_slip_evidence(self) -> bool {
+        self.lat_speed0 > 180.0
+            || (self.lat_vel_err > 25.0
+                && (self.rot_err0 > 1.2_f32.to_radians() || self.ang_err0 > 0.35))
+    }
+
+    /// Cost-independent eligibility check before entering Stage 1 discrete search.
+    #[inline]
+    pub(crate) fn may_search(self) -> bool {
+        self.start_gnd
+            && self.end0_gnd
+            && (self.has_hb_evidence() || self.has_unobserved_slip_evidence())
+    }
+
+    /// Full gate (including current window cost) for attempting a Stage 1 handbrake pulse.
+    #[inline]
+    pub(crate) fn allow_pulse(self, cur_cost: f32) -> bool {
+        if !(self.start_gnd && self.end0_gnd) {
+            return false;
+        }
+        if self.has_hb_evidence() {
+            self.hb_active || cur_cost > 0.45
+        } else {
+            cur_cost > 0.85 && self.has_unobserved_slip_evidence()
+        }
+    }
+
+    /// Minimum Stage 1 gain required to accept a handbrake pulse candidate.
+    #[inline]
+    pub(crate) fn pulse_min_gain(self) -> f32 {
+        if self.has_hb_evidence() {
+            DISC_MIN_GAIN
+        } else {
+            DISC_HB_INVENT_MIN_GAIN
+        }
+    }
+
+    /// Whether Stage 1 `pareto_end0_ok` may relax valley tolerances for this discrete candidate.
+    #[inline]
+    pub(crate) fn relax_pareto_valley(self, is_boost: bool) -> bool {
+        !is_boost && self.has_hb_evidence()
+    }
+}
+
 pub(crate) fn internals_shifted(old: &Car, new_state: &CarState) -> bool {
     let o = &old.internals;
     (new_state.handbrake_val - o.handbrake_value).abs() > 1e-3
@@ -2254,6 +2450,7 @@ pub(crate) fn refine_trajectories(
     let mut cur_fast_snaps = FastRollSnaps::with_capacity(CONT_MAX_TICKS);
     let mut trial_fast_snaps = FastRollSnaps::with_capacity(CONT_MAX_TICKS);
     let mut probe_tape: Vec<Controls> = Vec::with_capacity(CONT_MAX_TICKS);
+    let mut cand_tape: Vec<Controls> = Vec::with_capacity(DISC_MAX_TICKS);
     let mut jac_buf: Vec<f32> = Vec::with_capacity(MAX_DIM * (12 * CONT_MAX_UPDATES + 18));
     let mut res_buf: Vec<f32> = Vec::with_capacity(12 * CONT_MAX_UPDATES + 18);
     let mut trial_res: Vec<f32> = Vec::with_capacity(12 * CONT_MAX_UPDATES + 18);
@@ -2324,6 +2521,7 @@ pub(crate) fn refine_trajectories(
                         && let Some(snap) = arena.snap_from_frame(frames, a, end_max, p)
                     {
                         let check_ball_max = min_ball_dist(frames, p, a, end_max) < BALL_GUARD_DIST;
+                        base_fast_snaps.clear();
                         let (_, mut base_free_air) = arena.roll_into_opt_snaps(
                             &snap,
                             &full_tape,
@@ -2391,6 +2589,39 @@ pub(crate) fn refine_trajectories(
                                 .any(|k| full_tape[k].handbrake != full_tape[k - 1].handbrake)
                                 || prev_ctrl.is_some_and(|c| c.handbrake != full_tape[0].handbrake)
                                 || target_b.controls.handbrake != full_tape[l0 - 1].handbrake;
+                            let hb_active = start_car.internals.handbrake_value > 0.01
+                                || full_tape[..l0].iter().any(|c| c.handbrake);
+                            let hb_near =
+                                !pass2 && (hb_active || has_nearby_handbrake(frames, p, a, b));
+                            let (lat_speed0, lat_vel_err, rot_err0, ang_err0) =
+                                if !pass2 && start_gnd && base_end0.is_on_ground() && !hb_near {
+                                    let lat_speed0 = Vec3A::from(start_car.body.velocity)
+                                        .dot(rot_mat(&start_car).y_axis)
+                                        .abs();
+                                    let lat_vel_err = (base_end0.phys.vel
+                                        - Vec3A::from(target_b.body.velocity))
+                                    .dot(base_end0.phys.rot_mat.y_axis)
+                                    .abs();
+                                    let rot_err0 =
+                                        rot_error_rad(base_end0.phys.rot_mat, rot_mat(&target_b));
+                                    let ang_err0 = (clamped_omega(base_end0.phys.ang_vel)
+                                        - Vec3A::from(target_b.body.angular_velocity))
+                                    .length();
+                                    (lat_speed0, lat_vel_err, rot_err0, ang_err0)
+                                } else {
+                                    (0.0, 0.0, 0.0, 0.0)
+                                };
+                            let hb_pulse = HbPulseSignals {
+                                start_gnd,
+                                end0_gnd: base_end0.is_on_ground(),
+                                hb_active,
+                                hb_near,
+                                lat_speed0,
+                                lat_vel_err,
+                                rot_err0,
+                                ang_err0,
+                            };
+                            let may_hb_pulse = hb_pulse.may_search();
                             let all_b_on = full_tape[..l0].iter().all(|c| c.boost);
                             let all_b_off = full_tape[..l0].iter().all(|c| !c.boost);
                             let expected_drain = if all_b_on {
@@ -2407,7 +2638,7 @@ pub(crate) fn refine_trajectories(
 
                             // Stage 1 (in-loop): Discrete `boost` / `handbrake` multi-interval search on `[a .. disc_end]` (Pass 0 only).
                             if !pass2
-                                && (has_boost_edge || has_hb_edge || may_feather)
+                                && (has_boost_edge || has_hb_edge || may_feather || may_hb_pulse)
                                 && ground_transitions(start_gnd, &base_rolled) == orig_tr
                             {
                                 let mut w_disc = w_valid.min(DISC_MAX_UPDATES);
@@ -2476,143 +2707,181 @@ pub(crate) fn refine_trajectories(
                                         end0: CarState,
                                         is_boost: bool,
                                     }
-                                    for _ in 0..DISC_MOVES {
+                                    for move_idx in 0..DISC_MOVES {
+                                        let use_base_prefix = move_idx == 0 && !disc_check_ball;
                                         let mut best_cand: Option<DiscCand> = None;
-                                        let mut try_cand =
-                                            |cand: Vec<Controls>, dist: usize, is_boost: bool| {
-                                                if is_boost && !all_boost_checked {
-                                                    return;
-                                                }
-                                                let (ball_end, _, completed) = arena
-                                                    .roll_into_guarded(
-                                                        &snap,
-                                                        &cand,
-                                                        disc_check_ball,
-                                                        &mut trial_buf,
-                                                        disc_check_ball
-                                                            .then_some(&mut trial_ball_buf),
-                                                        None,
-                                                        Some(l0),
-                                                        |car0, ball0| {
-                                                            (!disc_check_ball
-                                                                || ball0.is_some_and(|bs| {
-                                                                    ball_untouched_ok(
-                                                                        bs,
-                                                                        &base_ball_rolled[l0 - 1],
-                                                                    )
-                                                                }))
-                                                                && ground_transitions(
-                                                                    start_gnd, car0,
-                                                                ) == orig_tr0
-                                                                && (!strict_wall_gnd
-                                                                    || ground_seq_matches(
-                                                                        frames, p, a, car0,
-                                                                    ))
-                                                                && pareto_end0_ok(
-                                                                    &car0[l0 - 1],
-                                                                    &base_end0,
-                                                                    &target_b,
-                                                                    d_targets[0].check_boost,
-                                                                    false,
-                                                                )
-                                                        },
-                                                    );
-                                                if !completed {
-                                                    return;
-                                                }
-                                                if disc_check_ball {
-                                                    if !ball_untouched_ok(
-                                                        &trial_ball_buf[l0 - 1],
-                                                        &base_ball_rolled[l0 - 1],
-                                                    ) {
-                                                        return;
-                                                    }
-                                                    if disc_has_touch {
-                                                        let base_e = ball_body_error(
-                                                            &base_ball_rolled[disc_len - 1],
-                                                            &frames[disc_end].state.ball.body,
-                                                        );
-                                                        let cand_e = ball_body_error(
-                                                            &ball_end,
-                                                            &frames[disc_end].state.ball.body,
-                                                        );
-                                                        if !cand_e.is_finite()
-                                                            || cand_e > base_e + 0.05
-                                                        {
-                                                            return;
-                                                        }
-                                                    } else if !ball_untouched_ok(
-                                                        &ball_end,
-                                                        &base_ball_rolled[disc_len - 1],
-                                                    ) {
-                                                        return;
-                                                    }
-                                                }
-                                                if ground_transitions(start_gnd, &trial_buf[..l0])
-                                                    != orig_tr0
-                                                {
-                                                    return;
-                                                }
-                                                if strict_wall_gnd
-                                                    && !ground_seq_matches(
-                                                        frames,
-                                                        p,
-                                                        a,
-                                                        &trial_buf[..l0],
+                                        let mut try_cand = |cand: &[Controls],
+                                                            dist: usize,
+                                                            is_boost: bool,
+                                                            min_gain: f32,
+                                                            first_diff: usize| {
+                                            if is_boost && !all_boost_checked {
+                                                return;
+                                            }
+                                            let relax_valley =
+                                                hb_pulse.relax_pareto_valley(is_boost);
+                                            let l0_car_ok = |car0: &[CarState]| {
+                                                ground_transitions(start_gnd, car0) == orig_tr0
+                                                    && (!strict_wall_gnd
+                                                        || ground_seq_matches(
+                                                            frames, p, a, car0,
+                                                        ))
+                                                    && pareto_end0_ok(
+                                                        &car0[l0 - 1],
+                                                        &base_end0,
+                                                        &target_b,
+                                                        d_targets[0].check_boost,
+                                                        relax_valley,
                                                     )
+                                            };
+                                            let prefix_res = if use_base_prefix && first_diff > 0 {
+                                                debug_assert_eq!(
+                                                    &cand[..first_diff],
+                                                    &cur_tape[..first_diff]
+                                                );
+                                                if base_free_air
+                                                    && base_fast_snaps.air.len() >= disc_len
                                                 {
-                                                    return;
+                                                    arena.try_roll_free_air_from_guarded(
+                                                        &snap,
+                                                        &base_rolled,
+                                                        &base_fast_snaps,
+                                                        cand,
+                                                        first_diff,
+                                                        &mut trial_buf,
+                                                        Some(l0),
+                                                        l0_car_ok,
+                                                    )
+                                                } else if !base_free_air
+                                                    && base_fast_snaps.plane.len() >= disc_len
+                                                {
+                                                    arena.try_roll_fast_plane_from_guarded(
+                                                        &snap,
+                                                        &base_rolled,
+                                                        &base_fast_snaps,
+                                                        cand,
+                                                        first_diff,
+                                                        &mut trial_buf,
+                                                        Some(l0),
+                                                        l0_car_ok,
+                                                    )
+                                                } else {
+                                                    PrefixRoll::Fallback
                                                 }
-                                                let cand_end0 = trial_buf[l0 - 1];
-                                                if !pareto_end0_ok(
-                                                    &cand_end0,
-                                                    &base_end0,
-                                                    &target_b,
-                                                    d_targets[0].check_boost,
-                                                    false,
+                                            } else {
+                                                PrefixRoll::Fallback
+                                            };
+                                            let ball_end = match prefix_res {
+                                                PrefixRoll::AbortedAtGuard => return,
+                                                PrefixRoll::Completed => snap.ball,
+                                                PrefixRoll::Fallback => {
+                                                    let (be, _, completed) = arena
+                                                        .roll_into_guarded(
+                                                            &snap,
+                                                            cand,
+                                                            disc_check_ball,
+                                                            &mut trial_buf,
+                                                            disc_check_ball
+                                                                .then_some(&mut trial_ball_buf),
+                                                            None,
+                                                            Some(l0),
+                                                            |car0, ball0| {
+                                                                (!disc_check_ball
+                                                                    || ball0.is_some_and(|bs| {
+                                                                        ball_untouched_ok(
+                                                                            bs,
+                                                                            &base_ball_rolled
+                                                                                [l0 - 1],
+                                                                        )
+                                                                    }))
+                                                                    && l0_car_ok(car0)
+                                                            },
+                                                        );
+                                                    if !completed {
+                                                        return;
+                                                    }
+                                                    be
+                                                }
+                                            };
+                                            if disc_check_ball {
+                                                if !ball_untouched_ok(
+                                                    &trial_ball_buf[l0 - 1],
+                                                    &base_ball_rolled[l0 - 1],
                                                 ) {
                                                     return;
                                                 }
-                                                // Guard against unmonitored boost-latch spillover past `disc_end`.
-                                                if is_boost {
-                                                    let cand_last = &trial_buf[disc_len - 1];
-                                                    let base_last = &base_rolled[disc_len - 1];
-                                                    if cand_last.is_boosting
-                                                        && !base_last.is_boosting
+                                                if disc_has_touch {
+                                                    let base_e = ball_body_error(
+                                                        &base_ball_rolled[disc_len - 1],
+                                                        &frames[disc_end].state.ball.body,
+                                                    );
+                                                    let cand_e = ball_body_error(
+                                                        &ball_end,
+                                                        &frames[disc_end].state.ball.body,
+                                                    );
+                                                    if !cand_e.is_finite()
+                                                        || cand_e > base_e + 0.05
                                                     {
                                                         return;
                                                     }
-                                                }
-                                                let Some((cost, b_sum)) = eval_window_disc(
-                                                    &trial_buf,
-                                                    &d_targets,
-                                                    start_gnd,
-                                                    disc_orig_tr,
-                                                ) else {
-                                                    return;
-                                                };
-                                                if is_boost
-                                                    && b_sum > base_boost_sum + PARETO_BOOST_STRICT
-                                                {
+                                                } else if !ball_untouched_ok(
+                                                    &ball_end,
+                                                    &base_ball_rolled[disc_len - 1],
+                                                ) {
                                                     return;
                                                 }
-                                                let gain = cur_cost - (cost + 0.02 * dist as f32);
-                                                if gain > DISC_MIN_GAIN
-                                                    && best_cand
-                                                        .as_ref()
-                                                        .is_none_or(|b| gain > b.gain)
-                                                {
+                                            }
+                                            if !l0_car_ok(&trial_buf[..l0]) {
+                                                return;
+                                            }
+                                            let cand_end0 = trial_buf[l0 - 1];
+                                            // Guard against unmonitored boost-latch spillover past `disc_end`.
+                                            if is_boost {
+                                                let cand_last = &trial_buf[disc_len - 1];
+                                                let base_last = &base_rolled[disc_len - 1];
+                                                if cand_last.is_boosting && !base_last.is_boosting {
+                                                    return;
+                                                }
+                                            }
+                                            let Some((cost, b_sum)) = eval_window_disc(
+                                                &trial_buf,
+                                                &d_targets,
+                                                start_gnd,
+                                                disc_orig_tr,
+                                            ) else {
+                                                return;
+                                            };
+                                            if is_boost
+                                                && b_sum > base_boost_sum + PARETO_BOOST_STRICT
+                                            {
+                                                return;
+                                            }
+                                            let gain = cur_cost - (cost + 0.02 * dist as f32);
+                                            if gain > min_gain
+                                                && best_cand
+                                                    .as_ref()
+                                                    .is_none_or(|b| gain > b.gain)
+                                            {
+                                                if let Some(best) = best_cand.as_mut() {
+                                                    best.gain = gain;
+                                                    best.cost = cost;
+                                                    best.tape.clear();
+                                                    best.tape.extend_from_slice(cand);
+                                                    best.end0 = cand_end0;
+                                                    best.is_boost = is_boost;
+                                                } else {
                                                     best_cand = Some(DiscCand {
                                                         gain,
                                                         cost,
-                                                        tape: cand,
+                                                        tape: cand.to_vec(),
                                                         end0: cand_end0,
                                                         is_boost,
                                                     });
                                                 }
-                                            };
+                                            }
+                                        };
 
-                                        if has_boost_edge {
+                                        if all_boost_checked && has_boost_edge {
                                             for at in 1..l0 {
                                                 if cur_tape[at].boost == cur_tape[at - 1].boost {
                                                     continue;
@@ -2623,41 +2892,67 @@ pub(crate) fn refine_trajectories(
                                                     if to == at {
                                                         continue;
                                                     }
-                                                    let mut tried = cur_tape.clone();
+                                                    cand_tape.clear();
+                                                    cand_tape.extend_from_slice(&cur_tape);
                                                     let (rows, val) = if to > at {
                                                         (at..to, cur_tape[at - 1].boost)
                                                     } else {
                                                         (to..at, cur_tape[at].boost)
                                                     };
+                                                    let first_diff = rows.start;
                                                     for row in rows {
-                                                        tried[row].boost = val;
+                                                        cand_tape[row].boost = val;
                                                     }
-                                                    try_cand(tried, to.abs_diff(at), true);
+                                                    try_cand(
+                                                        &cand_tape,
+                                                        to.abs_diff(at),
+                                                        true,
+                                                        DISC_MIN_GAIN,
+                                                        first_diff,
+                                                    );
                                                 }
                                             }
                                             if let Some(prev_c) = prev_ctrl
                                                 && prev_c.boost != cur_tape[0].boost
                                             {
                                                 for to in 1..=DISC_REACH.min(l0) {
-                                                    let mut tried = cur_tape.clone();
+                                                    cand_tape.clear();
+                                                    cand_tape.extend_from_slice(&cur_tape);
                                                     for row in 0..to {
-                                                        tried[row].boost = prev_c.boost;
+                                                        cand_tape[row].boost = prev_c.boost;
                                                     }
-                                                    try_cand(tried, to, true);
+                                                    try_cand(
+                                                        &cand_tape,
+                                                        to,
+                                                        true,
+                                                        DISC_MIN_GAIN,
+                                                        0,
+                                                    );
                                                 }
                                             }
                                             if target_b.controls.boost != cur_tape[l0 - 1].boost {
                                                 for to in l0.saturating_sub(DISC_REACH)..l0 {
-                                                    let mut tried = cur_tape.clone();
+                                                    cand_tape.clear();
+                                                    cand_tape.extend_from_slice(&cur_tape);
                                                     for row in to..l0 {
-                                                        tried[row].boost = target_b.controls.boost;
+                                                        cand_tape[row].boost =
+                                                            target_b.controls.boost;
                                                     }
-                                                    try_cand(tried, l0 - to, true);
+                                                    try_cand(
+                                                        &cand_tape,
+                                                        l0 - to,
+                                                        true,
+                                                        DISC_MIN_GAIN,
+                                                        to,
+                                                    );
                                                 }
                                             }
                                         }
 
-                                        if may_feather && d_targets[0].check_boost {
+                                        if all_boost_checked
+                                            && may_feather
+                                            && d_targets[0].check_boost
+                                        {
                                             let diff = cur_end0.boost - target_b.boost;
                                             let want_on = diff > 0.25
                                                 && cur_tape[..l0].iter().all(|c| !c.boost);
@@ -2670,17 +2965,33 @@ pub(crate) fn refine_trajectories(
                                                 let step = if l0 > 12 { 2 } else { 1 };
                                                 let mut pos = 0usize;
                                                 while pos + width <= l0 {
-                                                    let mut tried = cur_tape.clone();
-                                                    for slot in &mut tried[pos..pos + width] {
+                                                    cand_tape.clear();
+                                                    cand_tape.extend_from_slice(&cur_tape);
+                                                    for slot in &mut cand_tape[pos..pos + width] {
                                                         slot.boost = want_on;
                                                     }
-                                                    try_cand(tried, width, true);
+                                                    try_cand(
+                                                        &cand_tape,
+                                                        width,
+                                                        true,
+                                                        DISC_MIN_GAIN,
+                                                        pos,
+                                                    );
                                                     pos += step;
                                                 }
                                             }
                                         }
 
-                                        if has_hb_edge {
+                                        let cur_has_hb_edge = has_hb_edge
+                                            || (1..l0).any(|k| {
+                                                cur_tape[k].handbrake != cur_tape[k - 1].handbrake
+                                            })
+                                            || prev_ctrl.is_some_and(|c| {
+                                                c.handbrake != cur_tape[0].handbrake
+                                            })
+                                            || target_b.controls.handbrake
+                                                != cur_tape[l0 - 1].handbrake;
+                                        if cur_has_hb_edge {
                                             for at in 1..l0 {
                                                 if cur_tape[at].handbrake
                                                     == cur_tape[at - 1].handbrake
@@ -2693,39 +3004,97 @@ pub(crate) fn refine_trajectories(
                                                     if to == at {
                                                         continue;
                                                     }
-                                                    let mut tried = cur_tape.clone();
+                                                    cand_tape.clear();
+                                                    cand_tape.extend_from_slice(&cur_tape);
                                                     let (rows, val) = if to > at {
                                                         (at..to, cur_tape[at - 1].handbrake)
                                                     } else {
                                                         (to..at, cur_tape[at].handbrake)
                                                     };
+                                                    let first_diff = rows.start;
                                                     for row in rows {
-                                                        tried[row].handbrake = val;
+                                                        cand_tape[row].handbrake = val;
                                                     }
-                                                    try_cand(tried, to.abs_diff(at), false);
+                                                    try_cand(
+                                                        &cand_tape,
+                                                        to.abs_diff(at),
+                                                        false,
+                                                        DISC_MIN_GAIN,
+                                                        first_diff,
+                                                    );
                                                 }
                                             }
                                             if let Some(prev_c) = prev_ctrl
                                                 && prev_c.handbrake != cur_tape[0].handbrake
                                             {
                                                 for to in 1..=DISC_REACH.min(l0) {
-                                                    let mut tried = cur_tape.clone();
+                                                    cand_tape.clear();
+                                                    cand_tape.extend_from_slice(&cur_tape);
                                                     for row in 0..to {
-                                                        tried[row].handbrake = prev_c.handbrake;
+                                                        cand_tape[row].handbrake = prev_c.handbrake;
                                                     }
-                                                    try_cand(tried, to, false);
+                                                    try_cand(
+                                                        &cand_tape,
+                                                        to,
+                                                        false,
+                                                        DISC_MIN_GAIN,
+                                                        0,
+                                                    );
                                                 }
                                             }
                                             if target_b.controls.handbrake
                                                 != cur_tape[l0 - 1].handbrake
                                             {
                                                 for to in l0.saturating_sub(DISC_REACH)..l0 {
-                                                    let mut tried = cur_tape.clone();
+                                                    cand_tape.clear();
+                                                    cand_tape.extend_from_slice(&cur_tape);
                                                     for row in to..l0 {
-                                                        tried[row].handbrake =
+                                                        cand_tape[row].handbrake =
                                                             target_b.controls.handbrake;
                                                     }
-                                                    try_cand(tried, l0 - to, false);
+                                                    try_cand(
+                                                        &cand_tape,
+                                                        l0 - to,
+                                                        false,
+                                                        DISC_MIN_GAIN,
+                                                        to,
+                                                    );
+                                                }
+                                            }
+                                        }
+
+                                        if hb_pulse.allow_pulse(cur_cost) {
+                                            let all_hb_off =
+                                                cur_tape[..l0].iter().all(|c| !c.handbrake);
+                                            let all_hb_on =
+                                                cur_tape[..l0].iter().all(|c| c.handbrake);
+                                            if all_hb_off || all_hb_on {
+                                                let want_on = all_hb_off;
+                                                let pulse_min_gain = hb_pulse.pulse_min_gain();
+                                                let step = if l0 > 10 { 2 } else { 1 };
+                                                let mut prev_w = 0usize;
+                                                for width in [1usize, 2, 4, 6, l0] {
+                                                    let w = width.min(l0);
+                                                    if w == 0 || w == prev_w {
+                                                        continue;
+                                                    }
+                                                    prev_w = w;
+                                                    let mut pos = 0usize;
+                                                    while pos + w <= l0 {
+                                                        cand_tape.clear();
+                                                        cand_tape.extend_from_slice(&cur_tape);
+                                                        for slot in &mut cand_tape[pos..pos + w] {
+                                                            slot.handbrake = want_on;
+                                                        }
+                                                        try_cand(
+                                                            &cand_tape,
+                                                            w,
+                                                            false,
+                                                            pulse_min_gain,
+                                                            pos,
+                                                        );
+                                                        pos += step;
+                                                    }
                                                 }
                                             }
                                         }
@@ -2750,6 +3119,7 @@ pub(crate) fn refine_trajectories(
 
                                     if disc_edited {
                                         full_tape[..l0].copy_from_slice(&cur_tape[..l0]);
+                                        base_fast_snaps.clear();
                                         base_free_air = arena
                                             .roll_into_opt_snaps(
                                                 &snap,
@@ -3109,12 +3479,16 @@ pub(crate) fn refine_trajectories(
                                             cur_fast_snaps.air.extend_from_slice(
                                                 &base_fast_snaps.air[..total_lm],
                                             );
+                                            cur_fast_snaps.pads_checked =
+                                                base_fast_snaps.pads_checked;
                                         } else if !cur_free_air
                                             && base_fast_snaps.plane.len() >= total_lm
                                         {
                                             cur_fast_snaps.plane.extend_from_slice(
                                                 &base_fast_snaps.plane[..total_lm],
                                             );
+                                            cur_fast_snaps.pads_checked =
+                                                base_fast_snaps.pads_checked;
                                         }
                                     }
                                     cur_rolled_buf.clear();
@@ -3179,7 +3553,7 @@ pub(crate) fn refine_trajectories(
                                                         arena.try_roll_free_air_from(
                                                             &snap,
                                                             &cur_rolled_buf,
-                                                            &cur_fast_snaps.air,
+                                                            &cur_fast_snaps,
                                                             &probe_tape,
                                                             pr.lo,
                                                             &mut trial_buf,
@@ -3190,7 +3564,7 @@ pub(crate) fn refine_trajectories(
                                                         arena.try_roll_fast_plane_from(
                                                             &snap,
                                                             &cur_rolled_buf,
-                                                            &cur_fast_snaps.plane,
+                                                            &cur_fast_snaps,
                                                             &probe_tape,
                                                             pr.lo,
                                                             &mut trial_buf,
@@ -4167,7 +4541,7 @@ mod tests {
         assert!(traj.try_roll_free_air_from(
             &snap,
             &base_out,
-            &snaps.air,
+            &snaps,
             &probe_tape,
             4,
             &mut prefix_out,
@@ -4196,5 +4570,787 @@ mod tests {
             );
             assert_eq!(a.boost.to_bits(), b.boost.to_bits(), "boost tick {k}");
         }
+    }
+
+    #[test]
+    fn hb_pulse_gating_rejects_plain_turns_and_gates_unobserved_slip() {
+        // Plain ground turning without nearby handbrake is rejected even at moderate cost.
+        let plain_turn = HbPulseSignals {
+            start_gnd: true,
+            end0_gnd: true,
+            hb_active: false,
+            hb_near: false,
+            lat_speed0: 80.0,
+            lat_vel_err: 10.0,
+            rot_err0: 0.4_f32.to_radians(),
+            ang_err0: 0.10,
+        };
+        assert!(!plain_turn.may_search());
+        assert!(!plain_turn.allow_pulse(0.55));
+        assert!(!plain_turn.allow_pulse(1.50));
+        assert_eq!(plain_turn.pulse_min_gain(), DISC_HB_INVENT_MIN_GAIN);
+        assert!(!plain_turn.relax_pareto_valley(false));
+        assert!(!plain_turn.relax_pareto_valley(true));
+
+        // Nearby handbrake accepts above cur_cost > 0.45 with standard min_gain and relaxed valley.
+        let near_hb = HbPulseSignals {
+            hb_near: true,
+            ..plain_turn
+        };
+        assert!(near_hb.may_search());
+        assert!(!near_hb.allow_pulse(0.45));
+        assert!(near_hb.allow_pulse(0.50));
+        assert_eq!(near_hb.pulse_min_gain(), DISC_MIN_GAIN);
+        assert!(near_hb.relax_pareto_valley(false));
+        assert!(!near_hb.relax_pareto_valley(true));
+
+        // Active handbrake accepts at any cost when grounded, but never when airborne.
+        let active_hb = HbPulseSignals {
+            hb_active: true,
+            ..plain_turn
+        };
+        assert!(active_hb.may_search());
+        assert!(active_hb.allow_pulse(0.10));
+        assert_eq!(active_hb.pulse_min_gain(), DISC_MIN_GAIN);
+        assert!(active_hb.relax_pareto_valley(false));
+
+        let airborne_hb = HbPulseSignals {
+            end0_gnd: false,
+            ..active_hb
+        };
+        assert!(!airborne_hb.may_search());
+        assert!(!airborne_hb.allow_pulse(2.0));
+
+        // Without nearby handbrake, high lateral slip passes only when cur_cost > 0.85,
+        // with strict Pareto and elevated min_gain = 0.45.
+        let high_lat_speed = HbPulseSignals {
+            lat_speed0: 185.0,
+            ..plain_turn
+        };
+        assert!(high_lat_speed.may_search());
+        assert!(!high_lat_speed.allow_pulse(0.85));
+        assert!(high_lat_speed.allow_pulse(0.90));
+        assert_eq!(high_lat_speed.pulse_min_gain(), DISC_HB_INVENT_MIN_GAIN);
+        assert!(!high_lat_speed.relax_pareto_valley(false));
+
+        // Lateral velocity error alone (below yaw/ang thresholds) is rejected.
+        let lat_vel_only = HbPulseSignals {
+            lat_vel_err: 30.0,
+            rot_err0: 1.1_f32.to_radians(),
+            ang_err0: 0.30,
+            ..plain_turn
+        };
+        assert!(!lat_vel_only.may_search());
+        assert!(!lat_vel_only.allow_pulse(1.50));
+
+        // Yaw/angular error alone (below lat_vel_err > 25) is rejected.
+        let rot_only = HbPulseSignals {
+            lat_vel_err: 24.0,
+            rot_err0: 2.0_f32.to_radians(),
+            ang_err0: 0.50,
+            ..plain_turn
+        };
+        assert!(!rot_only.may_search());
+        assert!(!rot_only.allow_pulse(1.50));
+
+        // Combined lateral velocity error + rotation error above thresholds passes only for cur_cost > 0.85.
+        let slip_rot = HbPulseSignals {
+            lat_vel_err: 26.0,
+            rot_err0: 1.3_f32.to_radians(),
+            ..plain_turn
+        };
+        assert!(slip_rot.may_search());
+        assert!(!slip_rot.allow_pulse(0.85));
+        assert!(slip_rot.allow_pulse(0.90));
+
+        // Combined lateral velocity error + angular velocity error above thresholds passes only for cur_cost > 0.85.
+        let slip_ang = HbPulseSignals {
+            lat_vel_err: 26.0,
+            ang_err0: 0.36,
+            ..plain_turn
+        };
+        assert!(slip_ang.may_search());
+        assert!(!slip_ang.allow_pulse(0.85));
+        assert!(slip_ang.allow_pulse(0.90));
+
+        // Verify `has_nearby_handbrake` window bounds [a - DISC_REACH ..= b + DISC_REACH].
+        let make_frame = |handbrake: bool, hb_val: f32| Frame {
+            frame: replicar_format::FrameIndex(0),
+            frame_row: true,
+            segment: Some(0),
+            replay_time: 0.0,
+            replay_tick: 0,
+            sim_tick: 0,
+            state: replicar_format::record::State {
+                cars: vec![Some(Car {
+                    controls: Controls {
+                        steer: 0.5,
+                        handbrake,
+                        ..Controls::default()
+                    },
+                    internals: replicar_format::record::CarInternals {
+                        is_on_ground: true,
+                        handbrake_value: hb_val,
+                        ..Default::default()
+                    },
+                    ..Car::default()
+                })],
+                ..Default::default()
+            },
+            game: replicar_format::record::Game {
+                period: replicar_format::Period::Regulation,
+                clock_phase: replicar_format::ClockPhase::Running,
+                seconds_remaining: None,
+                overtime_seconds: None,
+                scores: [None, None],
+                events: Vec::new(),
+                stat_events: Vec::new(),
+                ball_contacts: Vec::new(),
+                boost_pickups: Vec::new(),
+            },
+            updates: replicar_format::record::Updates::default(),
+            future: None,
+        };
+        let mut frames = vec![make_frame(false, 0.0); 30];
+        assert!(!has_nearby_handbrake(&frames, 0, 10, 16));
+        frames[3].state.cars[0].as_mut().unwrap().controls.handbrake = true;
+        frames[23].state.cars[0]
+            .as_mut()
+            .unwrap()
+            .internals
+            .handbrake_value = 0.5;
+        assert!(!has_nearby_handbrake(&frames, 0, 10, 16));
+        frames[12].state.cars[0]
+            .as_mut()
+            .unwrap()
+            .internals
+            .handbrake_value = 0.01;
+        assert!(!has_nearby_handbrake(&frames, 0, 10, 16));
+        frames[22].state.cars[0]
+            .as_mut()
+            .unwrap()
+            .controls
+            .handbrake = true;
+        assert!(has_nearby_handbrake(&frames, 0, 10, 16));
+        frames[22].state.cars[0]
+            .as_mut()
+            .unwrap()
+            .controls
+            .handbrake = false;
+        frames[4].state.cars[0]
+            .as_mut()
+            .unwrap()
+            .internals
+            .handbrake_value = 0.02;
+        assert!(has_nearby_handbrake(&frames, 0, 10, 16));
+        // Ignore handbrake from a different segment (e.g. post-goal celebration or reset gap).
+        frames[4].segment = None;
+        assert!(!has_nearby_handbrake(&frames, 0, 10, 16));
+        frames[19].segment = Some(1);
+        frames[19].state.cars[0]
+            .as_mut()
+            .unwrap()
+            .controls
+            .handbrake = true;
+        assert!(!has_nearby_handbrake(&frames, 0, 10, 16));
+        frames[19].segment = Some(0);
+        assert!(has_nearby_handbrake(&frames, 0, 10, 16));
+        assert!(!has_nearby_handbrake(
+            &frames,
+            0,
+            frames.len(),
+            frames.len() + 2
+        ));
+        assert!(!has_nearby_handbrake(&[], 0, 0, 0));
+    }
+
+    #[test]
+    fn stage1_prefix_snapshot_rollout_is_bit_exact_for_plane_and_air() {
+        let hitbox = Hitbox::Octane;
+        let mut cfg = ArenaConfig::new(GameMode::TheVoid);
+        cfg.mutators.demo_mode = DemoMode::Disabled;
+        let mut arena_nopads = Arena::new_with_config(cfg);
+        arena_nopads.add_car(rocketsim::Team::Blue, hitbox.config());
+        let mut traj = TrajArena {
+            arena: None,
+            arena_nopads,
+            hitbox_config: hitbox.config(),
+            fast_plane_cfg: FastPlaneConfig::new(hitbox.config()),
+            rs_team: rocketsim::Team::Blue,
+            tick: 0,
+            tick_nopads: 0,
+            pads_ball_parked: false,
+            nopads_ball_parked: false,
+            pad_specs: &[],
+            n_pads: 0,
+        };
+        let assert_bit_exact_states = |prefix: &[CarState], full: &[CarState]| {
+            assert_eq!(prefix.len(), full.len());
+            for (k, (a, b)) in prefix.iter().zip(full).enumerate() {
+                assert_eq!(
+                    a.phys.pos.to_array().map(f32::to_bits),
+                    b.phys.pos.to_array().map(f32::to_bits),
+                    "pos tick {k}"
+                );
+                assert_eq!(
+                    a.phys.vel.to_array().map(f32::to_bits),
+                    b.phys.vel.to_array().map(f32::to_bits),
+                    "vel tick {k}"
+                );
+                assert_eq!(
+                    a.phys.rot_mat.x_axis.to_array().map(f32::to_bits),
+                    b.phys.rot_mat.x_axis.to_array().map(f32::to_bits),
+                    "rot.x tick {k}"
+                );
+                assert_eq!(
+                    a.phys.rot_mat.y_axis.to_array().map(f32::to_bits),
+                    b.phys.rot_mat.y_axis.to_array().map(f32::to_bits),
+                    "rot.y tick {k}"
+                );
+                assert_eq!(
+                    a.phys.rot_mat.z_axis.to_array().map(f32::to_bits),
+                    b.phys.rot_mat.z_axis.to_array().map(f32::to_bits),
+                    "rot.z tick {k}"
+                );
+                assert_eq!(
+                    a.phys.ang_vel.to_array().map(f32::to_bits),
+                    b.phys.ang_vel.to_array().map(f32::to_bits),
+                    "ang_vel tick {k}"
+                );
+                assert_eq!(a.boost.to_bits(), b.boost.to_bits(), "boost tick {k}");
+                assert_eq!(
+                    a.handbrake_val.to_bits(),
+                    b.handbrake_val.to_bits(),
+                    "handbrake_val tick {k}"
+                );
+                assert_eq!(a.is_boosting, b.is_boosting, "is_boosting tick {k}");
+                assert_eq!(
+                    a.boosting_time.to_bits(),
+                    b.boosting_time.to_bits(),
+                    "boosting_time tick {k}"
+                );
+                assert_eq!(a.is_on_ground(), b.is_on_ground(), "is_on_ground tick {k}");
+            }
+        };
+
+        // Grounded flat-plane rollout: handbrake pulse and boost feather at first_diff > 0.
+        let mut gnd = CarState::DEFAULT;
+        gnd.phys.pos = Vec3A::new(0.0, 0.0, 17.01);
+        gnd.phys.vel = Vec3A::new(900.0, 0.0, 0.0);
+        gnd.phys.rot_mat = Mat3A::IDENTITY;
+        gnd.set_contact_flags(true, [true; 4]);
+        gnd.boost = 55.0;
+        let plane = select_plane_for_pos(gnd.phys.pos).expect("floor plane");
+        let gnd_snap = FrameSnap {
+            car: gnd,
+            sim_tick: 0,
+            extra_hit_age: None,
+            ball: parked_ball(),
+            pads: [0.0; MAX_PADS],
+            n_pads: 0,
+            use_pads: false,
+            check_pad_mask: 0,
+            fast_plane_init: Some(FastPlaneCar::new(gnd, &traj.fast_plane_cfg, plane)),
+        };
+        let gnd_base_tape = vec![
+            Controls {
+                throttle: 1.0,
+                steer: 0.45,
+                ..Controls::default()
+            };
+            24
+        ];
+        let mut gnd_base_out = Vec::new();
+        let mut snaps = FastRollSnaps::with_capacity(24);
+        let (_, used_air) = traj.roll_into_opt_snaps(
+            &gnd_snap,
+            &gnd_base_tape,
+            false,
+            &mut gnd_base_out,
+            None,
+            Some(&mut snaps),
+        );
+        assert!(!used_air);
+        assert_eq!(snaps.plane.len(), 24);
+
+        let mut hb_tape = gnd_base_tape.clone();
+        for c in &mut hb_tape[4..8] {
+            c.handbrake = true;
+        }
+        let mut prefix_out = Vec::new();
+        let res = traj.try_roll_fast_plane_from_guarded(
+            &gnd_snap,
+            &gnd_base_out,
+            &snaps,
+            &hb_tape,
+            4,
+            &mut prefix_out,
+            Some(10),
+            |car0| {
+                assert_eq!(car0.len(), 10);
+                true
+            },
+        );
+        assert_eq!(res, PrefixRoll::Completed);
+        let mut full_out = Vec::new();
+        let (_, _, completed) = traj.roll_into_guarded(
+            &gnd_snap,
+            &hb_tape,
+            false,
+            &mut full_out,
+            None,
+            None,
+            Some(10),
+            |_, _| true,
+        );
+        assert!(completed);
+        assert!(full_out[7].handbrake_val > 0.0);
+        assert_ne!(full_out[23].phys.pos, gnd_base_out[23].phys.pos);
+        assert_bit_exact_states(&prefix_out, &full_out);
+
+        let mut abort_out = Vec::new();
+        let abort_res = traj.try_roll_fast_plane_from_guarded(
+            &gnd_snap,
+            &gnd_base_out,
+            &snaps,
+            &hb_tape,
+            4,
+            &mut abort_out,
+            Some(10),
+            |car0| {
+                assert_eq!(car0.len(), 10);
+                false
+            },
+        );
+        assert_eq!(abort_res, PrefixRoll::AbortedAtGuard);
+        assert_bit_exact_states(&abort_out, &full_out[..10]);
+
+        let mut boost_tape = gnd_base_tape.clone();
+        for c in &mut boost_tape[5..9] {
+            c.boost = true;
+        }
+        let res_b = traj.try_roll_fast_plane_from_guarded(
+            &gnd_snap,
+            &gnd_base_out,
+            &snaps,
+            &boost_tape,
+            5,
+            &mut prefix_out,
+            Some(10),
+            |_| true,
+        );
+        assert_eq!(res_b, PrefixRoll::Completed);
+        let (_, _, completed_b) = traj.roll_into_guarded(
+            &gnd_snap,
+            &boost_tape,
+            false,
+            &mut full_out,
+            None,
+            None,
+            Some(10),
+            |_, _| true,
+        );
+        assert!(completed_b);
+        assert!(full_out[8].is_boosting);
+        assert!(full_out[8].boost < gnd_base_out[8].boost);
+        assert_bit_exact_states(&prefix_out, &full_out);
+
+        // Airborne free-air rollout: boost edge at first_diff = 3 with l0 guard.
+        let mut air = CarState::DEFAULT;
+        air.phys.pos = Vec3A::new(0.0, 0.0, 900.0);
+        air.phys.vel = Vec3A::new(400.0, 0.0, 200.0);
+        air.set_contact_flags(false, [false; 4]);
+        air.boost = 60.0;
+        let air_snap = FrameSnap {
+            car: air,
+            sim_tick: 0,
+            extra_hit_age: None,
+            ball: parked_ball(),
+            pads: [0.0; MAX_PADS],
+            n_pads: 0,
+            use_pads: false,
+            check_pad_mask: 0,
+            fast_plane_init: None,
+        };
+        let air_base_tape = vec![
+            Controls {
+                pitch: 0.25,
+                yaw: -0.15,
+                ..Controls::default()
+            };
+            20
+        ];
+        let mut air_base_out = Vec::new();
+        let (_, used_air2) = traj.roll_into_opt_snaps(
+            &air_snap,
+            &air_base_tape,
+            false,
+            &mut air_base_out,
+            None,
+            Some(&mut snaps),
+        );
+        assert!(used_air2);
+        assert_eq!(snaps.air.len(), 20);
+
+        let mut air_cand = air_base_tape.clone();
+        for c in &mut air_cand[3..8] {
+            c.boost = true;
+        }
+        let air_res = traj.try_roll_free_air_from_guarded(
+            &air_snap,
+            &air_base_out,
+            &snaps,
+            &air_cand,
+            3,
+            &mut prefix_out,
+            Some(8),
+            |car0| {
+                assert_eq!(car0.len(), 8);
+                true
+            },
+        );
+        assert_eq!(air_res, PrefixRoll::Completed);
+        let (_, _, air_completed) = traj.roll_into_guarded(
+            &air_snap,
+            &air_cand,
+            false,
+            &mut full_out,
+            None,
+            None,
+            Some(8),
+            |_, _| true,
+        );
+        assert!(air_completed);
+        assert!(full_out[7].is_boosting);
+        assert_ne!(full_out[19].phys.pos, air_base_out[19].phys.pos);
+        assert_bit_exact_states(&prefix_out, &full_out);
+
+        let air_abort = traj.try_roll_free_air_from_guarded(
+            &air_snap,
+            &air_base_out,
+            &snaps,
+            &air_cand,
+            3,
+            &mut abort_out,
+            Some(8),
+            |car0| {
+                assert_eq!(car0.len(), 8);
+                false
+            },
+        );
+        assert_eq!(air_abort, PrefixRoll::AbortedAtGuard);
+        assert_bit_exact_states(&abort_out, &full_out[..8]);
+    }
+
+    #[test]
+    fn prefix_snapshot_falls_back_when_boost_flips_on_without_pad_check() {
+        const PAD_RAD: f32 = rocketsim::consts::boost_pads::CYL_RAD_SMALL + 2.0;
+        static TEST_PADS: [PadSpec; 1] = [PadSpec {
+            pos: Vec3A::new(0.0, 0.0, 70.0),
+            sweep_z: 70.0 - 5.92,
+            rad_sq: PAD_RAD * PAD_RAD,
+        }];
+
+        let hitbox = Hitbox::Octane;
+        let mut cfg = ArenaConfig::new(GameMode::TheVoid);
+        cfg.mutators.demo_mode = DemoMode::Disabled;
+        let mut arena_pads = Arena::new_with_config(cfg);
+        arena_pads.add_car(rocketsim::Team::Blue, hitbox.config());
+        let mut cfg_np = ArenaConfig::new(GameMode::TheVoid);
+        cfg_np.mutators.demo_mode = DemoMode::Disabled;
+        cfg_np.mutators.boost_pads_enabled = false;
+        let mut arena_nopads = Arena::new_with_config(cfg_np);
+        arena_nopads.add_car(rocketsim::Team::Blue, hitbox.config());
+        let mut traj = TrajArena {
+            arena: Some(arena_pads),
+            arena_nopads,
+            hitbox_config: hitbox.config(),
+            fast_plane_cfg: FastPlaneConfig::new(hitbox.config()),
+            rs_team: rocketsim::Team::Blue,
+            tick: 0,
+            tick_nopads: 0,
+            pads_ball_parked: false,
+            nopads_ball_parked: false,
+            pad_specs: &TEST_PADS,
+            n_pads: 0,
+        };
+
+        // Grounded flat-plane car crosses an active pad during `0..6` at `boost == 100.0`,
+        // `!is_boosting`, and is strictly outside `cyl_radius + 2.0` at `from_step = 6`.
+        let mut gnd = CarState::DEFAULT;
+        gnd.phys.pos = Vec3A::new(PAD_RAD - 10.0, 0.0, 17.01);
+        gnd.phys.vel = Vec3A::new(900.0, 0.0, 0.0);
+        gnd.phys.rot_mat = Mat3A::IDENTITY;
+        gnd.set_contact_flags(true, [true; 4]);
+        gnd.boost = 100.0;
+        gnd.is_boosting = false;
+        let plane = select_plane_for_pos(gnd.phys.pos).expect("floor plane");
+        let gnd_snap = FrameSnap {
+            car: gnd,
+            sim_tick: 0,
+            extra_hit_age: None,
+            ball: parked_ball(),
+            pads: [0.0; MAX_PADS],
+            n_pads: 0,
+            use_pads: true,
+            check_pad_mask: 1,
+            fast_plane_init: Some(FastPlaneCar::new(gnd, &traj.fast_plane_cfg, plane)),
+        };
+        let gnd_base_tape = vec![
+            Controls {
+                throttle: 1.0,
+                ..Controls::default()
+            };
+            12
+        ];
+        let mut gnd_base_out = Vec::new();
+        let mut snaps = FastRollSnaps::with_capacity(12);
+        let (_, used_air) = traj.roll_into_opt_snaps(
+            &gnd_snap,
+            &gnd_base_tape,
+            false,
+            &mut gnd_base_out,
+            None,
+            Some(&mut snaps),
+        );
+        assert!(!used_air);
+        assert_eq!(snaps.plane.len(), 12);
+        assert!(!snaps.pads_checked);
+        let (from0, to0) = next_pad_sweep(gnd.phys.pos, gnd_base_out[0].phys.pos, None);
+        assert!(state_touches_active_pad(
+            &TEST_PADS,
+            1,
+            from0,
+            to0,
+            gnd_base_out[0].phys.pos.z,
+        ));
+        assert!(gnd_base_out[4].phys.pos.x > PAD_RAD);
+
+        let mut prefix_out = Vec::new();
+        let mut gnd_hb_cand = gnd_base_tape.clone();
+        for c in &mut gnd_hb_cand[6..10] {
+            c.handbrake = true;
+        }
+        assert_eq!(
+            traj.try_roll_fast_plane_from_guarded(
+                &gnd_snap,
+                &gnd_base_out,
+                &snaps,
+                &gnd_hb_cand,
+                6,
+                &mut prefix_out,
+                Some(10),
+                |_| true,
+            ),
+            PrefixRoll::Completed
+        );
+
+        let mut gnd_boost_cand = gnd_base_tape.clone();
+        for c in &mut gnd_boost_cand[6..10] {
+            c.boost = true;
+        }
+        assert_eq!(
+            traj.try_roll_fast_plane_from_guarded(
+                &gnd_snap,
+                &gnd_base_out,
+                &snaps,
+                &gnd_boost_cand,
+                6,
+                &mut prefix_out,
+                Some(10),
+                |_| true,
+            ),
+            PrefixRoll::Fallback
+        );
+        assert!(!traj.try_roll_fast_plane_from(
+            &gnd_snap,
+            &gnd_base_out,
+            &snaps,
+            &gnd_boost_cand,
+            6,
+            &mut prefix_out,
+        ));
+
+        // Clear grounded prefix recorded with `need_pads == true` sets `pads_checked = true`.
+        let mut gnd_clear = gnd;
+        gnd_clear.phys.pos.x = PAD_RAD + 30.0;
+        gnd_clear.boost = 99.0;
+        let gnd_clear_snap = FrameSnap {
+            car: gnd_clear,
+            fast_plane_init: Some(FastPlaneCar::new(gnd_clear, &traj.fast_plane_cfg, plane)),
+            ..gnd_snap
+        };
+        let (_, used_air_clear) = traj.roll_into_opt_snaps(
+            &gnd_clear_snap,
+            &gnd_base_tape,
+            false,
+            &mut gnd_base_out,
+            None,
+            Some(&mut snaps),
+        );
+        assert!(!used_air_clear);
+        assert_eq!(snaps.plane.len(), 12);
+        assert!(snaps.pads_checked);
+        assert_eq!(
+            traj.try_roll_fast_plane_from_guarded(
+                &gnd_clear_snap,
+                &gnd_base_out,
+                &snaps,
+                &gnd_boost_cand,
+                6,
+                &mut prefix_out,
+                Some(10),
+                |_| true,
+            ),
+            PrefixRoll::Completed
+        );
+
+        // A pad hit during `roll_into_opt_snaps` clears `plane` and resets `pads_checked`.
+        traj.roll_into_opt_snaps(
+            &gnd_snap,
+            &gnd_boost_cand,
+            false,
+            &mut gnd_base_out,
+            None,
+            Some(&mut snaps),
+        );
+        assert!(snaps.plane.is_empty());
+        assert!(!snaps.pads_checked);
+
+        // Low airborne free-air car crosses the active pad during `0..6` at `boost == 100.0`,
+        // `!is_boosting`, and is strictly outside `cyl_radius + 2.0` at `from_step = 6`.
+        let mut air = CarState::DEFAULT;
+        air.phys.pos = Vec3A::new(PAD_RAD - 10.0, 0.0, 110.0);
+        air.phys.vel = Vec3A::new(900.0, 0.0, 80.0);
+        air.phys.rot_mat = Mat3A::IDENTITY;
+        air.set_contact_flags(false, [false; 4]);
+        air.boost = 100.0;
+        air.is_boosting = false;
+        let air_snap = FrameSnap {
+            car: air,
+            sim_tick: 0,
+            extra_hit_age: None,
+            ball: parked_ball(),
+            pads: [0.0; MAX_PADS],
+            n_pads: 0,
+            use_pads: true,
+            check_pad_mask: 1,
+            fast_plane_init: None,
+        };
+        let air_base_tape = vec![Controls::default(); 12];
+        let mut air_base_out = Vec::new();
+        let (_, used_air_base) = traj.roll_into_opt_snaps(
+            &air_snap,
+            &air_base_tape,
+            false,
+            &mut air_base_out,
+            None,
+            Some(&mut snaps),
+        );
+        assert!(used_air_base);
+        assert_eq!(snaps.air.len(), 12);
+        assert!(!snaps.pads_checked);
+        let (air_from0, air_to0) = next_pad_sweep(air.phys.pos, air_base_out[0].phys.pos, None);
+        assert!(state_touches_active_pad(
+            &TEST_PADS,
+            1,
+            air_from0,
+            air_to0,
+            air_base_out[0].phys.pos.z,
+        ));
+        assert!(air_base_out[4].phys.pos.x > PAD_RAD);
+
+        let mut air_yaw_cand = air_base_tape.clone();
+        for c in &mut air_yaw_cand[6..12] {
+            c.yaw = 0.4;
+        }
+        assert_eq!(
+            traj.try_roll_free_air_from_guarded(
+                &air_snap,
+                &air_base_out,
+                &snaps,
+                &air_yaw_cand,
+                6,
+                &mut prefix_out,
+                Some(10),
+                |_| true,
+            ),
+            PrefixRoll::Completed
+        );
+
+        let mut air_boost_cand = air_base_tape.clone();
+        for c in &mut air_boost_cand[6..10] {
+            c.boost = true;
+        }
+        assert_eq!(
+            traj.try_roll_free_air_from_guarded(
+                &air_snap,
+                &air_base_out,
+                &snaps,
+                &air_boost_cand,
+                6,
+                &mut prefix_out,
+                Some(10),
+                |_| true,
+            ),
+            PrefixRoll::Fallback
+        );
+        assert!(!traj.try_roll_free_air_from(
+            &air_snap,
+            &air_base_out,
+            &snaps,
+            &air_boost_cand,
+            6,
+            &mut prefix_out,
+        ));
+
+        // Clear airborne prefix recorded with `need_pads == true` sets `pads_checked = true`.
+        let mut air_clear = air;
+        air_clear.phys.pos.x = PAD_RAD + 30.0;
+        air_clear.boost = 99.0;
+        let air_clear_snap = FrameSnap {
+            car: air_clear,
+            ..air_snap
+        };
+        let (_, used_air_clear2) = traj.roll_into_opt_snaps(
+            &air_clear_snap,
+            &air_base_tape,
+            false,
+            &mut air_base_out,
+            None,
+            Some(&mut snaps),
+        );
+        assert!(used_air_clear2);
+        assert_eq!(snaps.air.len(), 12);
+        assert!(snaps.pads_checked);
+        assert_eq!(
+            traj.try_roll_free_air_from_guarded(
+                &air_clear_snap,
+                &air_base_out,
+                &snaps,
+                &air_boost_cand,
+                6,
+                &mut prefix_out,
+                Some(10),
+                |_| true,
+            ),
+            PrefixRoll::Completed
+        );
+
+        // A pad hit during `roll_into_opt_snaps` clears `air` and resets `pads_checked`.
+        traj.roll_into_opt_snaps(
+            &air_snap,
+            &air_boost_cand,
+            false,
+            &mut air_base_out,
+            None,
+            Some(&mut snaps),
+        );
+        assert!(snaps.air.is_empty());
+        assert!(!snaps.pads_checked);
+
+        snaps.pads_checked = true;
+        snaps.clear();
+        assert!(!snaps.pads_checked);
     }
 }

@@ -279,7 +279,11 @@ fn bridge_ball_intervals(
         if let Some((d, pe, ve, cost)) = best
             && pe < MAX_POS_ERR
             && ve < MAX_VEL_ERR
-            && second_cost >= cost + MIN_MARGIN
+            && (second_cost >= cost + MIN_MARGIN
+                || (pe < 0.05
+                    && ve < 0.5
+                    && second_cost >= 0.5
+                    && second_cost >= 10.0 * cost.max(1e-3)))
         {
             out.insert((fa, fb), d);
         }

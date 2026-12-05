@@ -175,6 +175,35 @@ fn flip_residual(state: &CarState, rot_b: Mat3A, omega_b: Vec3A) -> Option<[f32;
     r.iter().all(|v| v.is_finite()).then_some(r)
 }
 
+/// Returns `true` if `a[lo..hi]` and `b[lo..hi]` differ in any discrete button or after RocketSim's
+/// 8-bit analog axis quantization (`quantize_axis_byte`), including `-pitch` which RocketSim 0.4.0
+/// quantizes asymmetrically for flip cancel and dodge input.
+#[inline]
+fn controls_differ_quantized(a: &[Controls], b: &[Controls], lo: usize, hi: usize) -> bool {
+    let hi = hi.min(a.len()).min(b.len());
+    if lo >= hi {
+        return false;
+    }
+    for (x, y) in a[lo..hi].iter().zip(&b[lo..hi]) {
+        if x == y {
+            continue;
+        }
+        if x.jump != y.jump
+            || x.boost != y.boost
+            || x.handbrake != y.handbrake
+            || quantize_axis_byte(x.throttle) != quantize_axis_byte(y.throttle)
+            || quantize_axis_byte(x.steer) != quantize_axis_byte(y.steer)
+            || quantize_axis_byte(x.pitch) != quantize_axis_byte(y.pitch)
+            || quantize_axis_byte(-x.pitch) != quantize_axis_byte(-y.pitch)
+            || quantize_axis_byte(x.yaw) != quantize_axis_byte(y.yaw)
+            || quantize_axis_byte(x.roll) != quantize_axis_byte(y.roll)
+        {
+            return true;
+        }
+    }
+    false
+}
+
 /// Regularized LM fit of `(pitch, yaw, roll)` during an airborne flipping interval `[a, b)`, directly through
 /// RocketSim (`Scratch::roll_tape`). Keeps `0..freeze_prefix` untouched (e.g. a dodge press inside `[a, b)`),
 /// probes the flip-cancel half-space so `pitch` cancel is never trapped in the zero-gradient region, and includes
@@ -196,7 +225,8 @@ fn refine_flip_air(
 ) -> Option<(Vec<Controls>, Vec<CarState>)> {
     const FD_STEP: f32 = 0.08;
     const PRIOR_W: f32 = 0.25;
-    const LM_ITERS: usize = 4;
+    const MAX_ACCEPT: usize = 6;
+    const MAX_TRIALS: usize = 10;
 
     let total = base_tape.len();
     let span = total.checked_sub(freeze_prefix)?;
@@ -238,6 +268,7 @@ fn refine_flip_air(
     let mut best_rolled: Option<Vec<CarState>> = None;
 
     let mut rolled_buf: Vec<CarState> = Vec::with_capacity(total);
+    let mut probe_tape: Vec<Controls> = Vec::with_capacity(total);
     // Probe the active flip-cancel half-space if the existing pitch is zero or opposite sign.
     let cancel_sign = if cancel_rel_y.abs() > 0.01 {
         cancel_rel_y.signum()
@@ -246,13 +277,17 @@ fn refine_flip_air(
     };
     if cancel_sign != 0.0 {
         for mag in [0.5_f32, 1.0_f32] {
-            let mut probe = base_tape.to_vec();
-            for c in &mut probe[freeze_prefix..] {
+            probe_tape.clear();
+            probe_tape.extend_from_slice(base_tape);
+            for c in &mut probe_tape[freeze_prefix..] {
                 c.pitch = cancel_sign * mag;
+            }
+            if !controls_differ_quantized(&probe_tape, base_tape, freeze_prefix, total) {
+                continue;
             }
             scratch.roll_tape_opt(
                 start_seed,
-                &probe,
+                &probe_tape,
                 total,
                 ball_limit.is_some(),
                 &mut rolled_buf,
@@ -270,23 +305,31 @@ fn refine_flip_air(
                 if sq.is_finite() && sq < cur_res_sq - 1.0 {
                     cur_res_sq = sq;
                     cur_r = rp;
-                    seed_tape = probe.clone();
-                    best_tape = Some(probe);
-                    best_rolled = Some(rolled_buf.clone());
+                    seed_tape.clone_from(&probe_tape);
+                    if let Some(bt) = &mut best_tape {
+                        bt.clone_from(&probe_tape);
+                    } else {
+                        best_tape = Some(probe_tape.clone());
+                    }
+                    if let Some(br) = &mut best_rolled {
+                        br.clone_from(&rolled_buf);
+                    } else {
+                        best_rolled = Some(rolled_buf.clone());
+                    }
                 }
             }
         }
     }
 
-    let build_tape = |u: &[f32; 6]| -> Vec<Controls> {
-        let mut tried = seed_tape.clone();
-        for (k, c) in tried.iter_mut().enumerate().skip(freeze_prefix) {
+    let build_tape_into = |u: &[f32; 6], out: &mut Vec<Controls>| {
+        out.clear();
+        out.extend_from_slice(&seed_tape);
+        for (k, c) in out.iter_mut().enumerate().skip(freeze_prefix) {
             let off = if dim == 6 && k >= mid { 3 } else { 0 };
             c.pitch = (c.pitch + u[off]).clamp(-1.0, 1.0);
             c.yaw = (c.yaw + u[off + 1]).clamp(-1.0, 1.0);
             c.roll = (c.roll + u[off + 2]).clamp(-1.0, 1.0);
         }
-        tried
     };
 
     let mut u = [0.0f32; 6];
@@ -299,9 +342,14 @@ fn refine_flip_air(
     let mut lambda = 1.0f32;
     let mut jac_valid = false;
     let mut jac = [[0.0f32; 12]; 6];
-    let mut cur_tape = build_tape(&u);
+    let mut cur_tape: Vec<Controls> = Vec::with_capacity(total);
+    build_tape_into(&u, &mut cur_tape);
 
-    for _ in 0..LM_ITERS {
+    let mut accepted_steps = 0usize;
+    for _ in 0..MAX_TRIALS {
+        if accepted_steps >= MAX_ACCEPT {
+            break;
+        }
         if !jac_valid {
             for j in 0..dim {
                 let first_dir = if j % 3 == 0 && cancel_sign != 0.0 {
@@ -311,20 +359,25 @@ fn refine_flip_air(
                 };
                 let mut up = u;
                 up[j] += first_dir;
-                let mut tp = build_tape(&up);
-                let step = if tp != cur_tape {
-                    first_dir
-                } else {
-                    up = u;
-                    up[j] -= first_dir;
-                    tp = build_tape(&up);
-                    if tp != cur_tape { -first_dir } else { 0.0 }
-                };
+                build_tape_into(&up, &mut probe_tape);
+                let step =
+                    if controls_differ_quantized(&probe_tape, &cur_tape, freeze_prefix, total) {
+                        first_dir
+                    } else {
+                        up = u;
+                        up[j] -= first_dir;
+                        build_tape_into(&up, &mut probe_tape);
+                        if controls_differ_quantized(&probe_tape, &cur_tape, freeze_prefix, total) {
+                            -first_dir
+                        } else {
+                            0.0
+                        }
+                    };
                 if step == 0.0 {
                     jac[j] = [0.0; 12];
                     continue;
                 }
-                scratch.roll_tape_seed_into(start_seed, &tp, &mut rolled_buf);
+                scratch.roll_tape_seed_into(start_seed, &probe_tape, &mut rolled_buf);
                 let end = &rolled_buf[total - 1];
                 if rolled_buf.iter().any(|s| {
                     s.is_on_ground() || s.wheels_with_contact().iter().any(Option::is_some)
@@ -374,11 +427,11 @@ fn refine_flip_air(
         for j in 0..dim {
             u_new[j] = (u[j] + delta[j]).clamp(-2.0, 2.0);
         }
-        let t_new = build_tape(&u_new);
-        let accepted = if t_new != cur_tape {
+        build_tape_into(&u_new, &mut probe_tape);
+        let accepted = if controls_differ_quantized(&probe_tape, &cur_tape, freeze_prefix, total) {
             scratch.roll_tape_opt(
                 start_seed,
-                &t_new,
+                &probe_tape,
                 total,
                 ball_limit.is_some(),
                 &mut rolled_buf,
@@ -394,14 +447,27 @@ fn refine_flip_air(
             {
                 let new_loss = loss_of(&u_new, &r_new);
                 if new_loss.is_finite() && new_loss < cur_loss {
+                    let prev_loss = cur_loss;
                     u = u_new;
                     cur_r = r_new;
                     cur_loss = new_loss;
-                    cur_tape = t_new;
-                    best_tape = Some(cur_tape.clone());
-                    best_rolled = Some(rolled_buf.clone());
+                    std::mem::swap(&mut cur_tape, &mut probe_tape);
+                    if let Some(bt) = &mut best_tape {
+                        bt.clone_from(&cur_tape);
+                    } else {
+                        best_tape = Some(cur_tape.clone());
+                    }
+                    if let Some(br) = &mut best_rolled {
+                        br.clone_from(&rolled_buf);
+                    } else {
+                        best_rolled = Some(rolled_buf.clone());
+                    }
                     lambda = (lambda * 0.5).max(1e-3);
                     jac_valid = false;
+                    accepted_steps += 1;
+                    if prev_loss - new_loss < prev_loss * 1e-3 && prev_loss - new_loss < 0.01 {
+                        break;
+                    }
                     true
                 } else {
                     false
@@ -3433,11 +3499,12 @@ fn refine_air_span_12d(
     stay_air: bool,
     two_seg_min: usize,
 ) -> Option<(Vec<Controls>, Vec<CarState>)> {
-    const TRIGGER: f32 = 0.40;
-    const GAIN: f32 = 0.15;
-    const PRIOR_W: f32 = 0.5;
+    const TRIGGER: f32 = 0.20;
+    const GAIN: f32 = 0.06;
+    const PRIOR_W: f32 = 0.4;
     const FD_STEP: f32 = 0.08;
-    const LM_ITERS: usize = 4;
+    let max_accept: usize = if cur_cost >= 0.80 { 7 } else { 4 };
+    let max_trials: usize = if cur_cost >= 0.80 { 12 } else { 7 };
 
     if cur_cost < TRIGGER || span_hi <= span_lo || span_hi > base_tape.len() {
         return None;
@@ -3486,20 +3553,20 @@ fn refine_air_span_12d(
         }
     };
 
-    let build_tape = |u: &[f32; 6]| -> Vec<Controls> {
-        let mut tried = base_tape.to_vec();
+    let build_tape_into = |u: &[f32; 6], out: &mut Vec<Controls>| {
+        out.clear();
+        out.extend_from_slice(base_tape);
         for k in span_lo..span_hi {
             // Never alter `(pitch, yaw, roll)` on a rising jump/dodge press tick.
             if base_tape[k].jump && (k == 0 || !base_tape[k - 1].jump) {
                 continue;
             }
             let off = if dim == 6 && k >= mid { 3 } else { 0 };
-            let c = &mut tried[k];
+            let c = &mut out[k];
             c.pitch = (c.pitch + u[off]).clamp(-1.0, 1.0);
             c.yaw = (c.yaw + u[off + 1]).clamp(-1.0, 1.0);
             c.roll = (c.roll + u[off + 2]).clamp(-1.0, 1.0);
         }
-        tried
     };
 
     let mut u = [0.0f32; 6];
@@ -3515,28 +3582,38 @@ fn refine_air_span_12d(
     let mut best_rolled: Option<Vec<CarState>> = None;
     let mut jac_valid = false;
     let mut jac = [[0.0f32; 12]; 6];
-    let mut cur_tape = build_tape(&u);
+    let mut cur_tape: Vec<Controls> = Vec::with_capacity(len);
+    let mut probe_tape: Vec<Controls> = Vec::with_capacity(len);
+    build_tape_into(&u, &mut cur_tape);
     let mut rolled_buf: Vec<CarState> = Vec::with_capacity(len);
 
-    for _ in 0..LM_ITERS {
+    let mut accepted_steps = 0usize;
+    for _ in 0..max_trials {
+        if accepted_steps >= max_accept {
+            break;
+        }
         if !jac_valid {
             for j in 0..dim {
                 let mut up = u;
                 up[j] += FD_STEP;
-                let mut tp = build_tape(&up);
-                let step = if tp != cur_tape {
+                build_tape_into(&up, &mut probe_tape);
+                let step = if controls_differ_quantized(&probe_tape, &cur_tape, span_lo, span_hi) {
                     FD_STEP
                 } else {
                     up = u;
                     up[j] -= FD_STEP;
-                    tp = build_tape(&up);
-                    if tp != cur_tape { -FD_STEP } else { 0.0 }
+                    build_tape_into(&up, &mut probe_tape);
+                    if controls_differ_quantized(&probe_tape, &cur_tape, span_lo, span_hi) {
+                        -FD_STEP
+                    } else {
+                        0.0
+                    }
                 };
                 if step == 0.0 {
                     jac[j] = [0.0; 12];
                     continue;
                 }
-                scratch.roll_tape_seed_into(start_seed, &tp, &mut rolled_buf);
+                scratch.roll_tape_seed_into(start_seed, &probe_tape, &mut rolled_buf);
                 if !valid_roll(&rolled_buf) {
                     jac[j] = [0.0; 12];
                     continue;
@@ -3588,11 +3665,11 @@ fn refine_air_span_12d(
         for j in 0..dim {
             u_new[j] = (u[j] + delta[j]).clamp(-2.0, 2.0);
         }
-        let t_new = build_tape(&u_new);
-        let accepted = if t_new != cur_tape {
+        build_tape_into(&u_new, &mut probe_tape);
+        let accepted = if controls_differ_quantized(&probe_tape, &cur_tape, span_lo, span_hi) {
             scratch.roll_tape_opt(
                 start_seed,
-                &t_new,
+                &probe_tape,
                 len,
                 ball_limit.is_some(),
                 &mut rolled_buf,
@@ -3610,14 +3687,27 @@ fn refine_air_span_12d(
             {
                 let new_loss = loss_of(&u_new, &r_new);
                 if new_loss.is_finite() && new_loss < cur_loss {
+                    let prev_loss = cur_loss;
                     u = u_new;
                     r = r_new;
                     cur_loss = new_loss;
-                    cur_tape = t_new;
-                    best_tape = Some(cur_tape.clone());
-                    best_rolled = Some(rolled_buf.clone());
+                    std::mem::swap(&mut cur_tape, &mut probe_tape);
+                    if let Some(bt) = &mut best_tape {
+                        bt.clone_from(&cur_tape);
+                    } else {
+                        best_tape = Some(cur_tape.clone());
+                    }
+                    if let Some(br) = &mut best_rolled {
+                        br.clone_from(&rolled_buf);
+                    } else {
+                        best_rolled = Some(rolled_buf.clone());
+                    }
                     lambda = (lambda * 0.5).max(1e-3);
                     jac_valid = false;
+                    accepted_steps += 1;
+                    if prev_loss - new_loss < prev_loss * 1e-3 && prev_loss - new_loss < 0.01 {
+                        break;
+                    }
                     true
                 } else {
                     false
@@ -3680,7 +3770,8 @@ fn refine_ground_analog(
     const ANALOG_GAIN: f32 = 0.05;
     const PRIOR_W: [f32; 5] = [0.40, 0.40, 0.45, 0.45, 0.65];
     const FD_STEP: f32 = 0.08;
-    const LM_ITERS: usize = 4;
+    let max_accept: usize = if cur_cost >= 0.35 { 8 } else { 5 };
+    let max_trials: usize = if cur_cost >= 0.35 { 14 } else { 9 };
 
     let len = base_tape.len();
     if cur_cost < ANALOG_TRIGGER || len == 0 || base_rolled.len() < len {
@@ -3762,11 +3853,20 @@ fn refine_ground_analog(
                     {
                         seed_cost = c;
                         r = rc;
-                        seed_tape = cand.to_vec();
+                        seed_tape.clear();
+                        seed_tape.extend_from_slice(cand);
                         cur_rolled.clear();
                         cur_rolled.extend_from_slice(&rolled_buf);
-                        best_tape = Some(seed_tape.clone());
-                        best_rolled = Some(rolled_buf.clone());
+                        if let Some(bt) = &mut best_tape {
+                            bt.clone_from(&seed_tape);
+                        } else {
+                            best_tape = Some(seed_tape.clone());
+                        }
+                        if let Some(br) = &mut best_rolled {
+                            br.clone_from(&rolled_buf);
+                        } else {
+                            best_rolled = Some(rolled_buf.clone());
+                        }
                     }
                 }
             };
@@ -3853,19 +3953,23 @@ fn refine_ground_analog(
     let mut probe_tape: Vec<Controls> = Vec::with_capacity(len);
     build_tape_into(&u, &mut cur_tape);
 
-    for _ in 0..LM_ITERS {
+    let mut accepted_steps = 0usize;
+    for _ in 0..max_trials {
+        if accepted_steps >= max_accept {
+            break;
+        }
         if !jac_valid {
             for j in 0..dim {
                 let mut up = u;
                 up[j] += FD_STEP;
                 build_tape_into(&up, &mut probe_tape);
-                let step = if probe_tape != cur_tape {
+                let step = if controls_differ_quantized(&probe_tape, &cur_tape, 0, len) {
                     FD_STEP
                 } else {
                     up = u;
                     up[j] -= FD_STEP;
                     build_tape_into(&up, &mut probe_tape);
-                    if probe_tape != cur_tape {
+                    if controls_differ_quantized(&probe_tape, &cur_tape, 0, len) {
                         -FD_STEP
                     } else {
                         0.0
@@ -3932,7 +4036,7 @@ fn refine_ground_analog(
             u_new[j] = (u[j] + delta[j]).clamp(-bound, bound);
         }
         build_tape_into(&u_new, &mut probe_tape);
-        let accepted = if probe_tape != cur_tape {
+        let accepted = if controls_differ_quantized(&probe_tape, &cur_tape, 0, len) {
             scratch.roll_tape_opt(
                 start_seed,
                 &probe_tape,
@@ -3954,16 +4058,29 @@ fn refine_ground_analog(
             {
                 let new_loss = loss_of(&u_new, &r_new);
                 if new_loss.is_finite() && new_loss < cur_loss {
+                    let prev_loss = cur_loss;
                     u = u_new;
                     r = r_new;
                     cur_loss = new_loss;
                     std::mem::swap(&mut cur_tape, &mut probe_tape);
                     cur_rolled.clear();
                     cur_rolled.extend_from_slice(&rolled_buf);
-                    best_tape = Some(cur_tape.clone());
-                    best_rolled = Some(rolled_buf.clone());
+                    if let Some(bt) = &mut best_tape {
+                        bt.clone_from(&cur_tape);
+                    } else {
+                        best_tape = Some(cur_tape.clone());
+                    }
+                    if let Some(br) = &mut best_rolled {
+                        br.clone_from(&rolled_buf);
+                    } else {
+                        best_rolled = Some(rolled_buf.clone());
+                    }
                     lambda = (lambda * 0.5).max(1e-3);
                     jac_valid = false;
+                    accepted_steps += 1;
+                    if prev_loss - new_loss < prev_loss * 1e-3 && prev_loss - new_loss < 0.01 {
+                        break;
+                    }
                     true
                 } else {
                     false
@@ -4862,5 +4979,96 @@ mod tests {
         let outlier_gain = robust_cost(90.0, k) - robust_cost(78.0, k);
         let clean_break = robust_cost(12.0, k) - robust_cost(0.05, k);
         assert!(clean_break > 5.0 * outlier_gain);
+    }
+
+    #[test]
+    fn controls_differ_quantized_tracks_axis_quantization_bounds_and_buttons() {
+        let base = Controls {
+            throttle: 0.0,
+            steer: -0.5,
+            pitch: 1.0,
+            yaw: 0.0,
+            roll: -0.5,
+            jump: false,
+            boost: false,
+            handbrake: false,
+        };
+        let a = [base; 4];
+
+        // Identical floats and empty/inverted spans -> false.
+        assert!(!controls_differ_quantized(&a, &a, 0, a.len()));
+        assert!(!controls_differ_quantized(&a, &a, 2, 2));
+        assert!(!controls_differ_quantized(&a, &a, 3, 1));
+
+        // Sub-quantization float tweaks on every analog axis that map to the same byte -> false.
+        assert_eq!(quantize_axis_byte(0.0), quantize_axis_byte(0.001));
+        assert_eq!(quantize_axis_byte(-0.5), quantize_axis_byte(-0.501));
+        assert_eq!(quantize_axis_byte(1.0), quantize_axis_byte(0.999));
+        assert_eq!(quantize_axis_byte(-1.0), quantize_axis_byte(-0.999));
+        let mut sub_q = a;
+        sub_q[1].throttle = 0.001;
+        sub_q[1].steer = -0.501;
+        sub_q[1].pitch = 0.999;
+        sub_q[2].yaw = 0.001;
+        sub_q[2].roll = -0.501;
+        assert_ne!(a, sub_q);
+        assert!(!controls_differ_quantized(&a, &sub_q, 0, a.len()));
+
+        // Asymmetric negated-pitch quantization (RocketSim quantizes `-pitch` for flip cancel/dodge).
+        for (p1, p2) in [
+            (0.5_f32, 0.505_f32),
+            (-0.75_f32, -0.753_f32),
+            (0.0_f32, 0.00392_f32),
+        ] {
+            assert_eq!(quantize_axis_byte(p1), quantize_axis_byte(p2));
+            assert_ne!(quantize_axis_byte(-p1), quantize_axis_byte(-p2));
+            let mut pa = a;
+            let mut pb = a;
+            pa[1].pitch = p1;
+            pb[1].pitch = p2;
+            assert!(controls_differ_quantized(&pa, &pb, 1, 2));
+            assert!(!controls_differ_quantized(&pa, &pb, 2, 4));
+        }
+
+        // Crossing a quantization boundary on each analog axis inside [lo, hi) -> true.
+        assert_ne!(quantize_axis_byte(0.0), quantize_axis_byte(0.01));
+        assert_ne!(quantize_axis_byte(-0.5), quantize_axis_byte(-0.51));
+        assert_ne!(quantize_axis_byte(1.0), quantize_axis_byte(0.99));
+        for axis in 0..5 {
+            let mut b = a;
+            match axis {
+                0 => b[1].throttle = 0.01,
+                1 => b[1].steer = -0.51,
+                2 => b[1].pitch = 0.99,
+                3 => b[1].yaw = 0.01,
+                _ => b[1].roll = -0.51,
+            }
+            assert!(controls_differ_quantized(&a, &b, 1, 3));
+            // Change outside [lo, hi) -> false.
+            assert!(!controls_differ_quantized(&a, &b, 2, 4));
+            assert!(!controls_differ_quantized(&a, &b, 0, 1));
+        }
+
+        // Changes strictly outside [lo, hi) (before `lo` and at/after `hi`) -> false.
+        let mut outside = a;
+        outside[0].pitch = -1.0;
+        outside[3].throttle = 1.0;
+        outside[0].jump = true;
+        outside[3].boost = true;
+        assert!(!controls_differ_quantized(&a, &outside, 1, 3));
+        assert!(controls_differ_quantized(&a, &outside, 0, 4));
+
+        // Discrete bool changes inside [lo, hi) -> true, outside -> false.
+        for btn in 0..3 {
+            let mut b = a;
+            match btn {
+                0 => b[2].jump = true,
+                1 => b[2].boost = true,
+                _ => b[2].handbrake = true,
+            }
+            assert!(controls_differ_quantized(&a, &b, 1, 3));
+            assert!(!controls_differ_quantized(&a, &b, 0, 2));
+            assert!(!controls_differ_quantized(&a, &b, 3, 4));
+        }
     }
 }

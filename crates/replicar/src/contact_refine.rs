@@ -47,9 +47,10 @@ const HANDBRAKE_REACH: usize = 6;
 const BOOST_PER_TICK: f32 = 100.0 / 3.0 / 120.0;
 const CHANGE_WORTH: f32 = 0.5;
 const CHANGE_MOVES: usize = 3;
-/// Post-touch ball error weights (100 UU/s ball vel ~= 8 UU, 10 UU ball pos ~= 8 UU).
+/// Post-touch ball error weights (100 UU/s ball vel ~= 8 UU, 10 UU ball pos ~= 8 UU, 1 rad/s spin ~= 1 UU).
 const BALL_VEL_WEIGHT: f32 = 0.08;
 const BALL_POS_WEIGHT: f32 = 0.8;
+const BALL_ANG_WEIGHT: f32 = 1.0;
 /// Regularized continuous LM settings.
 const LM_ITERS: usize = 4;
 const LM_FD_STEP: f32 = 0.08;
@@ -163,7 +164,8 @@ fn linear_error(state: &CarState, target: &Car) -> f32 {
 fn ball_error(state: &BallState, target: &Body) -> f32 {
     let pos = (state.phys.pos - Vec3A::from(target.position)).length();
     let vel = (state.phys.vel - Vec3A::from(target.velocity)).length();
-    let total = BALL_POS_WEIGHT * pos + BALL_VEL_WEIGHT * vel;
+    let ang = (state.phys.ang_vel - Vec3A::from(target.angular_velocity)).length();
+    let total = BALL_POS_WEIGHT * pos + BALL_VEL_WEIGHT * vel + BALL_ANG_WEIGHT * ang;
     if total.is_finite() {
         total
     } else {
@@ -1476,8 +1478,8 @@ fn ground_seq_matches(orig_ground: &[bool], cs: &[CarState]) -> bool {
             .all(|(&g, s)| s.is_on_ground() == g)
 }
 
-/// Evaluates the full-scene LM residual vector (12 car + 6*ball_targets + `dim` prior), balanced across
-/// position, velocity, geodesic orientation, angular velocity, and post-touch ball state.
+/// Evaluates the full-scene LM residual vector (12 car + 9*ball_targets + `dim` prior), balanced across
+/// position, velocity, geodesic orientation, angular velocity, and post-touch ball state (pos, vel, spin).
 fn lm_residual(
     ctx: &LmCtx<'_>,
     cs: &[CarState],
@@ -1496,7 +1498,7 @@ fn lm_residual(
         if n > 5.5 { w * (5.5 / n) } else { w }
     };
     let dw = (sim_ang - Vec3A::from(ctx.target.body.angular_velocity)) * 4.0;
-    let mut r = Vec::with_capacity(12 + ctx.bts.len() * 6 + ctx.dim);
+    let mut r = Vec::with_capacity(12 + ctx.bts.len() * 9 + ctx.dim);
     r.extend_from_slice(&[
         dp.x, dp.y, dp.z, dv.x, dv.y, dv.z, dr.x, dr.y, dr.z, dw.x, dw.y, dw.z,
     ]);
@@ -1506,7 +1508,8 @@ fn lm_residual(
             let tb = &ctx.frames[be].state.ball.body;
             let bp = (sb.phys.pos - Vec3A::from(tb.position)) * (BALL_POS_WEIGHT * 1.5);
             let bv = (sb.phys.vel - Vec3A::from(tb.velocity)) * (BALL_VEL_WEIGHT * 1.5);
-            r.extend_from_slice(&[bp.x, bp.y, bp.z, bv.x, bv.y, bv.z]);
+            let ba = (sb.phys.ang_vel - Vec3A::from(tb.angular_velocity)) * (BALL_ANG_WEIGHT * 1.5);
+            r.extend_from_slice(&[bp.x, bp.y, bp.z, bv.x, bv.y, bv.z, ba.x, ba.y, ba.z]);
         }
     }
     for &p in params.iter().take(ctx.dim) {
@@ -1591,7 +1594,12 @@ fn refine_contact_analog(
 
     let mut lambda = 0.5f64;
 
-    for _ in 0..LM_ITERS {
+    let iters = if ctx.bts.is_empty() {
+        LM_ITERS
+    } else {
+        LM_ITERS + 2
+    };
+    for _ in 0..iters {
         let cur_tape = apply_analog(
             &seed_tape,
             ctx.span_lo,
@@ -2417,5 +2425,22 @@ mod tests {
         assert_eq!(owner_for_row(&placed, 24), Some(1));
         assert_eq!(owner_for_row(&placed, 25), Some(2));
         assert_eq!(owner_for_row(&placed, 30), Some(3));
+    }
+
+    #[test]
+    fn ball_error_includes_spin_error() {
+        let target = Body {
+            position: [0.0, 0.0, 93.0],
+            velocity: [100.0, 0.0, 0.0],
+            angular_velocity: [0.0, 0.0, 0.0],
+            rotation: [0.0, 0.0, 0.0, 1.0],
+        };
+        let mut state = BallState::default();
+        state.phys.pos = Vec3A::new(0.0, 0.0, 93.0);
+        state.phys.vel = Vec3A::new(100.0, 0.0, 0.0);
+        assert!(ball_error(&state, &target) < 1e-6);
+
+        state.phys.ang_vel = Vec3A::new(0.0, 2.0, 0.0);
+        assert!((ball_error(&state, &target) - 2.0 * BALL_ANG_WEIGHT).abs() < 1e-5);
     }
 }
