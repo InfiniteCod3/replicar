@@ -16,6 +16,8 @@ pub mod decode;
 mod diagnostics_columns;
 mod error;
 mod fast_air;
+mod fast_mesh;
+mod fast_pads;
 mod fast_plane;
 pub mod hitbox;
 mod holds;

@@ -1,8 +1,8 @@
 //! When the observed throttle, steer, handbrake and boost changes took effect.
 
-use glam::{Quat, Vec3A};
+use glam::{Mat3A, Quat, Vec3A};
 use replicar_format::FrameIndex;
-use rocketsim::{Arena, CarControls};
+use rocketsim::{ActivationState, Arena, BallState, CarControls, CarState, GameMode};
 
 use super::ground_controls::{GroundTarget, refine_ground_controls, rot_err_vec};
 use super::jump_timing::WIDE_MIN_SHIFT;
@@ -10,7 +10,10 @@ use super::{
     FitContext, GroundSchedule, network_controls, prepare_ball_mode, same_car, seed_car, vec3,
 };
 use crate::decode::NetworkCar;
-use crate::fast_air::{BallClearance, ball_can_touch_any_surface, quantize_axis_byte};
+use crate::fast_air::{
+    BallClearance, ball_can_touch_any_surface, quantize_axis_byte, stock_geometry_index,
+};
+use crate::fast_mesh::{FastMeshCar, SoccarStaticWorld, soccar_static_world};
 use crate::fast_plane::{FastPlaneCar, FastPlaneConfig, select_plane_for_pos};
 use crate::infer::FitQuery;
 
@@ -88,6 +91,427 @@ pub(super) fn quantized_tape_eq(a: &[TickCtrl], b: &[TickCtrl]) -> bool {
         && a.iter()
             .zip(b.iter())
             .all(|(&x, &y)| pack_quantized_ctrl(x) == pack_quantized_ctrl(y))
+}
+
+/// Maximum fast-rollout horizon (ticks) tracked on the stack across `infer/fits/` (`ground_timing`
+/// up to 42, `ground_controls` up to 32, `ground_flip` up to 45, `jump_timing` up to 36).
+pub(super) const MAX_FAST_BALL_STEPS: usize = 64;
+
+/// Center-to-center car-ball clearance radius (UU) proven strictly above discrete narrowphase and
+/// wheel-ray reach for all 7 stock RocketSim presets against an exact RocketSim 0.4.0 ball rollout.
+const EXACT_BALL_CLEAR_R: f32 = 200.0;
+const EXACT_BALL_CLEAR_R_SQ: f32 = EXACT_BALL_CLEAR_R * EXACT_BALL_CLEAR_R;
+const EXACT_BALL_EARLY_REJECT_SQ: f32 = (EXACT_BALL_CLEAR_R - 1.0) * (EXACT_BALL_CLEAR_R - 1.0);
+
+/// Returns `true` when `scratch` is a single-car Soccar arena without active boost pads, so
+/// [`FastPlaneCar`] and [`FastMeshCar`] match `Arena::step_tick()` bit-for-bit.
+#[inline]
+pub(super) fn is_soccar_fast_arena(scratch: &Arena) -> bool {
+    scratch.game_mode() == GameMode::Soccar
+        && scratch.num_cars() == 1
+        && !scratch.mutator_config().boost_pads_enabled
+}
+
+/// Returns the cached [`SoccarStaticWorld`] only when `scratch` is eligible for Soccar fast
+/// stepping (never querying Soccar meshes for `TheVoid` or multi-car/pad-enabled arenas).
+#[inline]
+pub(super) fn soccar_world_for(scratch: &Arena) -> Option<&'static SoccarStaticWorld> {
+    is_soccar_fast_arena(scratch)
+        .then(soccar_static_world)
+        .flatten()
+}
+
+/// Pure-Rust single-car stepper that starts on [`FastPlaneCar`] inside flat plane interiors and
+/// seamlessly promotes to [`FastMeshCar`] (via [`FastMeshCar::new_from_plane`]) on boundary exit,
+/// or initializes directly on [`FastMeshCar::new_refreshed`] on backwalls, corners, ramps, and
+/// goals.
+#[derive(Clone, Copy)]
+pub(super) enum FastCar {
+    Plane(FastPlaneCar),
+    Mesh(FastMeshCar),
+}
+
+impl FastCar {
+    #[inline]
+    pub(super) fn init(
+        state: &CarState,
+        cfg: &FastPlaneConfig,
+        soccar: bool,
+        world: Option<&SoccarStaticWorld>,
+    ) -> Option<Self> {
+        if !soccar || !FastPlaneCar::can_start(state) {
+            return None;
+        }
+        if cfg.within_plane_margin()
+            && let Some(plane) = select_plane_for_pos(state.phys.pos)
+        {
+            return Some(Self::Plane(FastPlaneCar::new(*state, cfg, plane)));
+        }
+        FastMeshCar::new_refreshed(*state, cfg, world?).map(Self::Mesh)
+    }
+
+    #[inline]
+    pub(super) const fn state(&self) -> &CarState {
+        match self {
+            Self::Plane(c) => &c.state,
+            Self::Mesh(c) => &c.state,
+        }
+    }
+
+    #[inline]
+    pub(super) fn into_state(self) -> CarState {
+        match self {
+            Self::Plane(c) => c.state,
+            Self::Mesh(c) => c.state,
+        }
+    }
+
+    #[inline]
+    pub(super) fn step_tick(
+        &mut self,
+        cfg: &FastPlaneConfig,
+        world: Option<&SoccarStaticWorld>,
+        controls: CarControls,
+    ) -> bool {
+        match self {
+            Self::Plane(fast) => {
+                let prev = *fast;
+                if fast.step_tick(cfg, controls) {
+                    return true;
+                }
+                if let Some(w) = world
+                    && FastMeshCar::can_start(&prev.state)
+                {
+                    let mut mesh = FastMeshCar::new_from_plane(prev);
+                    if mesh.step_tick(cfg, w, controls) {
+                        *self = Self::Mesh(mesh);
+                        return true;
+                    }
+                }
+                false
+            }
+            Self::Mesh(mesh) => world.is_some_and(|w| mesh.step_tick(cfg, w, controls)),
+        }
+    }
+}
+
+#[inline]
+fn ball_phys_finite(ball: &BallState) -> bool {
+    ball.phys.pos.is_finite()
+        && ball.phys.vel.is_finite()
+        && ball.phys.ang_vel.is_finite()
+        && ball.phys.rot_mat.x_axis.is_finite()
+        && ball.phys.rot_mat.y_axis.is_finite()
+        && ball.phys.rot_mat.z_axis.is_finite()
+        && ball.deactivation_time.is_finite()
+}
+
+#[inline]
+fn dummy_demoed_car() -> CarState {
+    let mut car = CarState::DEFAULT;
+    car.phys.pos = Vec3A::new(0.0, 20_000.0, 1000.0);
+    car.phys.vel = Vec3A::ZERO;
+    car.phys.ang_vel = Vec3A::ZERO;
+    car.phys.rot_mat = Mat3A::IDENTITY;
+    car.is_demoed = true;
+    car.demo_respawn_timer = 1.0e9;
+    car
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BallCacheState {
+    Uninit,
+    Ready,
+    Invalid,
+}
+
+/// Zero-extra-arena lazy exact RocketSim 0.4.0 ball trajectory cache reused across candidate
+/// rollouts in a fit interval.
+///
+/// Only populated on the first conservative [`BallClearance`] miss when `near_ball` is `true`,
+/// reusing `scratch` directly with car 0 parked permanently demoed at `(0, 20_000, 1000)` so
+/// RocketSim stays on the non-`ball_only` 1-car dispatch/solver path without allocating a second
+/// [`Arena`].
+pub(super) struct ExactBallCache {
+    ball: BallState,
+    ball_clr: BallClearance,
+    max_horizon: usize,
+    near_ball: bool,
+    eligible: bool,
+    state: BallCacheState,
+    /// Contiguous valid prefix `0..states.len()` where every tick has finite physics and
+    /// `activation_state != ActivationState::WantsDeactivation`.
+    states: Vec<BallState>,
+}
+
+impl ExactBallCache {
+    #[inline]
+    pub(super) fn new(
+        scratch: &Arena,
+        car_state: &CarState,
+        ball: BallState,
+        max_horizon: usize,
+        near_ball: bool,
+        can_boost: bool,
+        can_jump: bool,
+    ) -> Self {
+        let is_stock = scratch.num_cars() == 1
+            && stock_geometry_index(scratch.cars()[0].get_config()).is_some();
+        let default_ball_r = scratch.mutator_config().ball_radius
+            <= rocketsim::consts::ball::get_radius(GameMode::Soccar);
+        let eligible = near_ball && is_soccar_fast_arena(scratch) && is_stock && default_ball_r;
+        let ball_clr = if !near_ball {
+            BallClearance::Clear
+        } else if !is_stock || !default_ball_r {
+            BallClearance::Unknown
+        } else {
+            match BallClearance::new(car_state, &ball, max_horizon, can_boost, can_jump) {
+                // `BallClearance::Clear` uses `car_motion_aabb` (`a_max <= 8500 UU/s^2`), which
+                // can underestimate centripetal deflection on curved `FastMeshCar` ramps; while
+                // `ball_can_touch_any_surface` (`near_ball`) is `true`, verify realized car
+                // positions against the ball's isotropic `Expanding` bound instead.
+                BallClearance::Clear => {
+                    let bp = ball.phys.pos;
+                    let bv = ball.phys.vel;
+                    if bp.is_finite() && bv.is_finite() {
+                        BallClearance::Expanding {
+                            bp,
+                            spd: bv.length().min(6000.0),
+                        }
+                    } else {
+                        BallClearance::Unknown
+                    }
+                }
+                other => other,
+            }
+        };
+        let state = if !near_ball {
+            BallCacheState::Ready
+        } else if !eligible
+            || ball.activation_state == ActivationState::WantsDeactivation
+            || !ball_phys_finite(&ball)
+        {
+            BallCacheState::Invalid
+        } else {
+            BallCacheState::Uninit
+        };
+        Self {
+            ball,
+            ball_clr,
+            max_horizon,
+            near_ball,
+            eligible,
+            state,
+            states: Vec::new(),
+        }
+    }
+
+    #[inline]
+    pub(super) fn matches(
+        &self,
+        ball: &BallState,
+        near_ball: bool,
+        required_horizon: usize,
+    ) -> bool {
+        self.near_ball == near_ball
+            && self.max_horizon >= required_horizon
+            && self.ball.phys.pos.to_array().map(f32::to_bits)
+                == ball.phys.pos.to_array().map(f32::to_bits)
+            && self.ball.phys.vel.to_array().map(f32::to_bits)
+                == ball.phys.vel.to_array().map(f32::to_bits)
+            && self.ball.phys.ang_vel.to_array().map(f32::to_bits)
+                == ball.phys.ang_vel.to_array().map(f32::to_bits)
+            && self.ball.phys.rot_mat.x_axis.to_array().map(f32::to_bits)
+                == ball.phys.rot_mat.x_axis.to_array().map(f32::to_bits)
+            && self.ball.phys.rot_mat.y_axis.to_array().map(f32::to_bits)
+                == ball.phys.rot_mat.y_axis.to_array().map(f32::to_bits)
+            && self.ball.phys.rot_mat.z_axis.to_array().map(f32::to_bits)
+                == ball.phys.rot_mat.z_axis.to_array().map(f32::to_bits)
+            && self.ball.tick_count_since_kickoff == ball.tick_count_since_kickoff
+            && self.ball.activation_state == ball.activation_state
+            && self.ball.deactivation_time.to_bits() == ball.deactivation_time.to_bits()
+    }
+
+    /// Checks that `positions[step]` (and all prior `positions[..step]` when upgrading lazily to
+    /// exact ball clearance) stay strictly clear of the ball with no `WantsDeactivation` tick on
+    /// `0..=step`.
+    #[inline]
+    pub(super) fn check_step(
+        &mut self,
+        scratch: &mut Arena,
+        ball_parked: &mut bool,
+        positions: &[Vec3A],
+        step: usize,
+        using_exact: &mut bool,
+    ) -> bool {
+        if !self.near_ball {
+            return true;
+        }
+        if self.ball.activation_state == ActivationState::WantsDeactivation {
+            self.state = BallCacheState::Invalid;
+            return false;
+        }
+        let pos = positions[step];
+        if !pos.is_finite() {
+            return false;
+        }
+        if *using_exact {
+            return self.check_single_exact(pos, step);
+        }
+        if self.state == BallCacheState::Ready {
+            *using_exact = true;
+            return self.check_prefix_exact(positions, step);
+        }
+        if self.ball_clr.is_clear_at(pos, step) {
+            return true;
+        }
+        if !self.ensure_populated(scratch, ball_parked, positions[0]) {
+            return false;
+        }
+        *using_exact = true;
+        self.check_prefix_exact(positions, step)
+    }
+
+    fn ensure_populated(
+        &mut self,
+        scratch: &mut Arena,
+        ball_parked: &mut bool,
+        start_pos: Vec3A,
+    ) -> bool {
+        match self.state {
+            BallCacheState::Ready => return true,
+            BallCacheState::Invalid => return false,
+            BallCacheState::Uninit => {}
+        }
+        if !self.eligible
+            || !is_soccar_fast_arena(scratch)
+            || !start_pos.is_finite()
+            || !ball_phys_finite(&self.ball)
+        {
+            self.state = BallCacheState::Invalid;
+            return false;
+        }
+        if self.ball.phys.pos.abs().max_element() < 100_000.0
+            && (start_pos - self.ball.phys.pos).length_squared() <= EXACT_BALL_EARLY_REJECT_SQ
+        {
+            return false;
+        }
+        *ball_parked = false;
+        scratch.seed_car_state(0, dummy_demoed_car());
+        scratch.set_ball_state(BallState::DEFAULT);
+        scratch.refresh_car_contact_state(0);
+        scratch.clear_persistent_manifolds();
+        scratch.set_ball_state(self.ball);
+        let b0 = *scratch.get_ball_state();
+        if b0.activation_state == ActivationState::WantsDeactivation || !ball_phys_finite(&b0) {
+            scratch.refresh_car_contact_state(0);
+            scratch.clear_persistent_manifolds();
+            self.state = BallCacheState::Invalid;
+            return false;
+        }
+        self.states.clear();
+        self.states.reserve(self.max_horizon + 1);
+        self.states.push(b0);
+        for _ in 0..self.max_horizon {
+            scratch.step_tick();
+            let bs = *scratch.get_ball_state();
+            if bs.activation_state == ActivationState::WantsDeactivation || !ball_phys_finite(&bs) {
+                break;
+            }
+            self.states.push(bs);
+        }
+        // Leave `scratch`'s ball restored at `self.ball` with refreshed broadphase AABBs and zero
+        // stale manifolds so any subsequent Bullet fallback starts cleanly.
+        scratch.set_ball_state(self.ball);
+        scratch.refresh_car_contact_state(0);
+        scratch.clear_persistent_manifolds();
+        self.state = BallCacheState::Ready;
+        true
+    }
+
+    #[inline]
+    fn check_prefix_exact(&self, positions: &[Vec3A], step: usize) -> bool {
+        let Some(slice) = self.states.get(..=step) else {
+            return false;
+        };
+        for (&pos, bs) in positions[..=step].iter().zip(slice.iter()) {
+            if bs.activation_state == ActivationState::WantsDeactivation
+                || !pos.is_finite()
+                || (pos - bs.phys.pos).length_squared() <= EXACT_BALL_CLEAR_R_SQ
+            {
+                return false;
+            }
+        }
+        true
+    }
+
+    #[inline]
+    fn check_single_exact(&self, pos: Vec3A, step: usize) -> bool {
+        self.states.get(step).is_some_and(|bs| {
+            bs.activation_state != ActivationState::WantsDeactivation
+                && pos.is_finite()
+                && (pos - bs.phys.pos).length_squared() > EXACT_BALL_CLEAR_R_SQ
+        })
+    }
+
+    #[cfg(test)]
+    pub(super) fn is_populated(&self) -> bool {
+        self.state == BallCacheState::Ready && !self.states.is_empty()
+    }
+
+    #[cfg(test)]
+    pub(super) fn is_invalid(&self) -> bool {
+        self.state == BallCacheState::Invalid
+    }
+
+    #[cfg(test)]
+    pub(super) fn exact_len(&self) -> usize {
+        self.states.len()
+    }
+}
+
+/// Rolls `fast` forward over `tape`, seamlessly promoting `FastPlaneCar -> FastMeshCar` on plane
+/// exit and checking ball clearance at ticks `0..=tape.len()` via `ball_cache`.
+#[allow(clippy::too_many_arguments)]
+#[inline]
+pub(super) fn roll_fast_ground(
+    mut fast: FastCar,
+    fast_cfg: &FastPlaneConfig,
+    world: Option<&SoccarStaticWorld>,
+    scratch: &mut Arena,
+    ball_parked: &mut bool,
+    ball_cache: &mut ExactBallCache,
+    tape: &[TickCtrl],
+    mut on_step: impl FnMut(usize, &CarState),
+) -> Option<FastCar> {
+    if tape.len() > MAX_FAST_BALL_STEPS {
+        return None;
+    }
+    let mut positions = [Vec3A::ZERO; MAX_FAST_BALL_STEPS + 1];
+    positions[0] = fast.state().phys.pos;
+    let mut using_exact = false;
+    if !ball_cache.check_step(scratch, ball_parked, &positions, 0, &mut using_exact) {
+        return None;
+    }
+    for (k, c) in tape.iter().enumerate() {
+        let ctrl = CarControls {
+            throttle: c.throttle,
+            steer: c.steer,
+            handbrake: c.handbrake,
+            boost: c.boost,
+            ..CarControls::default()
+        };
+        if !fast.step_tick(fast_cfg, world, ctrl) {
+            return None;
+        }
+        let step = k + 1;
+        positions[step] = fast.state().phys.pos;
+        if !ball_cache.check_step(scratch, ball_parked, &positions, step, &mut using_exact) {
+            return None;
+        }
+        on_step(k, fast.state());
+    }
+    Some(fast)
 }
 
 /// Sweeps `SHIFTS` outward from `preferred`, returning `(chosen_shift, chosen_cost, recorded_shift)`.
@@ -530,28 +954,35 @@ pub(in crate::infer) fn fit_ground_timing(
     let near_ball = ball_can_touch_any_surface(state, &scratch_ball, max_horizon, can_boost, false);
     prepare_ball_mode(scratch, ball_parked, near_ball.then_some(scratch_ball));
     let fast_cfg = FastPlaneConfig::for_config(*scratch.cars()[0].get_config());
-    let ball_clr = BallClearance::new(state, &scratch_ball, max_horizon, can_boost, false);
-    let fast_init = (FastPlaneCar::can_start(state) && ball_clr.is_clear_at(state.phys.pos, 0))
-        .then(|| select_plane_for_pos(state.phys.pos))
-        .flatten()
-        .map(|plane| FastPlaneCar::new(*state, &fast_cfg, plane));
-    let eval_tape = |scratch: &mut Arena, tape: &[TickCtrl]| -> (f32, f32) {
-        let fast_end = fast_init.and_then(|mut fast| {
-            for (k, c) in tape.iter().enumerate() {
-                let ctrl = CarControls {
-                    throttle: c.throttle,
-                    steer: c.steer,
-                    handbrake: c.handbrake,
-                    boost: c.boost,
-                    ..CarControls::default()
-                };
-                if !fast.step_tick(&fast_cfg, ctrl)
-                    || !ball_clr.is_clear_at(fast.state.phys.pos, k + 1)
-                {
-                    return None;
-                }
-            }
-            Some(fast.state)
+    let soccar_fast = is_soccar_fast_arena(scratch);
+    let world = soccar_world_for(scratch);
+    let mut ball_cache = ExactBallCache::new(
+        scratch,
+        state,
+        scratch_ball,
+        max_horizon,
+        near_ball,
+        can_boost,
+        false,
+    );
+    let fast_init = FastCar::init(state, &fast_cfg, soccar_fast, world);
+    let eval_tape = |scratch: &mut Arena,
+                     ball_parked: &mut bool,
+                     ball_cache: &mut ExactBallCache,
+                     tape: &[TickCtrl]|
+     -> (f32, f32) {
+        let fast_end = fast_init.and_then(|init| {
+            roll_fast_ground(
+                init,
+                &fast_cfg,
+                world,
+                scratch,
+                ball_parked,
+                ball_cache,
+                tape,
+                |_, _| {},
+            )
+            .map(FastCar::into_state)
         });
         let end = if let Some(st) = fast_end {
             st
@@ -619,13 +1050,13 @@ pub(in crate::infer) fn fit_ground_timing(
             {
                 return cost;
             }
-            let (cost, _) = eval_tape(scratch, &cand_arr[..n_ticks]);
+            let (cost, _) = eval_tape(scratch, ball_parked, &mut ball_cache, &cand_arr[..n_ticks]);
             simulated.push((cand_key, h, cost));
             cost
         })?
     } else {
         fill_tape_for_shift(shift_hint, None, &mut cand_arr[..n_ticks]);
-        let (cost, _) = eval_tape(scratch, &cand_arr[..n_ticks]);
+        let (cost, _) = eval_tape(scratch, ball_parked, &mut ball_cache, &cand_arr[..n_ticks]);
         (shift_hint, cost, None)
     };
     let mut tape_arr = [ZERO_CTRL; MAX_TICKS];
@@ -648,7 +1079,8 @@ pub(in crate::infer) fn fit_ground_timing(
             let from = entries[i].0 + shift + 1;
             for tau in from.max(t_a + 1)..to.min(t_c + 1) {
                 fill_tape_for_shift(shift, Some((tau, to)), &mut cand_arr[..n_ticks]);
-                let (cost, _) = eval_tape(scratch, &cand_arr[..n_ticks]);
+                let (cost, _) =
+                    eval_tape(scratch, ball_parked, &mut ball_cache, &cand_arr[..n_ticks]);
                 if cost < release_cost - 1e-6 {
                     release = Some((tau, to));
                     release_cost = cost;
@@ -785,11 +1217,17 @@ pub(in crate::infer) fn fit_ground_timing(
         None
     };
     #[derive(Clone, Copy)]
+    struct FastMid {
+        car: FastCar,
+        pos_hist: [Vec3A; MAX_TICKS + 1],
+        using_exact: bool,
+    }
+    #[derive(Clone, Copy)]
     struct Eval1 {
         phys1: f32,
         eb1: f32,
         latched1: bool,
-        fast_mid: Option<FastPlaneCar>,
+        fast_mid: Option<FastMid>,
     }
     #[derive(Clone, Copy)]
     struct Eval2 {
@@ -799,8 +1237,21 @@ pub(in crate::infer) fn fit_ground_timing(
         eb2: Option<f32>,
         latched1: bool,
     }
-    let eval_2_p1 = |scratch: &mut Arena, cand: &[TickCtrl]| -> Eval1 {
+    let eval_2_p1 = |scratch: &mut Arena,
+                     ball_parked: &mut bool,
+                     ball_cache: &mut ExactBallCache,
+                     cand: &[TickCtrl]|
+     -> Eval1 {
         let fast_mid = fast_init.and_then(|mut fast| {
+            if cand.len() > MAX_TICKS {
+                return None;
+            }
+            let mut pos_hist = [Vec3A::ZERO; MAX_TICKS + 1];
+            pos_hist[0] = fast.state().phys.pos;
+            let mut using_exact = false;
+            if !ball_cache.check_step(scratch, ball_parked, &pos_hist, 0, &mut using_exact) {
+                return None;
+            }
             for (k, c) in cand.iter().enumerate() {
                 let ctrl = CarControls {
                     throttle: c.throttle,
@@ -809,16 +1260,23 @@ pub(in crate::infer) fn fit_ground_timing(
                     boost: c.boost,
                     ..CarControls::default()
                 };
-                if !fast.step_tick(&fast_cfg, ctrl)
-                    || !ball_clr.is_clear_at(fast.state.phys.pos, k + 1)
-                {
+                if !fast.step_tick(&fast_cfg, world, ctrl) {
+                    return None;
+                }
+                let step = k + 1;
+                pos_hist[step] = fast.state().phys.pos;
+                if !ball_cache.check_step(scratch, ball_parked, &pos_hist, step, &mut using_exact) {
                     return None;
                 }
             }
-            Some(fast)
+            Some(FastMid {
+                car: fast,
+                pos_hist,
+                using_exact,
+            })
         });
-        let end1 = if let Some(fast) = fast_mid {
-            fast.state
+        let end1 = if let Some(mid) = fast_mid {
+            *mid.car.state()
         } else {
             if near_ball {
                 scratch.set_ball_state(scratch_ball);
@@ -852,7 +1310,12 @@ pub(in crate::infer) fn fit_ground_timing(
             fast_mid,
         }
     };
-    let eval_2_tail = |scratch: &mut Arena, cand: &[TickCtrl], p1: Eval1| -> Eval2 {
+    let eval_2_tail = |scratch: &mut Arena,
+                       ball_parked: &mut bool,
+                       ball_cache: &mut ExactBallCache,
+                       cand: &[TickCtrl],
+                       p1: Eval1|
+     -> Eval2 {
         let Some((u2, tail)) = &lookahead_2 else {
             return Eval2 {
                 phys1: p1.phys1,
@@ -862,8 +1325,15 @@ pub(in crate::infer) fn fit_ground_timing(
                 latched1: p1.latched1,
             };
         };
-        let fast_end2 = p1.fast_mid.and_then(|mut fast| {
+        let fast_end2 = p1.fast_mid.and_then(|mid| {
             let prefix_len = cand.len();
+            if prefix_len + tail.len() > MAX_FAST_BALL_STEPS {
+                return None;
+            }
+            let mut fast = mid.car;
+            let mut positions = [Vec3A::ZERO; MAX_FAST_BALL_STEPS + 1];
+            positions[..=prefix_len].copy_from_slice(&mid.pos_hist[..=prefix_len]);
+            let mut using_exact = mid.using_exact;
             for (k, c) in tail.iter().enumerate() {
                 let ctrl = CarControls {
                     throttle: c.throttle,
@@ -872,13 +1342,17 @@ pub(in crate::infer) fn fit_ground_timing(
                     boost: c.boost,
                     ..CarControls::default()
                 };
-                if !fast.step_tick(&fast_cfg, ctrl)
-                    || !ball_clr.is_clear_at(fast.state.phys.pos, prefix_len + k + 1)
+                if !fast.step_tick(&fast_cfg, world, ctrl) {
+                    return None;
+                }
+                let step = prefix_len + k + 1;
+                positions[step] = fast.state().phys.pos;
+                if !ball_cache.check_step(scratch, ball_parked, &positions, step, &mut using_exact)
                 {
                     return None;
                 }
             }
-            Some(fast.state)
+            Some(fast.into_state())
         });
         let end2 = if let Some(st) = fast_end2 {
             st
@@ -935,8 +1409,8 @@ pub(in crate::infer) fn fit_ground_timing(
     let mut hb_improved = false;
     let mut hb_base_eval: Option<Eval2> = None;
     if can_refine_hb {
-        let base_p1_ev = eval_2_p1(scratch, tape);
-        let base_eval = eval_2_tail(scratch, tape, base_p1_ev);
+        let base_p1_ev = eval_2_p1(scratch, ball_parked, &mut ball_cache, tape);
+        let base_eval = eval_2_tail(scratch, ball_parked, &mut ball_cache, tape, base_p1_ev);
         let base_p1 = base_eval.phys1;
         let base_total = hb_total(base_eval);
         if base_p1.is_finite() && base_total.is_finite() && base_total > 0.04 {
@@ -961,11 +1435,17 @@ pub(in crate::infer) fn fit_ground_timing(
                 for (k, c) in cand_arr[..n_ticks].iter_mut().enumerate() {
                     c.handbrake = pat.at(k);
                 }
-                let p1 = eval_2_p1(scratch, &cand_arr[..n_ticks]);
+                let p1 = eval_2_p1(scratch, ball_parked, &mut ball_cache, &cand_arr[..n_ticks]);
                 if !p1.phys1.is_finite() || p1.phys1 > base_p1 + 0.05 || p1.phys1 >= limit {
                     continue;
                 }
-                let res = eval_2_tail(scratch, &cand_arr[..n_ticks], p1);
+                let res = eval_2_tail(
+                    scratch,
+                    ball_parked,
+                    &mut ball_cache,
+                    &cand_arr[..n_ticks],
+                    p1,
+                );
                 let total = hb_total(res);
                 if total.is_finite() && total < limit {
                     best_arr[..n_ticks].copy_from_slice(&cand_arr[..n_ticks]);
@@ -989,11 +1469,11 @@ pub(in crate::infer) fn fit_ground_timing(
         let boost_pen1 =
             |eb1: f32| target_boost.map_or(0.0, |tb| ((eb1 - tb).abs() - 1.0).max(0.0) / 3.0);
         let base_eval_opt = hb_base_eval.or_else(|| {
-            let base_p1_ev = eval_2_p1(scratch, tape);
+            let base_p1_ev = eval_2_p1(scratch, ball_parked, &mut ball_cache, tape);
             let couple_2 = lookahead_2.is_some() && base_p1_ev.latched1;
             let base_t1 = base_p1_ev.phys1 + boost_pen1(base_p1_ev.eb1);
             (base_p1_ev.phys1.is_finite() && (couple_2 || (base_t1.is_finite() && base_t1 > 0.04)))
-                .then(|| eval_2_tail(scratch, tape, base_p1_ev))
+                .then(|| eval_2_tail(scratch, ball_parked, &mut ball_cache, tape, base_p1_ev))
         });
         if let Some(base_eval) = base_eval_opt {
             let base_phys = base_eval.phys1;
@@ -1035,7 +1515,7 @@ pub(in crate::infer) fn fit_ground_timing(
                     for (k, c) in cand_arr[..n_ticks].iter_mut().enumerate() {
                         c.boost = pat.at(k);
                     }
-                    let p1 = eval_2_p1(scratch, &cand_arr[..n_ticks]);
+                    let p1 = eval_2_p1(scratch, ball_parked, &mut ball_cache, &cand_arr[..n_ticks]);
                     // Without 2-interval lookahead, never arm a brand-new 12-tick boost latch near `t_c`
                     // that will forcibly spill into the next interval when observed boost is off after `t_c`.
                     if lookahead_2.is_none()
@@ -1056,7 +1536,13 @@ pub(in crate::infer) fn fit_ground_timing(
                     }
                     let need_tail = lookahead_2.is_some() && (couple_2 || p1.latched1);
                     let (total, phys1_slack) = if need_tail {
-                        let res = eval_2_tail(scratch, &cand_arr[..n_ticks], p1);
+                        let res = eval_2_tail(
+                            scratch,
+                            ball_parked,
+                            &mut ball_cache,
+                            &cand_arr[..n_ticks],
+                            p1,
+                        );
                         let cand_p2 = boost_2(res);
                         if !couple_2 && res.latched1 && cand_p2 > base_p2 + 0.15 {
                             continue;
@@ -1101,8 +1587,10 @@ pub(in crate::infer) fn fit_ground_timing(
         };
         ctrl_improved = refine_ground_controls(
             scratch,
+            ball_parked,
             scratch_ball,
             near_ball,
+            Some(&mut ball_cache),
             *state,
             now_tick,
             &ground_target,
@@ -1112,8 +1600,8 @@ pub(in crate::infer) fn fit_ground_timing(
         // Joint handbrake <-> steer re-coupling: if LM significantly shifted steer/throttle on a
         // powerslide interval, re-check single-switch handbrake edges under the fitted controls.
         if can_refine_hb && ctrl_improved {
-            let base_p1_ev = eval_2_p1(scratch, tape);
-            let base_eval = eval_2_tail(scratch, tape, base_p1_ev);
+            let base_p1_ev = eval_2_p1(scratch, ball_parked, &mut ball_cache, tape);
+            let base_eval = eval_2_tail(scratch, ball_parked, &mut ball_cache, tape, base_p1_ev);
             let base_p1 = base_eval.phys1;
             let base_total = hb_total(base_eval);
             if base_p1.is_finite() && base_total.is_finite() && base_total > 0.05 {
@@ -1136,11 +1624,17 @@ pub(in crate::infer) fn fit_ground_timing(
                     for (k, c) in cand_arr[..n_ticks].iter_mut().enumerate() {
                         c.handbrake = pat.at(k);
                     }
-                    let p1 = eval_2_p1(scratch, &cand_arr[..n_ticks]);
+                    let p1 = eval_2_p1(scratch, ball_parked, &mut ball_cache, &cand_arr[..n_ticks]);
                     if !p1.phys1.is_finite() || p1.phys1 > base_p1 + 0.05 || p1.phys1 >= limit {
                         continue;
                     }
-                    let res = eval_2_tail(scratch, &cand_arr[..n_ticks], p1);
+                    let res = eval_2_tail(
+                        scratch,
+                        ball_parked,
+                        &mut ball_cache,
+                        &cand_arr[..n_ticks],
+                        p1,
+                    );
                     let total = hb_total(res);
                     if total.is_finite() && total < limit {
                         best_arr[..n_ticks].copy_from_slice(&cand_arr[..n_ticks]);
@@ -1152,8 +1646,10 @@ pub(in crate::infer) fn fit_ground_timing(
                     hb_improved = true;
                     refine_ground_controls(
                         scratch,
+                        ball_parked,
                         scratch_ball,
                         near_ball,
+                        Some(&mut ball_cache),
                         *state,
                         now_tick,
                         &ground_target,
@@ -1354,5 +1850,352 @@ mod tests {
         assert_eq!(chosen, -10);
         assert_eq!(cost.to_bits(), 0.05f32.to_bits());
         assert_eq!(rec, Some(-10));
+    }
+
+    fn load_local_soccar_meshes() -> bool {
+        use std::path::{Path, PathBuf};
+
+        let meshes = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../collision_meshes");
+        let alt_meshes = Path::new(r"C:\stainless2\collision_meshes");
+        let mesh_dir: PathBuf = if meshes.join("soccar").is_dir() {
+            meshes
+        } else if alt_meshes.join("soccar").is_dir() {
+            alt_meshes.to_path_buf()
+        } else {
+            eprintln!("skipping ground_timing mesh test: local meshes missing");
+            return false;
+        };
+        crate::Meshes::load(&mesh_dir).expect("meshes");
+        true
+    }
+
+    fn make_test_soccar_scratch(hitbox: crate::hitbox::Hitbox) -> Arena {
+        use rocketsim::{ArenaConfig, ArenaMemWeightMode, BoostPadConfig, Team};
+
+        let mut cfg = ArenaConfig::new(GameMode::Soccar);
+        cfg.mem_weight_mode = ArenaMemWeightMode::Balanced;
+        cfg.mutators.boost_pads_enabled = false;
+        cfg.custom_boost_pads = Some(vec![BoostPadConfig {
+            pos: Vec3A::new(0.0, 0.0, -10_000.0),
+            is_big: false,
+        }]);
+        let mut arena = Arena::new_with_config(cfg);
+        arena.add_car(Team::Blue, hitbox.config());
+        arena
+    }
+
+    fn assert_vec_bits(a: Vec3A, b: Vec3A, label: &str) {
+        assert_eq!(
+            a.to_array().map(f32::to_bits),
+            b.to_array().map(f32::to_bits),
+            "{label}: fast={a:?} vs bullet={b:?}"
+        );
+    }
+
+    fn assert_car_state_bits(fast: &CarState, bullet: &CarState, tag: &str) {
+        assert_vec_bits(fast.phys.pos, bullet.phys.pos, &format!("{tag} pos"));
+        assert_vec_bits(fast.phys.vel, bullet.phys.vel, &format!("{tag} vel"));
+        assert_vec_bits(
+            fast.phys.ang_vel,
+            bullet.phys.ang_vel,
+            &format!("{tag} ang_vel"),
+        );
+        assert_vec_bits(
+            fast.phys.rot_mat.x_axis,
+            bullet.phys.rot_mat.x_axis,
+            &format!("{tag} rot.x"),
+        );
+        assert_vec_bits(
+            fast.phys.rot_mat.y_axis,
+            bullet.phys.rot_mat.y_axis,
+            &format!("{tag} rot.y"),
+        );
+        assert_vec_bits(
+            fast.phys.rot_mat.z_axis,
+            bullet.phys.rot_mat.z_axis,
+            &format!("{tag} rot.z"),
+        );
+        assert_eq!(fast.boost.to_bits(), bullet.boost.to_bits(), "{tag} boost");
+        assert_eq!(
+            fast.is_on_ground(),
+            bullet.is_on_ground(),
+            "{tag} is_on_ground"
+        );
+        assert_eq!(
+            fast.handbrake_val.to_bits(),
+            bullet.handbrake_val.to_bits(),
+            "{tag} handbrake_val"
+        );
+    }
+
+    #[test]
+    fn fast_car_rejects_the_void_arena() {
+        use rocketsim::{CarBodyConfig, Team};
+
+        let mut void_arena = Arena::new(GameMode::TheVoid);
+        void_arena.add_car(Team::Blue, CarBodyConfig::OCTANE);
+        let st = *void_arena.get_car_state(0);
+        let fast_cfg = FastPlaneConfig::for_config(CarBodyConfig::OCTANE);
+        assert!(!is_soccar_fast_arena(&void_arena));
+        assert!(soccar_world_for(&void_arena).is_none());
+        assert!(FastCar::init(&st, &fast_cfg, false, soccar_world_for(&void_arena)).is_none());
+    }
+
+    #[test]
+    fn fast_mesh_promotion_and_exact_ball_cache_match_bullet_bit_for_bit() {
+        if !load_local_soccar_meshes() {
+            return;
+        }
+        let hb = crate::hitbox::Hitbox::Octane;
+        let fast_cfg = FastPlaneConfig::for_config(hb.config());
+        let mut scratch = make_test_soccar_scratch(hb);
+        let mut ref_arena = make_test_soccar_scratch(hb);
+        let mut ball_parked = false;
+        let world = soccar_world_for(&scratch).expect("soccar static world");
+        let soccar_fast = is_soccar_fast_arena(&scratch);
+        assert!(soccar_fast);
+
+        let mut parked_ball = BallState::DEFAULT;
+        parked_ball.phys.pos = Vec3A::new(-3000.0, -4000.0, rocketsim::consts::ball::REST_Z);
+        prepare_ball_mode(&mut scratch, &mut ball_parked, None);
+        assert!(ball_parked);
+
+        // 1. Seamless `FastPlaneCar -> FastMeshCar` promotion crossing from floor interior onto ramp zone.
+        let mut promo_state = CarState::DEFAULT;
+        promo_state.phys.pos = Vec3A::new(3540.0, 0.0, 20.0);
+        promo_state.phys.rot_mat = Mat3A::IDENTITY;
+        promo_state.phys.vel = Vec3A::new(1150.0, 0.0, 0.0);
+        promo_state.set_contact_flags(true, [true; 4]);
+        promo_state.boost = 50.0;
+        let promo_init = FastCar::init(&promo_state, &fast_cfg, soccar_fast, Some(world))
+            .expect("floor interior init");
+        assert!(matches!(promo_init, FastCar::Plane(_)));
+        let promo_tape = [ctrl(1.0, 0.0, false, false); 14];
+        let mut promo_ball_cache =
+            ExactBallCache::new(&scratch, &promo_state, parked_ball, 14, false, false, false);
+        let promo_end = roll_fast_ground(
+            promo_init,
+            &fast_cfg,
+            Some(world),
+            &mut scratch,
+            &mut ball_parked,
+            &mut promo_ball_cache,
+            &promo_tape,
+            |_, _| {},
+        )
+        .expect("seamless plane->mesh promotion");
+        assert!(matches!(promo_end, FastCar::Mesh(_)));
+        assert!(ball_parked);
+
+        ref_arena.set_ball_state(parked_ball);
+        ref_arena.sleep_ball();
+        seed_car(&mut ref_arena, promo_state, 0);
+        for c in &promo_tape {
+            ref_arena.set_car_controls(
+                0,
+                CarControls {
+                    throttle: c.throttle,
+                    steer: c.steer,
+                    handbrake: c.handbrake,
+                    boost: c.boost,
+                    ..CarControls::default()
+                },
+            );
+            ref_arena.step_tick();
+        }
+        assert_car_state_bits(
+            promo_end.state(),
+            ref_arena.get_car_state(0),
+            "plane_to_mesh",
+        );
+
+        // 2. Direct `FastMeshCar::new_refreshed` on a settled curved floor-to-sidewall ramp state.
+        let mut seed_ramp = CarState::DEFAULT;
+        seed_ramp.phys.pos = Vec3A::new(3560.0, 0.0, 17.01);
+        seed_ramp.phys.rot_mat = Mat3A::IDENTITY;
+        seed_ramp.phys.vel = Vec3A::new(700.0, 0.0, 0.0);
+        seed_ramp.set_contact_flags(true, [true; 4]);
+        seed_ramp.boost = 60.0;
+        seed_car(&mut ref_arena, seed_ramp, 0);
+        let mut ramp_state = None;
+        for _ in 0..120 {
+            ref_arena.set_car_controls(
+                0,
+                CarControls {
+                    throttle: 0.5,
+                    ..CarControls::default()
+                },
+            );
+            ref_arena.step_tick();
+            let s = *ref_arena.get_car_state(0);
+            if select_plane_for_pos(s.phys.pos).is_none()
+                && s.is_on_ground()
+                && s.world_contact_normal().is_none()
+                && s.phys.pos.z > 30.0
+            {
+                ramp_state = Some(s);
+                break;
+            }
+        }
+        let ramp_state = ramp_state.expect("settled curved ramp state");
+        let ramp_init = FastCar::init(&ramp_state, &fast_cfg, soccar_fast, Some(world))
+            .expect("ramp FastMeshCar init");
+        assert!(matches!(ramp_init, FastCar::Mesh(_)));
+        let ramp_tape = [ctrl(0.5, 0.2, false, false); 6];
+        let mut ramp_ball_cache =
+            ExactBallCache::new(&scratch, &ramp_state, parked_ball, 6, false, false, false);
+        let ramp_end = roll_fast_ground(
+            ramp_init,
+            &fast_cfg,
+            Some(world),
+            &mut scratch,
+            &mut ball_parked,
+            &mut ramp_ball_cache,
+            &ramp_tape,
+            |_, _| {},
+        )
+        .expect("curved ramp rollout");
+        seed_car(&mut ref_arena, ramp_state, 0);
+        for c in &ramp_tape {
+            ref_arena.set_car_controls(
+                0,
+                CarControls {
+                    throttle: c.throttle,
+                    steer: c.steer,
+                    handbrake: c.handbrake,
+                    boost: c.boost,
+                    ..CarControls::default()
+                },
+            );
+            ref_arena.step_tick();
+        }
+        assert_car_state_bits(ramp_end.state(), ref_arena.get_car_state(0), "curved_ramp");
+
+        // 3. Lazy exact ball cache with a floor-rolling ball (`> 200 UU`) triggering `Expanding` miss,
+        //    updating `ball_parked` consistently to `false` and matching Bullet bit-for-bit.
+        let mut gnd_state = CarState::DEFAULT;
+        gnd_state.phys.pos = Vec3A::new(0.0, 0.0, 17.01);
+        gnd_state.phys.rot_mat = Mat3A::IDENTITY;
+        gnd_state.phys.vel = Vec3A::new(600.0, 0.0, 0.0);
+        gnd_state.set_contact_flags(true, [true; 4]);
+        gnd_state.boost = 40.0;
+        let mut rolling_ball = BallState::DEFAULT;
+        rolling_ball.phys.pos = Vec3A::new(0.0, 260.0, rocketsim::consts::ball::REST_Z);
+        rolling_ball.phys.vel = Vec3A::new(0.0, 2500.0, 0.0);
+        let near = ball_can_touch_any_surface(&gnd_state, &rolling_ball, 12, false, false);
+        assert!(near);
+        let gnd_init =
+            FastCar::init(&gnd_state, &fast_cfg, soccar_fast, Some(world)).expect("floor car init");
+        let gnd_tape = [ctrl(1.0, -0.2, false, false); 12];
+        // Start with `ball_parked = true` to verify `ensure_populated` clears it when mutating `scratch`.
+        assert!(ball_parked);
+        let mut rolling_cache =
+            ExactBallCache::new(&scratch, &gnd_state, rolling_ball, 12, true, false, false);
+        assert!(!rolling_cache.is_populated());
+        let gnd_end = roll_fast_ground(
+            gnd_init,
+            &fast_cfg,
+            Some(world),
+            &mut scratch,
+            &mut ball_parked,
+            &mut rolling_cache,
+            &gnd_tape,
+            |_, _| {},
+        )
+        .expect("rolling ball exact clearance");
+        assert!(!ball_parked);
+        assert!(rolling_cache.is_populated());
+        assert_eq!(rolling_cache.exact_len(), 13);
+        assert!(!rolling_cache.is_invalid());
+
+        ref_arena.set_ball_state(rolling_ball);
+        ref_arena.refresh_car_contact_state(0);
+        ref_arena.clear_persistent_manifolds();
+        seed_car(&mut ref_arena, gnd_state, 0);
+        for c in &gnd_tape {
+            ref_arena.set_car_controls(
+                0,
+                CarControls {
+                    throttle: c.throttle,
+                    steer: c.steer,
+                    handbrake: c.handbrake,
+                    boost: c.boost,
+                    ..CarControls::default()
+                },
+            );
+            ref_arena.step_tick();
+        }
+        assert_car_state_bits(gnd_end.state(), ref_arena.get_car_state(0), "rolling_ball");
+
+        // Subsequent Bullet fallback on `scratch` (after car 0 was demo-parked) matches bit-for-bit.
+        scratch.set_ball_state(rolling_ball);
+        seed_car(&mut scratch, gnd_state, 0);
+        for c in &gnd_tape {
+            scratch.set_car_controls(
+                0,
+                CarControls {
+                    throttle: c.throttle,
+                    steer: c.steer,
+                    handbrake: c.handbrake,
+                    boost: c.boost,
+                    ..CarControls::default()
+                },
+            );
+            scratch.step_tick();
+        }
+        assert_car_state_bits(
+            scratch.get_car_state(0),
+            ref_arena.get_car_state(0),
+            "post_cache_bullet_restore",
+        );
+
+        // 4. Tick-0 `WantsDeactivation` falls back cleanly without populating or modifying `ball_parked`.
+        prepare_ball_mode(&mut scratch, &mut ball_parked, None);
+        assert!(ball_parked);
+        let mut wants_t0 = rolling_ball;
+        wants_t0.activation_state = ActivationState::WantsDeactivation;
+        wants_t0.deactivation_time = 2.05;
+        let mut wants_t0_cache =
+            ExactBallCache::new(&scratch, &gnd_state, wants_t0, 4, true, false, false);
+        assert!(
+            roll_fast_ground(
+                gnd_init,
+                &fast_cfg,
+                Some(world),
+                &mut scratch,
+                &mut ball_parked,
+                &mut wants_t0_cache,
+                &gnd_tape[..4],
+                |_, _| {},
+            )
+            .is_none()
+        );
+        assert!(wants_t0_cache.is_invalid());
+        assert!(!wants_t0_cache.is_populated());
+        assert!(ball_parked);
+
+        // 5. Mid-rollout `WantsDeactivation` (tick 1) falls back cleanly and clears `ball_parked`.
+        let mut wants_mid = BallState::DEFAULT;
+        wants_mid.phys.pos = Vec3A::new(0.0, 210.0, rocketsim::consts::ball::REST_Z);
+        wants_mid.phys.vel = Vec3A::new(0.0, 15.0, 0.0);
+        wants_mid.activation_state = ActivationState::Active;
+        wants_mid.deactivation_time = 2.0;
+        let mut wants_mid_cache =
+            ExactBallCache::new(&scratch, &gnd_state, wants_mid, 4, true, false, false);
+        assert!(
+            roll_fast_ground(
+                gnd_init,
+                &fast_cfg,
+                Some(world),
+                &mut scratch,
+                &mut ball_parked,
+                &mut wants_mid_cache,
+                &gnd_tape[..4],
+                |_, _| {},
+            )
+            .is_none()
+        );
+        assert!(!ball_parked);
+        assert!(wants_mid_cache.exact_len() <= 1);
     }
 }

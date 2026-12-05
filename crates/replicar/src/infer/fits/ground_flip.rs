@@ -4,6 +4,9 @@ use glam::Vec3A;
 use replicar_format::FrameIndex;
 use rocketsim::{Arena, CarControls, CarState};
 
+use super::ground_timing::{
+    ExactBallCache, FastCar, MAX_FAST_BALL_STEPS, is_soccar_fast_arena, soccar_world_for,
+};
 use super::jump_timing::{SHIFTS, WIDE_MIN_SHIFT, control_entries_wide, controls_with};
 use super::{
     DodgePlan, FitContext, GroundFlip, GroundSchedule, network_controls, prepare_ball_mode,
@@ -11,10 +14,10 @@ use super::{
 };
 use crate::decode::{NetworkCar, NetworkValue};
 use crate::fast_air::{
-    BallClearance, FreeAirCar, ball_can_touch_any_surface, ball_can_touch_tight,
-    ball_sweep_radius_sq, in_free_air_oriented,
+    FreeAirCar, ball_can_touch_any_surface, ball_can_touch_tight, ball_sweep_radius_sq,
+    in_free_air_oriented,
 };
-use crate::fast_plane::{FastPlaneCar, FastPlaneConfig, select_plane_for_pos};
+use crate::fast_plane::FastPlaneConfig;
 use crate::infer::FitQuery;
 
 /// Both the jump and the dodge counter turn odd before the second next update. One shift of the jump
@@ -277,12 +280,19 @@ pub(in crate::infer) fn fit_ground_flip(
     let can_boost = state.is_boosting || own.boost || entries.iter().any(|e| e.5);
     let near_ball = ball_can_touch_any_surface(state, ball, max_horizon, can_boost, true);
     prepare_ball_mode(scratch, ball_parked, near_ball.then_some(*ball));
-    let fast_cfg = FastPlaneConfig::new(hitbox_cfg);
-    let ball_clr = BallClearance::new(state, ball, max_horizon, can_boost, true);
-    let fast_init = (FastPlaneCar::can_start(state) && ball_clr.is_clear_at(state.phys.pos, 0))
-        .then(|| select_plane_for_pos(state.phys.pos))
-        .flatten()
-        .map(|plane| FastPlaneCar::new(*state, &fast_cfg, plane));
+    let fast_cfg = FastPlaneConfig::for_config(hitbox_cfg);
+    let soccar_fast = is_soccar_fast_arena(scratch);
+    let world = soccar_world_for(scratch);
+    let mut ball_cache = ExactBallCache::new(
+        scratch,
+        state,
+        *ball,
+        max_horizon,
+        near_ball,
+        can_boost,
+        true,
+    );
+    let fast_init = FastCar::init(state, &fast_cfg, soccar_fast, world);
     // Search candidate second updates in order; stop at the first update where dodging improves meaningfully
     // over jumping without dodging yet (universal guard: prevents premature dodges on pre-dodge updates).
     let mut chosen: Option<(usize, i64, i64, f32)> = None;
@@ -363,38 +373,55 @@ pub(in crate::infer) fn fit_ground_flip(
             let mut path = Vec::with_capacity(horizon + 1);
             let mut path_ticks = Vec::with_capacity(horizon + 1);
             let mut path_ball = Vec::new();
-            let mut path_fast: Vec<FastPlaneCar> = Vec::new();
+            let mut path_fast: Vec<FastCar> = Vec::new();
+            let mut path_pos = [Vec3A::ZERO; MAX_FAST_BALL_STEPS + 1];
+            let mut path_using_exact = false;
             if let Some(mut fast) = fast_init {
-                path.push(*state);
-                path_ticks.push(now_tick);
-                path_fast.reserve(horizon + 1);
-                path_fast.push(fast);
-                let mut fp_ok = true;
-                for step in 1..=horizon {
-                    let c = base_ctls[step - 1];
-                    if !fast.step_tick(
-                        &fast_cfg,
-                        CarControls {
-                            throttle: c.0,
-                            steer: c.1,
-                            handbrake: c.2,
-                            boost: c.3,
-                            jump: jump_seq[step - 1],
-                            ..CarControls::default()
-                        },
-                    ) || !ball_clr.is_clear_at(fast.state.phys.pos, step)
-                    {
-                        fp_ok = false;
-                        break;
-                    }
-                    path.push(fast.state);
-                    path_ticks.push(now_tick + step as u64);
+                path_pos[0] = fast.state().phys.pos;
+                if ball_cache.check_step(scratch, ball_parked, &path_pos, 0, &mut path_using_exact)
+                {
+                    path.push(*state);
+                    path_ticks.push(now_tick);
+                    path_fast.reserve(horizon + 1);
                     path_fast.push(fast);
-                }
-                if !fp_ok {
-                    path.clear();
-                    path_ticks.clear();
-                    path_fast.clear();
+                    let mut fp_ok = true;
+                    for step in 1..=horizon {
+                        let c = base_ctls[step - 1];
+                        if !fast.step_tick(
+                            &fast_cfg,
+                            world,
+                            CarControls {
+                                throttle: c.0,
+                                steer: c.1,
+                                handbrake: c.2,
+                                boost: c.3,
+                                jump: jump_seq[step - 1],
+                                ..CarControls::default()
+                            },
+                        ) {
+                            fp_ok = false;
+                            break;
+                        }
+                        path_pos[step] = fast.state().phys.pos;
+                        if !ball_cache.check_step(
+                            scratch,
+                            ball_parked,
+                            &path_pos,
+                            step,
+                            &mut path_using_exact,
+                        ) {
+                            fp_ok = false;
+                            break;
+                        }
+                        path.push(*fast.state());
+                        path_ticks.push(now_tick + step as u64);
+                        path_fast.push(fast);
+                    }
+                    if !fp_ok {
+                        path.clear();
+                        path_ticks.clear();
+                        path_fast.clear();
+                    }
                 }
             }
             if path.is_empty() {
@@ -457,11 +484,15 @@ pub(in crate::infer) fn fit_ground_flip(
                 let mut grounded_before_press = false;
                 if path_used_fast {
                     let mut fast = path_fast[start_idx];
+                    let mut tail_pos = [Vec3A::ZERO; MAX_FAST_BALL_STEPS + 1];
+                    tail_pos[..=start_idx].copy_from_slice(&path_pos[..=start_idx]);
+                    let mut using_exact = path_using_exact;
                     let mut ok = true;
                     if held_before {
                         let c_prev = base_ctls[press - 2];
                         if !fast.step_tick(
                             &fast_cfg,
+                            world,
                             CarControls {
                                 throttle: c_prev.0,
                                 steer: c_prev.1,
@@ -470,15 +501,25 @@ pub(in crate::infer) fn fit_ground_flip(
                                 jump: false,
                                 ..CarControls::default()
                             },
-                        ) || !ball_clr.is_clear_at(fast.state.phys.pos, press - 1)
-                        {
+                        ) {
                             ok = false;
                         } else {
-                            states_buf.push(fast.state);
+                            tail_pos[press - 1] = fast.state().phys.pos;
+                            if !ball_cache.check_step(
+                                scratch,
+                                ball_parked,
+                                &tail_pos,
+                                press - 1,
+                                &mut using_exact,
+                            ) {
+                                ok = false;
+                            } else {
+                                states_buf.push(*fast.state());
+                            }
                         }
                     }
                     if ok {
-                        if fast.state.is_on_ground() {
+                        if fast.state().is_on_ground() {
                             grounded_before_press = true;
                         } else {
                             for (offset, &c) in base_ctls[press - 1..horizon].iter().enumerate() {
@@ -495,13 +536,22 @@ pub(in crate::infer) fn fit_ground_flip(
                                     controls.pitch = pitch;
                                     controls.yaw = yaw;
                                 }
-                                if !fast.step_tick(&fast_cfg, controls)
-                                    || !ball_clr.is_clear_at(fast.state.phys.pos, step)
-                                {
+                                if !fast.step_tick(&fast_cfg, world, controls) {
                                     ok = false;
                                     break;
                                 }
-                                states_buf.push(fast.state);
+                                tail_pos[step] = fast.state().phys.pos;
+                                if !ball_cache.check_step(
+                                    scratch,
+                                    ball_parked,
+                                    &tail_pos,
+                                    step,
+                                    &mut using_exact,
+                                ) {
+                                    ok = false;
+                                    break;
+                                }
+                                states_buf.push(*fast.state());
                             }
                         }
                     }
@@ -729,12 +779,19 @@ pub(in crate::infer) fn fit_ground_flip(
     // an even-step or 1-frame jump pulse does not truncate jump hold force before the flip.
     let mut press_u = press as usize;
     if let Some(first_jump) = (1..press_u).find(|&s| jump_seq[s - 1]) {
+        struct HeldFast {
+            cars: Vec<FastCar>,
+            pos: [Vec3A; MAX_FAST_BALL_STEPS + 1],
+            using_exact: bool,
+        }
         let mut states_buf = Vec::with_capacity(horizon + 1);
         let eval_triple = |scratch: &mut Arena,
+                           ball_parked: &mut bool,
+                           ball_cache: &mut ExactBallCache,
                            held_car: &[CarState],
                            held_tick: &[u64],
                            held_ball: &[rocketsim::BallState],
-                           held_fast: &[FastPlaneCar],
+                           held_fast: Option<&HeldFast>,
                            j_start: usize,
                            hold_len: usize,
                            press_c: usize,
@@ -749,17 +806,21 @@ pub(in crate::infer) fn fit_ground_flip(
             }
             let start_c = held_car[rel_step - 1];
             let rem_steps = horizon + 1 - rel_step;
-            let held_used_fast = !held_fast.is_empty();
+            let held_used_fast = held_fast.is_some();
             states_buf.clear();
             states_buf.extend_from_slice(&held_car[..rel_step]);
             let mut fast_ok = false;
-            if held_used_fast {
-                let mut fast = held_fast[rel_step - 1];
+            if let Some(hf) = held_fast {
+                let mut fast = hf.cars[rel_step - 1];
+                let mut tail_pos = [Vec3A::ZERO; MAX_FAST_BALL_STEPS + 1];
+                tail_pos[..rel_step].copy_from_slice(&hf.pos[..rel_step]);
+                let mut using_exact = hf.using_exact;
                 let mut ok = true;
                 for step in rel_step..press_c {
                     let c = base_ctls[step - 1];
                     if !fast.step_tick(
                         &fast_cfg,
+                        world,
                         CarControls {
                             throttle: c.0,
                             steer: c.1,
@@ -768,15 +829,25 @@ pub(in crate::infer) fn fit_ground_flip(
                             jump: false,
                             ..CarControls::default()
                         },
-                    ) || !ball_clr.is_clear_at(fast.state.phys.pos, step)
-                    {
+                    ) {
                         ok = false;
                         break;
                     }
-                    states_buf.push(fast.state);
+                    tail_pos[step] = fast.state().phys.pos;
+                    if !ball_cache.check_step(
+                        scratch,
+                        ball_parked,
+                        &tail_pos,
+                        step,
+                        &mut using_exact,
+                    ) {
+                        ok = false;
+                        break;
+                    }
+                    states_buf.push(*fast.state());
                 }
                 if ok {
-                    if fast.state.is_on_ground() {
+                    if fast.state().is_on_ground() {
                         return None;
                     }
                     for (offset, &c) in base_ctls[press_c - 1..horizon].iter().enumerate() {
@@ -793,13 +864,22 @@ pub(in crate::infer) fn fit_ground_flip(
                             controls.pitch = pitch;
                             controls.yaw = yaw;
                         }
-                        if !fast.step_tick(&fast_cfg, controls)
-                            || !ball_clr.is_clear_at(fast.state.phys.pos, step)
-                        {
+                        if !fast.step_tick(&fast_cfg, world, controls) {
                             ok = false;
                             break;
                         }
-                        states_buf.push(fast.state);
+                        tail_pos[step] = fast.state().phys.pos;
+                        if !ball_cache.check_step(
+                            scratch,
+                            ball_parked,
+                            &tail_pos,
+                            step,
+                            &mut using_exact,
+                        ) {
+                            ok = false;
+                            break;
+                        }
+                        states_buf.push(*fast.state());
                     }
                 }
                 fast_ok = ok;
@@ -957,56 +1037,85 @@ pub(in crate::infer) fn fit_ground_flip(
             Vec<CarState>,
             Vec<u64>,
             Vec<rocketsim::BallState>,
-            Vec<FastPlaneCar>,
+            Option<HeldFast>,
         );
-        let build_held = |scratch: &mut Arena, j_start: usize| -> Option<HeldPath> {
+        let build_held = |scratch: &mut Arena,
+                          ball_parked: &mut bool,
+                          ball_cache: &mut ExactBallCache,
+                          j_start: usize|
+         -> Option<HeldPath> {
             if j_start == 1 && state.prev_controls().jump {
                 return None;
             }
             let mut h_car = Vec::with_capacity(horizon + 1);
             let mut h_tick = Vec::with_capacity(horizon + 1);
             let mut h_ball = Vec::new();
-            let mut h_fast = Vec::new();
             if let Some(mut fast) = fast_init {
-                h_car.push(*state);
-                h_tick.push(now_tick);
-                h_fast.reserve(horizon + 1);
-                h_fast.push(fast);
-                let mut fp_ok = true;
-                for (idx, &c) in base_ctls.iter().enumerate() {
-                    let step = idx + 1;
-                    if step == j_start && (!fast.state.is_on_ground() || fast.state.has_jumped) {
-                        return None;
-                    }
-                    let j = step >= j_start && step < j_start + 24;
-                    if !fast.step_tick(
-                        &fast_cfg,
-                        CarControls {
-                            throttle: c.0,
-                            steer: c.1,
-                            handbrake: c.2,
-                            boost: c.3,
-                            jump: j,
-                            ..CarControls::default()
-                        },
-                    ) || !ball_clr.is_clear_at(fast.state.phys.pos, step)
-                    {
-                        fp_ok = false;
-                        break;
-                    }
-                    if step == j_start && !fast.state.is_jumping {
-                        return None;
-                    }
-                    h_car.push(fast.state);
-                    h_tick.push(now_tick + step as u64);
+                let mut h_pos = [Vec3A::ZERO; MAX_FAST_BALL_STEPS + 1];
+                let mut h_using_exact = false;
+                h_pos[0] = fast.state().phys.pos;
+                if ball_cache.check_step(scratch, ball_parked, &h_pos, 0, &mut h_using_exact) {
+                    let mut h_fast = Vec::with_capacity(horizon + 1);
+                    h_car.push(*state);
+                    h_tick.push(now_tick);
                     h_fast.push(fast);
+                    let mut fp_ok = true;
+                    for (idx, &c) in base_ctls.iter().enumerate() {
+                        let step = idx + 1;
+                        if step == j_start
+                            && (!fast.state().is_on_ground() || fast.state().has_jumped)
+                        {
+                            return None;
+                        }
+                        let j = step >= j_start && step < j_start + 24;
+                        if !fast.step_tick(
+                            &fast_cfg,
+                            world,
+                            CarControls {
+                                throttle: c.0,
+                                steer: c.1,
+                                handbrake: c.2,
+                                boost: c.3,
+                                jump: j,
+                                ..CarControls::default()
+                            },
+                        ) {
+                            fp_ok = false;
+                            break;
+                        }
+                        h_pos[step] = fast.state().phys.pos;
+                        if !ball_cache.check_step(
+                            scratch,
+                            ball_parked,
+                            &h_pos,
+                            step,
+                            &mut h_using_exact,
+                        ) {
+                            fp_ok = false;
+                            break;
+                        }
+                        if step == j_start && !fast.state().is_jumping {
+                            return None;
+                        }
+                        h_car.push(*fast.state());
+                        h_tick.push(now_tick + step as u64);
+                        h_fast.push(fast);
+                    }
+                    if fp_ok {
+                        return Some((
+                            h_car,
+                            h_tick,
+                            h_ball,
+                            Some(HeldFast {
+                                cars: h_fast,
+                                pos: h_pos,
+                                using_exact: h_using_exact,
+                            }),
+                        ));
+                    }
+                    h_car.clear();
+                    h_tick.clear();
                 }
-                if fp_ok {
-                    return Some((h_car, h_tick, h_ball, h_fast));
-                }
-                h_car.clear();
-                h_tick.clear();
-                h_fast.clear();
             }
             if near_ball {
                 h_ball.reserve(horizon + 1);
@@ -1047,7 +1156,7 @@ pub(in crate::infer) fn fit_ground_flip(
                     h_ball.push(*scratch.get_ball_state());
                 }
             }
-            Some((h_car, h_tick, h_ball, h_fast))
+            Some((h_car, h_tick, h_ball, None))
         };
         let mut ref_best: Option<(usize, usize, usize, f32)> = None;
         let js_lo = first_jump.saturating_sub(1).max(1);
@@ -1056,7 +1165,9 @@ pub(in crate::infer) fn fit_ground_flip(
             if press_u <= j_start + 1 {
                 continue;
             }
-            let Some((h_car, h_tick, h_ball, h_fast)) = build_held(scratch, j_start) else {
+            let Some((h_car, h_tick, h_ball, h_fast)) =
+                build_held(scratch, ball_parked, &mut ball_cache, j_start)
+            else {
                 continue;
             };
             let max_h = (press_u - 1 - j_start).min(24);
@@ -1064,10 +1175,12 @@ pub(in crate::infer) fn fit_ground_flip(
             for hold_len in min_h..=max_h {
                 if let Some(cost) = eval_triple(
                     scratch,
+                    ball_parked,
+                    &mut ball_cache,
                     &h_car,
                     &h_tick,
                     &h_ball,
-                    &h_fast,
+                    h_fast.as_ref(),
                     j_start,
                     hold_len,
                     press_u,
@@ -1081,7 +1194,8 @@ pub(in crate::infer) fn fit_ground_flip(
             }
         }
         if let Some((jb, hb, pb, _)) = ref_best
-            && let Some((h_car, h_tick, h_ball, h_fast)) = build_held(scratch, jb)
+            && let Some((h_car, h_tick, h_ball, h_fast)) =
+                build_held(scratch, ball_parked, &mut ball_cache, jb)
         {
             let p_lo = pb.saturating_sub(1).max(jb + 2);
             let p_hi = (pb + 1).min(horizon);
@@ -1089,10 +1203,12 @@ pub(in crate::infer) fn fit_ground_flip(
                 let h_eff = hb.min(pc - 1 - jb).max(1);
                 if let Some(cost) = eval_triple(
                     scratch,
+                    ball_parked,
+                    &mut ball_cache,
                     &h_car,
                     &h_tick,
                     &h_ball,
-                    &h_fast,
+                    h_fast.as_ref(),
                     jb,
                     h_eff,
                     pc,
@@ -1111,10 +1227,12 @@ pub(in crate::infer) fn fit_ground_flip(
                 for hl in h_lo..=h_hi {
                     if let Some(cost) = eval_triple(
                         scratch,
+                        ball_parked,
+                        &mut ball_cache,
                         &h_car,
                         &h_tick,
                         &h_ball,
-                        &h_fast,
+                        h_fast.as_ref(),
                         jb2,
                         hl,
                         pb2,
@@ -1136,43 +1254,73 @@ pub(in crate::infer) fn fit_ground_flip(
         }
     }
     // Simulate the cancel-independent prefix `1..=press_u` once, then step only `press_u + 1..=horizon`
-    // inside `refine_cancel` (using `FastPlaneCar` / `FreeAirCar` whenever the post-press flight stays clear).
+    // inside `refine_cancel` (using `FastPlaneCar` / `FastMeshCar` / `FreeAirCar` whenever clear).
+    #[derive(Clone, Copy)]
+    struct PostPressFast {
+        car: FastCar,
+        pos: [Vec3A; MAX_FAST_BALL_STEPS + 1],
+        using_exact: bool,
+    }
     let mut pre_states: Vec<CarState> = Vec::with_capacity(press_u + 1);
-    let mut post_press_fast: Option<FastPlaneCar> = None;
+    let mut post_press_fast: Option<PostPressFast> = None;
     if let Some(mut fast) = fast_init {
-        pre_states.push(*state);
-        let mut fp_ok = true;
-        for (idx, &c) in base_ctls.iter().take(press_u).enumerate() {
-            let step_tick = idx + 1;
-            let mut controls = CarControls {
-                throttle: c.0,
-                steer: c.1,
-                handbrake: c.2,
-                boost: c.3,
-                jump: if step_tick + 1 == press_u {
-                    false
-                } else {
-                    jump_seq[idx]
-                },
-                ..CarControls::default()
-            };
-            if step_tick == press_u {
-                controls.jump = true;
-                controls.pitch = pitch;
-                controls.yaw = yaw;
+        let mut prefix_pos = [Vec3A::ZERO; MAX_FAST_BALL_STEPS + 1];
+        let mut prefix_using_exact = false;
+        prefix_pos[0] = fast.state().phys.pos;
+        if ball_cache.check_step(
+            scratch,
+            ball_parked,
+            &prefix_pos,
+            0,
+            &mut prefix_using_exact,
+        ) {
+            pre_states.push(*state);
+            let mut fp_ok = true;
+            for (idx, &c) in base_ctls.iter().take(press_u).enumerate() {
+                let step_tick = idx + 1;
+                let mut controls = CarControls {
+                    throttle: c.0,
+                    steer: c.1,
+                    handbrake: c.2,
+                    boost: c.3,
+                    jump: if step_tick + 1 == press_u {
+                        false
+                    } else {
+                        jump_seq[idx]
+                    },
+                    ..CarControls::default()
+                };
+                if step_tick == press_u {
+                    controls.jump = true;
+                    controls.pitch = pitch;
+                    controls.yaw = yaw;
+                }
+                if !fast.step_tick(&fast_cfg, world, controls) {
+                    fp_ok = false;
+                    break;
+                }
+                prefix_pos[step_tick] = fast.state().phys.pos;
+                if !ball_cache.check_step(
+                    scratch,
+                    ball_parked,
+                    &prefix_pos,
+                    step_tick,
+                    &mut prefix_using_exact,
+                ) {
+                    fp_ok = false;
+                    break;
+                }
+                pre_states.push(*fast.state());
             }
-            if !fast.step_tick(&fast_cfg, controls)
-                || !ball_clr.is_clear_at(fast.state.phys.pos, step_tick)
-            {
-                fp_ok = false;
-                break;
+            if fp_ok {
+                post_press_fast = Some(PostPressFast {
+                    car: fast,
+                    pos: prefix_pos,
+                    using_exact: prefix_using_exact,
+                });
+            } else {
+                pre_states.clear();
             }
-            pre_states.push(fast.state);
-        }
-        if fp_ok {
-            post_press_fast = Some(fast);
-        } else {
-            pre_states.clear();
         }
     }
     let post_press_ball = if post_press_fast.is_some() {
@@ -1232,6 +1380,8 @@ pub(in crate::infer) fn fit_ground_flip(
             || (post_press_car.phys.pos - tail_ball_pos).length_squared() > tail_ball_r_sq);
 
     let run_tail = |scratch: &mut Arena,
+                    ball_parked: &mut bool,
+                    ball_cache: &mut ExactBallCache,
                     cancel: f32,
                     mut out: Option<&mut Vec<CarState>>|
      -> CarState {
@@ -1242,10 +1392,13 @@ pub(in crate::infer) fn fit_ground_flip(
         if tail_steps == 0 {
             return post_press_car;
         }
-        if let Some(mut fast) = post_press_fast {
+        if let Some(pp) = post_press_fast {
+            let mut fast = pp.car;
+            let mut tail_pos = pp.pos;
+            let mut using_exact = pp.using_exact;
             let mut ok = true;
             for (off, &c) in base_ctls[press_u..horizon].iter().enumerate() {
-                let sign = fast.state.flip_rel_torque.y.signum();
+                let sign = fast.state().flip_rel_torque.y.signum();
                 let controls = CarControls {
                     throttle: c.0,
                     steer: c.1,
@@ -1254,18 +1407,22 @@ pub(in crate::infer) fn fit_ground_flip(
                     pitch: cancel * sign,
                     ..CarControls::default()
                 };
-                if !fast.step_tick(&fast_cfg, controls)
-                    || !ball_clr.is_clear_at(fast.state.phys.pos, press_u + off + 1)
-                {
+                if !fast.step_tick(&fast_cfg, world, controls) {
+                    ok = false;
+                    break;
+                }
+                let step = press_u + off + 1;
+                tail_pos[step] = fast.state().phys.pos;
+                if !ball_cache.check_step(scratch, ball_parked, &tail_pos, step, &mut using_exact) {
                     ok = false;
                     break;
                 }
                 if let Some(buf) = out.as_deref_mut() {
-                    buf.push(fast.state);
+                    buf.push(*fast.state());
                 }
             }
             if ok {
-                return fast.state;
+                return fast.into_state();
             }
         }
         if tail_start_clear {
@@ -1352,7 +1509,7 @@ pub(in crate::infer) fn fit_ground_flip(
         }
     } else {
         refine_cancel(|cancel| {
-            let mut end = run_tail(scratch, cancel, None);
+            let mut end = run_tail(scratch, ball_parked, &mut ball_cache, cancel, None);
             let speed = end.phys.ang_vel.length();
             if speed > 5.5 {
                 end.phys.ang_vel *= 5.5 / speed;
@@ -1370,7 +1527,13 @@ pub(in crate::infer) fn fit_ground_flip(
             &pre_states
         } else {
             let mut buf = Vec::with_capacity(horizon + 1);
-            run_tail(scratch, cancel, Some(&mut buf));
+            run_tail(
+                scratch,
+                ball_parked,
+                &mut ball_cache,
+                cancel,
+                Some(&mut buf),
+            );
             states_storage = buf;
             &states_storage
         };

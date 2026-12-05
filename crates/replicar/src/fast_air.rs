@@ -1033,10 +1033,46 @@ impl FreeAirCar {
         self.flip_clock_started
     }
 
+    #[inline]
+    #[must_use]
+    #[allow(dead_code)]
+    pub(crate) const fn world_pos_bt(&self) -> Vec3A {
+        self.pos_bt
+    }
+
+    #[inline]
+    #[must_use]
+    #[allow(dead_code)]
+    pub(crate) fn boost_amount(&self) -> f32 {
+        if self.boost_amount * 100.0 == self.state.boost {
+            self.boost_amount
+        } else {
+            self.state.boost / 100.0
+        }
+    }
+
+    #[inline]
+    #[allow(dead_code)]
+    pub(crate) fn set_boost_amount(&mut self, amount: f32) {
+        self.boost_amount = amount;
+    }
+
     /// Advances the airborne car by one 120 Hz tick with Soccar default mutators (`boost_pads_enabled = false`,
     /// `unlimited_flips = false`, `unlimited_double_jumps = false`, `recharge_boost_enabled = false`).
     #[inline]
     pub(crate) fn step_tick(&mut self, controls: CarControls) {
+        self.step_tick_with_snap(controls, None);
+    }
+
+    /// Like [`Self::step_tick`], optionally substituting RocketSim's boost-pad grid
+    /// `snapped_end_position` override (in UU) during `prepare_tick_start`.
+    #[inline]
+    #[allow(dead_code)]
+    pub(crate) fn step_tick_with_snap(
+        &mut self,
+        controls: CarControls,
+        snapped_end_pos: Option<Vec3A>,
+    ) {
         use car_consts::{boost, drive, flip, jump, supersonic};
 
         const MASS: f32 = car_consts::MASS_BT;
@@ -1051,7 +1087,8 @@ impl FreeAirCar {
 
         // 1. `prepare_tick_start`: limit in UU, quantize pose/velocities, then reproject speeds.
         let tick_start_basis = self.rot_mat;
-        let snapped_pos = quantize_pos_ue3(self.pos_bt * BT_TO_UU);
+        let snapped_pos =
+            snapped_end_pos.unwrap_or_else(|| quantize_pos_ue3(self.pos_bt * BT_TO_UU));
         let capped_vel_uu = limit_length(self.lin_vel * BT_TO_UU, car_consts::MAX_SPEED);
         let capped_ang_vel = limit_length(self.ang_vel, car_consts::MAX_ANG_SPEED);
         self.pos_bt = snapped_pos * UU_TO_BT;
@@ -1540,7 +1577,7 @@ pub(crate) fn in_free_air_oriented(p: Vec3A, rot: Mat3A, config: &CarBodyConfig)
     let rz = rot.z_axis.z;
     let hitbox_size = config.hitbox_size();
     let off = config.hitbox_pos_offset();
-    if !hitbox_size.is_finite() || !hitbox_size.cmpge(Vec3A::ZERO).all() || !off.is_finite() {
+    if !hitbox_size.is_finite() || !hitbox_size.cmpgt(Vec3A::ZERO).all() || !off.is_finite() {
         return false;
     }
     let half = hitbox_size * 0.5;
