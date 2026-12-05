@@ -35,7 +35,7 @@ impl<'a> Timeline<'a> {
     }
 
     /// A frame's time in ticks since the first frame, unrounded.
-    fn real_tick(&self, frame: usize) -> f64 {
+    pub(super) fn real_tick(&self, frame: usize) -> f64 {
         (f64::from(self.frames[frame].time) - self.first_time) * 120.0
     }
 
@@ -69,7 +69,7 @@ impl<'a> Timeline<'a> {
 }
 
 /// Ticks of server time between two updates, from the displacement along their mean velocity.
-fn implied_interval_ticks(a: &ChainPacket, b: &ChainPacket) -> Option<f32> {
+pub(super) fn implied_interval_ticks(a: &ChainPacket, b: &ChainPacket) -> Option<f32> {
     let mean = [
         0.5 * (a.vel[0] + b.vel[0]),
         0.5 * (a.vel[1] + b.vel[1]),
@@ -82,6 +82,77 @@ fn implied_interval_ticks(a: &ChainPacket, b: &ChainPacket) -> Option<f32> {
     let dot = (0..3).map(|i| (b.pos[i] - a.pos[i]) * mean[i]).sum::<f32>();
     let ticks = dot / speed_sq * 120.0;
     ticks.is_finite().then_some(ticks)
+}
+
+/// Strictly inside the Soccar arena volume, clear of floor, ceiling, side/back walls and corners.
+fn in_free_air_car(p: [f32; 3]) -> bool {
+    p[2] > 65.0
+        && p[2] < 1960.0
+        && p[0].abs() < 4000.0
+        && p[1].abs() < 5020.0
+        && p[0].abs() + p[1].abs() < 7950.0
+}
+
+/// Exact integer tick interval and gravity-snap residual for an airborne car in free ballistic flight
+/// (no boost, jump hold, dodge, or contact). Handles low-speed and vertical-reversal apex transitions
+/// where `cosine(v_a, v_b)` drops below 0.95 or speed dips below 350 UU/s.
+///
+/// For `d <= 6`, RocketSim's maximum airborne throttle acceleration (`66.67 UU/s²`, ~10.3% of gravity)
+/// shifts `(v_a.z - v_b.z) / (650 / 120)` by at most `0.62 < 0.80` ticks and therefore cannot alias to
+/// `d ± 1` inside the `0.20`-tick snap tolerance. For `7 <= d <= 24`, we additionally require a mean
+/// speed `>= 180 UU/s` (`>= 1.50 UU/tick`) so the `< 1.0 UU` 3D displacement check rejects `d ± 1`.
+pub(super) fn ballistic_apex_interval(a: &ChainPacket, b: &ChainPacket) -> Option<(i64, f32)> {
+    const GRAVITY_Z: f32 = 650.0;
+    const DT: f32 = 1.0 / 120.0;
+    const DV_Z_PER_TICK: f32 = GRAVITY_Z * DT;
+    const MAX_SNAP_ERR: f32 = 0.20;
+    const MAX_POS_ERR: f32 = 1.0;
+    const MAX_TICKS: f32 = 24.0;
+    const MAX_UNCONSTRAINED_TICKS: i64 = 6;
+    const MIN_LONG_MEAN_SPEED: f32 = 180.0;
+
+    if !in_free_air_car(a.pos) || !in_free_air_car(b.pos) {
+        return None;
+    }
+    let d_grav = (a.vel[2] - b.vel[2]) / DV_Z_PER_TICK;
+    if !d_grav.is_finite() {
+        return None;
+    }
+    let snapped = d_grav.round();
+    let err = (d_grav - snapped).abs();
+    if !(1.0..=MAX_TICKS).contains(&snapped) || err > MAX_SNAP_ERR {
+        return None;
+    }
+    let dv_x = b.vel[0] - a.vel[0];
+    let dv_y = b.vel[1] - a.vel[1];
+    let dv_xy = (dv_x * dv_x + dv_y * dv_y).sqrt();
+    let max_dv_xy = (2.0 + 0.8 * snapped).min(20.0);
+    if !dv_xy.is_finite() || dv_xy > max_dv_xy {
+        return None;
+    }
+    let d = snapped as i64;
+    let mean = [
+        0.5 * (a.vel[0] + b.vel[0]),
+        0.5 * (a.vel[1] + b.vel[1]),
+        0.5 * (a.vel[2] + b.vel[2]),
+    ];
+    let mean_speed_sq = mean[0] * mean[0] + mean[1] * mean[1] + mean[2] * mean[2];
+    if d > MAX_UNCONSTRAINED_TICKS
+        && (!mean_speed_sq.is_finite() || mean_speed_sq < MIN_LONG_MEAN_SPEED * MIN_LONG_MEAN_SPEED)
+    {
+        return None;
+    }
+    let dt_tot = snapped * DT;
+    let mut pos_err_sq = 0.0f32;
+    for i in 0..3 {
+        // Bullet's symplectic Euler (`v += a * dt; p += v * dt`) sums to
+        // `mean_v * (d * dt) + 0.5 * (v_b - v_a) * dt` for any constant acceleration vector `a`,
+        // while staying within `0.54 UU` of continuous kinematics even at `d = 24`.
+        let pred = mean[i] * dt_tot + 0.5 * (b.vel[i] - a.vel[i]) * DT;
+        let diff = (b.pos[i] - a.pos[i]) - pred;
+        pos_err_sq += diff * diff;
+    }
+    (pos_err_sq.is_finite() && pos_err_sq < MAX_POS_ERR * MAX_POS_ERR).then_some((d, err))
 }
 
 /// The runs of a body's updates. Elapsed ticks between valid pairs are snapped to integers (a pair more than
