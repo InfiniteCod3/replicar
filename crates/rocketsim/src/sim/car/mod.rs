@@ -6,7 +6,7 @@ mod car_controls;
 mod car_info;
 mod car_state;
 mod contacts;
-mod inertia;
+pub(crate) mod inertia;
 mod setup;
 mod three_wheel;
 mod tick;

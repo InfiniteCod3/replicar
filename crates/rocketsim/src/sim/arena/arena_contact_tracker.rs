@@ -50,7 +50,6 @@ pub(crate) struct ContactRecord {
 
 #[derive(Debug, Copy, Clone)]
 pub(crate) struct BallWorldContactRecord {
-    pub rb_idx: usize,
     pub contact_point: Vec3A,
     pub contact_normal: Vec3A,
 }
@@ -244,7 +243,6 @@ impl ContactAddedCallback for ArenaContactTracker {
             && body_b.is_static_obj()
         {
             self.ball_world_records.push(BallWorldContactRecord {
-                rb_idx: body_a.world_array_idx,
                 contact_point: manifold_point.pos_world_on_b,
                 contact_normal: manifold_point.normal_world_on_b,
             });

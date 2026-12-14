@@ -68,7 +68,6 @@ pub const BACK_WHEELS_OFFSET: [Vec3A; 7] = [
 
 /// Geometry of a wheel pair. All lengths are in Unreal units (uu).
 #[derive(Clone, Copy, Debug, PartialEq)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct WheelPairConfig {
     /// Radius of each wheel.
     pub wheel_radius: f32,
@@ -87,7 +86,6 @@ pub struct WheelPairConfig {
 ///
 /// This enum is non-exhaustive. Match other variants with a wildcard arm.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[non_exhaustive]
 pub enum CarBodyPreset {
     /// Octane.
@@ -168,41 +166,9 @@ impl CarBodyConfig {
     /// Default dodge deadzone for a custom body.
     pub const DEFAULT_DODGE_DEADZONE: f32 = 0.5;
 
-    /// Create a body from a hitbox and both wheel pairs.
+    /// `dodge_deadzone` defaults to `0.5`.
     ///
-    /// `hitbox_size` is the full size, not the half-extent. The hitbox and
-    /// wheel values use uu. `hitbox_pos_offset` is the hitbox center offset.
-    /// The wheel connection points use the [`WheelPairConfig`] layout.
-    ///
-    /// The new body has no preset, four wheels, a dodge deadzone of
-    /// [`CarBodyConfig::DEFAULT_DODGE_DEADZONE`], and the default steering
-    /// curves. Use the `with_*` builders to change those values.
-    ///
-    /// ```
-    /// use rocketsim::{CarBodyConfig, CarBodyPreset, Vec3A, WheelPairConfig};
-    ///
-    /// // A tuning override keeps the preset identity.
-    /// let tuned = CarBodyConfig::DOMINUS.with_dodge_deadzone(0.35);
-    /// assert_eq!(tuned.preset(), Some(CarBodyPreset::Dominus));
-    ///
-    /// // A custom body starts with no preset.
-    /// let custom = CarBodyConfig::custom(
-    ///     Vec3A::new(120.0, 80.0, 36.0),
-    ///     Vec3A::new(8.0, 0.0, 15.0),
-    ///     WheelPairConfig {
-    ///         wheel_radius: 12.5,
-    ///         suspension_rest_length: 38.755,
-    ///         connection_point_offset: Vec3A::new(51.25, 25.9, 20.755),
-    ///     },
-    ///     WheelPairConfig {
-    ///         wheel_radius: 15.0,
-    ///         suspension_rest_length: 37.055,
-    ///         connection_point_offset: Vec3A::new(-33.75, 29.5, 20.755),
-    ///     },
-    /// )
-    /// .with_respawn_height_uu(36.0);
-    /// assert_eq!(custom.preset(), None);
-    /// ```
+    /// [`CarBodyConfig::preset`].
     #[must_use]
     pub const fn custom(
         hitbox_size: Vec3A,
@@ -337,65 +303,6 @@ impl CarBodyConfig {
         self
     }
 
-    /// Set the steering angle curve.
-    #[must_use]
-    pub const fn with_steer_angle_curve(mut self, steer_angle_curve: LinearPieceCurve<6>) -> Self {
-        self.steer_angle_curve = steer_angle_curve;
-        self
-    }
-
-    /// Set the powerslide steering angle curve.
-    #[must_use]
-    pub const fn with_powerslide_steer_angle_curve(
-        mut self,
-        powerslide_steer_angle_curve: LinearPieceCurve<2>,
-    ) -> Self {
-        self.powerslide_steer_angle_curve = powerslide_steer_angle_curve;
-        self
-    }
-
-    /// Set the preset identity. This does not change the geometry.
-    #[must_use]
-    pub const fn with_preset(mut self, preset: CarBodyPreset) -> Self {
-        self.preset = Some(preset);
-        self
-    }
-
-    /// Clear the preset identity. The body becomes custom or unknown.
-    #[must_use]
-    pub const fn without_preset(mut self) -> Self {
-        self.preset = None;
-        self
-    }
-
-    /// Set the demo respawn height override in uu.
-    ///
-    /// The simulation reads this value only when it respawns a demolished
-    /// car. `None` keeps the mode height. Use [`Self::without_respawn_height_uu`]
-    /// to remove the override.
-    #[must_use]
-    pub const fn with_respawn_height_uu(mut self, height_uu: f32) -> Self {
-        self.respawn_height_uu = Some(height_uu);
-        self
-    }
-
-    /// Remove the demo respawn height override.
-    #[must_use]
-    pub const fn without_respawn_height_uu(mut self) -> Self {
-        self.respawn_height_uu = None;
-        self
-    }
-
-    /// Infer a preset when the geometry matches exactly one preset.
-    ///
-    /// This ignores the dodge deadzone, the steering curves, and the stored
-    /// preset. It returns `None` when no preset matches or when more than one
-    /// preset matches.
-    #[cfg(feature = "serde")]
-    pub(crate) fn infer_preset(&self) -> Option<CarBodyPreset> {
-        self.preset_index().map(|idx| CarBodyPreset::ALL[idx])
-    }
-
     /// Index of the one preset whose geometry matches this body exactly.
     pub(super) fn preset_index(&self) -> Option<usize> {
         let mut found = None;
@@ -463,135 +370,4 @@ impl CarBodyConfig {
     pub const HYBRID: Self = Self::make_car_config(4, false);
     pub const MERC: Self = Self::make_car_config(5, false);
     pub const PSYCLOPS: Self = Self::make_car_config(6, true);
-}
-
-#[cfg(feature = "serde")]
-mod serde_impls {
-    use glam::Vec3A;
-    use serde::{Deserialize, Deserializer, Serializer, ser::SerializeStruct};
-
-    use super::{CarBodyConfig, CarBodyPreset, WheelPairConfig};
-    use crate::shared::LinearPieceCurve;
-
-    impl serde::Serialize for CarBodyConfig {
-        fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-        where
-            S: Serializer,
-        {
-            let human_readable = serializer.is_human_readable();
-            let field_count = if human_readable {
-                9 + usize::from(self.respawn_height_uu.is_some())
-            } else {
-                8
-            };
-            let mut state = serializer.serialize_struct("CarBodyConfig", field_count)?;
-            state.serialize_field("hitbox_size", &self.hitbox_size)?;
-            state.serialize_field("hitbox_pos_offset", &self.hitbox_pos_offset)?;
-            state.serialize_field("front_wheels", &self.front_wheels)?;
-            state.serialize_field("back_wheels", &self.back_wheels)?;
-            state.serialize_field("three_wheels", &self.three_wheels)?;
-            state.serialize_field("dodge_deadzone", &self.dodge_deadzone)?;
-            state.serialize_field("steer_angle_curve", &self.steer_angle_curve)?;
-            state.serialize_field(
-                "powerslide_steer_angle_curve",
-                &self.powerslide_steer_angle_curve,
-            )?;
-
-            if human_readable {
-                state.serialize_field("preset", &self.preset)?;
-                if let Some(height_uu) = self.respawn_height_uu {
-                    state.serialize_field("respawn_height_uu", &height_uu)?;
-                }
-            }
-
-            state.end()
-        }
-    }
-
-    /// Human-readable fields. `preset` is `Option<Option<..>>` so that a
-    /// missing field differs from an explicit `null`.
-    #[derive(Deserialize)]
-    #[serde(rename = "CarBodyConfig")]
-    struct HumanReadable {
-        hitbox_size: Vec3A,
-        hitbox_pos_offset: Vec3A,
-        front_wheels: WheelPairConfig,
-        back_wheels: WheelPairConfig,
-        three_wheels: bool,
-        dodge_deadzone: f32,
-        steer_angle_curve: LinearPieceCurve<6>,
-        powerslide_steer_angle_curve: LinearPieceCurve<2>,
-        #[serde(default, deserialize_with = "deserialize_preset")]
-        preset: Option<Option<CarBodyPreset>>,
-        #[serde(default)]
-        respawn_height_uu: Option<f32>,
-    }
-
-    /// Binary fields. Keep the 0.3 names and order exactly.
-    #[derive(Deserialize)]
-    #[serde(rename = "CarBodyConfig")]
-    struct Binary {
-        hitbox_size: Vec3A,
-        hitbox_pos_offset: Vec3A,
-        front_wheels: WheelPairConfig,
-        back_wheels: WheelPairConfig,
-        three_wheels: bool,
-        dodge_deadzone: f32,
-        steer_angle_curve: LinearPieceCurve<6>,
-        powerslide_steer_angle_curve: LinearPieceCurve<2>,
-    }
-
-    /// Map an explicit field (including `null`) to `Some`, and a missing
-    /// field to `None` through the serde default.
-    fn deserialize_preset<'de, D>(
-        deserializer: D,
-    ) -> Result<Option<Option<CarBodyPreset>>, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        Ok(Some(Option::<CarBodyPreset>::deserialize(deserializer)?))
-    }
-
-    impl<'de> serde::Deserialize<'de> for CarBodyConfig {
-        fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-        where
-            D: Deserializer<'de>,
-        {
-            if deserializer.is_human_readable() {
-                let raw = HumanReadable::deserialize(deserializer)?;
-                let config = Self {
-                    hitbox_size: raw.hitbox_size,
-                    hitbox_pos_offset: raw.hitbox_pos_offset,
-                    front_wheels: raw.front_wheels,
-                    back_wheels: raw.back_wheels,
-                    three_wheels: raw.three_wheels,
-                    dodge_deadzone: raw.dodge_deadzone,
-                    steer_angle_curve: raw.steer_angle_curve,
-                    powerslide_steer_angle_curve: raw.powerslide_steer_angle_curve,
-                    preset: None,
-                    respawn_height_uu: raw.respawn_height_uu,
-                };
-                let preset = raw.preset.unwrap_or_else(|| config.infer_preset());
-                Ok(Self { preset, ..config })
-            } else {
-                let raw = Binary::deserialize(deserializer)?;
-                let config = Self {
-                    hitbox_size: raw.hitbox_size,
-                    hitbox_pos_offset: raw.hitbox_pos_offset,
-                    front_wheels: raw.front_wheels,
-                    back_wheels: raw.back_wheels,
-                    three_wheels: raw.three_wheels,
-                    dodge_deadzone: raw.dodge_deadzone,
-                    steer_angle_curve: raw.steer_angle_curve,
-                    powerslide_steer_angle_curve: raw.powerslide_steer_angle_curve,
-                    preset: None,
-                    respawn_height_uu: None,
-                };
-                Ok(Self {
-                    preset: config.infer_preset(),
-                    ..config
-                })
-            }
-        }
-    }
 }

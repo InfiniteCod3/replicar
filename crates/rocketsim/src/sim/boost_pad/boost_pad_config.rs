@@ -9,7 +9,6 @@ use glam::Vec3A;
 /// is RLBot/RLGym (Y, then X), not the input order. Resolve indices with
 /// `Arena::get_boost_pad_config`.
 #[derive(Clone, Copy, Debug, Default)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct BoostPadConfig {
     pub pos: Vec3A,
     pub is_big: bool,

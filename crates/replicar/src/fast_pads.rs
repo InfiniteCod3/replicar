@@ -24,10 +24,9 @@ use glam::{Mat3A, Vec3A, Vec4};
 #[cfg(test)]
 use rocketsim::BoostPadState;
 use rocketsim::consts::{BT_TO_UU, TICK_RATE, TICK_TIME, UU_TO_BT, boost_pads, car as car_consts};
+use rocketsim::fast_support::position_uu;
 use rocketsim::shared::Aabb;
 use rocketsim::{BoostPadConfig, CarBodyConfig, CarState, GameMode};
-
-use crate::fast_air::quantize_pos_ue3;
 
 /// Number of boost pads in default RocketSim Soccar (`28` small + `6` big).
 pub(crate) const SOCCAR_NUM_PADS: usize = 34;
@@ -710,9 +709,9 @@ impl FastBoostPads {
         let start = if continued {
             Vec3A::from(self.last_end_quantized)
         } else {
-            quantize_pos_ue3(tick_start_pos_uu)
+            position_uu(tick_start_pos_uu)
         };
-        let end = quantize_pos_ue3(car.phys.pos);
+        let end = position_uu(car.phys.pos);
         self.last_end_uu = car.phys.pos.to_array();
         self.flags |= FLAG_LAST_END_VALID;
         self.last_end_quantized = end.to_array();
@@ -927,1254 +926,252 @@ mod tests {
     use std::f32::consts::{FRAC_PI_2, FRAC_PI_4, PI};
 
     use glam::Quat;
-    use rocketsim::{
-        Arena, ArenaConfig, ArenaEvent, ArenaMemWeightMode, BallState, CarControls, CarCore,
-        DemoMode, PhysState, Team,
-    };
+    use rocketsim::{Arena, ArenaEvent, BallState, CarControls, CarCore};
 
     use super::*;
     use crate::fast_air::FreeAirCar;
-    use crate::hitbox::Hitbox;
+    use crate::testkit::{
+        ALL_HITBOXES, Lcg, assert_vec_bits, load_soccar_meshes, make_arena, seed_arena_car,
+    };
 
-    const SMALL_PAD_8: usize = 8; // (-3584, -2484, 70)
-    const SMALL_PAD_7: usize = 7; // (0, -2816, 70)
-    const SMALL_PAD_14: usize = 14; // (0, -1024, 70)
-    const BIG_PAD_15: usize = 15; // (-3584, 0, 73)
+    const NP: usize = SOCCAR_NUM_PADS;
+    const S8: usize = 8;
+    const S7: usize = 7;
+    const S14: usize = 14;
+    const B15: usize = 15;
+    const OCT: CarBodyConfig = CarBodyConfig::OCTANE;
+    const ZC: [f32; NP] = [0.; NP];
+    type Cfg = CarBodyConfig;
+    type Fbp = FastBoostPads;
 
-    const ALL_HITBOXES: [Hitbox; 7] = [
-        Hitbox::Octane,
-        Hitbox::Dominus,
-        Hitbox::Plank,
-        Hitbox::Breakout,
-        Hitbox::Hybrid,
-        Hitbox::Merc,
-        Hitbox::Psyclops,
-    ];
-
-    struct Lcg(u64);
-
-    impl Lcg {
-        fn next_u32(&mut self) -> u32 {
-            self.0 = self
-                .0
-                .wrapping_mul(6_364_136_223_846_793_005)
-                .wrapping_add(1_442_695_040_888_963_407);
-            (self.0 >> 32) as u32
-        }
-
-        fn usize(&mut self, upper: usize) -> usize {
-            (self.next_u32() as usize) % upper
-        }
-
-        fn f32(&mut self, lo: f32, hi: f32) -> f32 {
-            let u = (self.next_u32() as f32) / (u32::MAX as f32);
-            lo + (hi - lo) * u
-        }
-
-        fn bool(&mut self, p: f32) -> bool {
-            self.f32(0.0, 1.0) < p
-        }
+    macro_rules! tbl { ($($($x:expr),+ $(,)?);* $(;)?) => { [$(($($x),+)),*] }; }
+    macro_rules! blk { ($($t:tt)*) => {{ $($t)* }}; }
+    macro_rules! cc { ($($f:ident : $v:expr),+ $(,)?) => {{ let mut c = CarControls::DEFAULT; $(c.$f = $v;)+ c }}; }
+    macro_rules! ck { ($($l:expr => $r:expr);* $(;)?) => { $(assert_eq!($l, $r);)* }; (@m $t:expr; $($l:expr => $r:expr);* $(;)?) => { $(assert_eq!($l, $r, "{}", $t);)* }; (@t $($e:expr);* $(;)?) => { $(assert!($e);)* }; }
+    macro_rules! m {
+        (v $x:expr, $y:expr, $z:expr) => { Vec3A::new($x, $y, $z) };
+        (y2) => { Mat3A::from_rotation_z(FRAC_PI_2) };
+        (ps $c:expr) => {{ let mut s = BoostPadState::DEFAULT; s.cooldown = $c; s }};
+        (sfp $p:expr, $c:expr, $a:expr, $s:expr) => { $p.after_car_step(&mut $c, &mut $a, OCT, $s) };
+        (oc $c:expr, $d:expr, $r:expr) => { m!(new OCT, $c, $d, $r) };
+        (new $cfg:expr, $c:expr, $d:expr, $r:expr) => { ls_seed(&mut make_arena(GameMode::Soccar, $cfg, true), $cfg, $c, $d, $r, false) };
+        (from $a:expr, $p:expr, $cfg:expr) => {{ let a = $a; let s = *a.get_car_state(0); Ls(a, $p, $cfg, s.boost, s.boost / 100., s.is_boosting, s.boosting_time, false, 0) }};
+        (mc $p:expr, $u:expr, $r:expr, $b:expr, $g:expr) => {{ let mut ph = CarState::DEFAULT.phys; (ph.pos, ph.rot_mat, ph.vel) = ($p, $r, $u); CarState::from(if $g { CarCore::grounded(ph, $b) } else { CarCore::aerial(ph).with_boost($b) }) }};
     }
 
-    fn load_soccar_meshes() -> bool {
-        let meshes =
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../collision_meshes");
-        let alt_meshes = std::path::Path::new(r"C:\stainless2\collision_meshes");
-        let mesh_dir = if meshes.join("soccar").is_dir() {
-            meshes
-        } else if alt_meshes.join("soccar").is_dir() {
-            alt_meshes.to_path_buf()
-        } else {
-            eprintln!("skipping fast_pads test: local meshes missing");
-            return false;
-        };
-        crate::Meshes::load(&mesh_dir).expect("meshes");
-        true
+    struct Ls(Arena, Fbp, Cfg, f32, f32, bool, f32, bool, usize);
+    fn rc(r: &mut Lcg) -> CarControls {
+        cc!(throttle: r.f32(-1., 1.), steer: r.f32(-1., 1.), pitch: r.f32(-1., 1.), yaw: r.f32(-1., 1.), roll: r.f32(-1., 1.), jump: r.bool(0.12), boost: r.bool(0.45), handbrake: r.bool(0.15))
     }
-
-    fn assert_vec_bits(a: Vec3A, b: Vec3A, label: &str) {
-        assert_eq!(
-            [a.x.to_bits(), a.y.to_bits(), a.z.to_bits()],
-            [b.x.to_bits(), b.y.to_bits(), b.z.to_bits()],
-            "{label}: fast={a:?} vs rocketsim={b:?}"
-        );
-    }
-
-    fn make_soccar_arena(body_cfg: CarBodyConfig) -> Arena {
-        let mut cfg = ArenaConfig::new(GameMode::Soccar);
-        cfg.mem_weight_mode = ArenaMemWeightMode::Light;
-        cfg.mutators.demo_mode = DemoMode::Disabled;
-        let mut arena = Arena::new_with_config(cfg);
-        arena.add_car(Team::Blue, body_cfg);
-        let mut ball = BallState::default();
-        ball.phys.pos = Vec3A::new(5200.0, 5600.0, 1800.0);
-        arena.set_ball_state(ball);
-        arena.sleep_ball();
-        arena
-    }
-
-    fn make_car_state(
-        pos: Vec3A,
-        vel: Vec3A,
-        rot_mat: Mat3A,
-        boost: f32,
-        grounded: bool,
-    ) -> CarState {
-        let phys = PhysState {
-            pos,
-            rot_mat,
-            vel,
-            ang_vel: Vec3A::ZERO,
-        };
-        let core = if grounded {
-            CarCore::grounded(phys, boost)
-        } else {
-            CarCore::aerial(phys).with_boost(boost)
-        };
-        CarState::from(core)
-    }
-
-    /// Mirrors `Car::update_boost` (default Soccar, `recharge_boost_enabled = false`).
-    fn mirror_pre_tick_boost_update(
-        boost: &mut f32,
-        boost_amount: &mut f32,
-        is_boosting: &mut bool,
-        boosting_time: &mut f32,
-        controls_boost: bool,
-        is_demoed: bool,
-    ) {
-        if is_demoed {
-            return;
-        }
-        const BOOST_COST: f32 = (car_consts::boost::USED_PER_SECOND / 100.0) * TICK_TIME;
-        if *is_boosting {
-            let cur = reconcile_boost_amount(*boost_amount, *boost);
-            let next = (cur - BOOST_COST).max(0.0);
-            *boost_amount = next;
-            *boost = next * 100.0;
-            let depleted = *boost == 0.0;
-            let latch_expired = !controls_boost && *boosting_time >= car_consts::boost::MIN_TIME;
-            if depleted || latch_expired {
-                *is_boosting = false;
-                *boosting_time = 0.0;
-            } else {
-                *is_boosting = true;
-                *boosting_time += TICK_TIME;
-            }
-        } else if controls_boost && *boost > 0.0 {
-            *is_boosting = true;
-            *boosting_time += TICK_TIME;
-        } else {
-            *is_boosting = false;
-            *boosting_time = 0.0;
-        }
-
-        if *boost < 0.0 || *boost > MAX_BOOST {
-            let clamped = boost.clamp(0.0, MAX_BOOST) / 100.0;
-            *boost_amount = clamped;
-            *boost = clamped * 100.0;
-            if *boost > MAX_BOOST {
-                *boost = MAX_BOOST;
-            }
+    fn lcg_case(
+        r: &mut Lcg,
+        tr: usize,
+        cfgs: &[BoostPadConfig],
+    ) -> (Cfg, CarState, [f32; NP], bool) {
+        blk! {
+            let (cfg, pp, g) = (ALL_HITBOXES[tr % ALL_HITBOXES.len()].config(), cfgs[r.usize(NP)].pos, r.bool(0.55));
+            let p = m!(v (pp.x + r.f32(-260., 260.)).clamp(-3750., 3750.), (pp.y + r.f32(-260., 260.)).clamp(-4750., 4750.), if g { 19. } else { r.f32(55., 210.) });
+            let (tp, sp) = ((pp - p).truncate().normalize_or_zero(), if r.bool(0.1) { r.f32(0., 40.) } else { r.f32(250., 2250.) });
+            let vel = m!(v tp.x * sp + r.f32(-300., 300.), tp.y * sp + r.f32(-300., 300.), if g { 0. } else { r.f32(-450., 450.) });
+            let rot = if g { Mat3A::from_rotation_z(r.f32(-PI, PI)) } else { let mut f = || r.f32(-1., 1.); Mat3A::from_quat(Quat::from_xyzw(f(), f(), f(), f()).normalize()) };
+            let b = if r.bool(0.35) { 100. } else { r.f32(0., 99.9) };
+            let cds = std::array::from_fn(|_| { let x = r.f32(0., 1.); if x < 0.65 { 0. } else if x < 0.85 { r.f32(0.001, 0.25) } else { r.f32(0.25, 10.) } });
+            (cfg, m!(mc p, vel, rot, b, g), cds, g)
         }
     }
-
-    struct Lockstep {
-        arena: Arena,
-        pads: FastBoostPads,
-        body_cfg: CarBodyConfig,
-        boost: f32,
-        boost_amount: f32,
-        is_boosting: bool,
-        boosting_time: f32,
-        expect_snap: bool,
-        tick: usize,
+    fn ls_assert(l: &Ls, tag: &str) {
+        blk! { assert_eq!(l.1.arena_tick(), l.0.tick_count(), "{tag}: tick"); let cds = l.1.cooldowns(); for i in 0..NP { let (rs, fp) = (l.0.get_boost_pad_state(i), l.1.pad_state(i)); ck!(@m format!("{tag} pad={i}"); fp.cooldown.to_bits() => rs.cooldown.to_bits(); cds[i].to_bits() => rs.cooldown.to_bits(); fp.is_active() => rs.is_active(); &fp.touching_car_idxs => &rs.touching_car_idxs); } }
     }
-
-    impl Lockstep {
-        fn new_cooldowns(
-            body_cfg: CarBodyConfig,
-            car: CarState,
-            cooldowns: &[f32; SOCCAR_NUM_PADS],
-            refresh_contacts: bool,
-        ) -> Self {
-            let mut arena = make_soccar_arena(body_cfg);
-            Self::seed_into_arena(
-                &mut arena,
-                body_cfg,
-                car,
-                cooldowns,
-                refresh_contacts,
-                false,
-            )
+    fn ls_seed(a: &mut Arena, cfg: Cfg, car: CarState, cds: &[f32; NP], r: bool, g: bool) -> Ls {
+        blk! {
+            if g && (a.get_car_state(0).phys.pos - car.phys.pos).length_squared() <= 1e-4 { a.reset_to_random_kickoff(Some(0)); let mut ball = BallState::default(); ball.phys.pos = m!(v 5200., 5600., 1800.); a.set_ball_state(ball); a.sleep_ball(); }
+            seed_arena_car(a, car, r); for (i, &cd) in cds.iter().enumerate() { a.set_boost_pad_state(i, m!(ps cd)); }
+            let p = Fbp::new_soccar_from_cooldowns(cds, a.tick_count(), a.get_car_state(0), cfg).expect("seed"); let out = m!(from a.clone(), p, cfg); ls_assert(&out, "seed"); out
         }
-
-        fn seed_into_arena(
-            arena: &mut Arena,
-            body_cfg: CarBodyConfig,
-            car: CarState,
-            cooldowns: &[f32; SOCCAR_NUM_PADS],
-            refresh_contacts: bool,
-            guard_reuse: bool,
-        ) -> Self {
-            if guard_reuse
-                && (arena.get_car_state(0).phys.pos - car.phys.pos).length_squared() <= 1e-4
-            {
-                arena.reset_to_random_kickoff(Some(0));
-                let mut ball = BallState::default();
-                ball.phys.pos = Vec3A::new(5200.0, 5600.0, 1800.0);
-                arena.set_ball_state(ball);
-                arena.sleep_ball();
+    }
+    fn ls_step(l: &mut Ls, c: CarControls, lbl: &str) -> (Option<usize>, Vec3A, f32) {
+        blk! {
+            let (tag, pre) = (format!("{lbl} t={}", l.8), *l.0.get_car_state(0)); let (s, cached) = (pre.phys.pos, l.1.snapped_end_position(pre.phys.pos));
+            if l.7 { assert_vec_bits(cached.unwrap_or_else(|| panic!("{tag}: snap")), position_uu(s), &tag); assert!(l.1.snapped_end_position(s + m!(v 0.5, 0., 0.)).is_none()); } else { assert!(cached.is_none(), "{tag}: init"); }
+            if !pre.is_demoed {
+                const COST: f32 = (car_consts::boost::USED_PER_SECOND / 100.) * TICK_TIME;
+                if l.5 { l.4 = (reconcile_boost_amount(l.4, l.3) - COST).max(0.); l.3 = l.4 * 100.; (l.5, l.6) = if l.3 == 0. || (!c.boost && l.6 >= car_consts::boost::MIN_TIME) { (false, 0.) } else { (true, l.6 + TICK_TIME) }; }
+                else { (l.5, l.6) = if c.boost && l.3 > 0. { (true, l.6 + TICK_TIME) } else { (false, 0.) }; }
+                if l.3 < 0. || l.3 > MAX_BOOST { l.4 = l.3.clamp(0., MAX_BOOST) / 100.; l.3 = (l.4 * 100.).min(MAX_BOOST); }
             }
-            arena.clear_persistent_manifolds();
-            arena.reset_car_transient_contacts(0);
-            arena.seed_car_state(0, car);
-            if refresh_contacts {
-                arena.refresh_car_contacts(0);
-            } else {
-                arena.refresh_car_sticky_gate(0);
-            }
-            for (idx, &cd) in cooldowns.iter().enumerate() {
-                arena.set_boost_pad_state(
-                    idx,
-                    BoostPadState {
-                        cooldown: cd,
-                        ..BoostPadState::DEFAULT
-                    },
-                );
-            }
-            let seeded = *arena.get_car_state(0);
-            let pads = FastBoostPads::new_soccar_from_cooldowns(
-                cooldowns,
-                arena.tick_count(),
-                &seeded,
-                body_cfg,
-            )
-            .expect("valid Soccar cooldown seed");
-            let out = Self {
-                arena: arena.clone(),
-                pads,
-                body_cfg,
-                boost: seeded.boost,
-                boost_amount: seeded.boost / 100.0,
-                is_boosting: seeded.is_boosting,
-                boosting_time: seeded.boosting_time,
-                expect_snap: false,
-                tick: 0,
-            };
-            out.assert_all_pads_match("seed");
-            out
+            let pre_b = l.3; l.0.set_car_controls(0, c); let mut ap = None;
+            for ev in l.0.step_tick() { if let ArenaEvent::CarPickupBoost(p) = ev { assert!(p.car_idx == 0 && ap.is_none()); ap = Some(p.boost_pad_idx); } }
+            let post = *l.0.get_car_state(0); let (sq, eq, mut m) = (position_uu(s), position_uu(post.phys.pos), post); m.boost = l.3; let fp = l.1.after_car_step(&mut m, &mut l.4, l.2, s); l.3 = m.boost;
+            ck!(@m &tag; fp => ap; m.boost.to_bits() => post.boost.to_bits(); l.5 => post.is_boosting; l.6.to_bits() => post.boosting_time.to_bits());
+            ls_assert(l, &tag); (l.7, l.8) = (true, l.8 + 1); (fp, sq + (eq - sq) * 0.5, pre_b)
         }
-
-        fn snapshot(&self) -> Self {
-            Self {
-                arena: self.arena.clone(),
-                pads: self.pads,
-                body_cfg: self.body_cfg,
-                boost: self.boost,
-                boost_amount: self.boost_amount,
-                is_boosting: self.is_boosting,
-                boosting_time: self.boosting_time,
-                expect_snap: self.expect_snap,
-                tick: self.tick,
+    }
+    fn run_ret(
+        cfg: Cfg,
+        car: CarState,
+        g: bool,
+        idx: usize,
+        th: f32,
+        hz: bool,
+        (cds, n): (&[f32; NP], usize),
+    ) -> (bool, bool) {
+        blk! {
+            let (pad, mut ls, mut pr, mut ret, mut pk) = (&soccar_layout().pads[idx], m!(new cfg, car, cds, g), false, false, false);
+            for _ in 0..n {
+                let (ev, fuu, _) = ls_step(&mut ls, cc!(throttle: th, boost: pr), "ret"); let (out, zok) = (!overlaps_values(pad, fuu), !hz || ls.0.get_car_state(0).phys.pos.z > MAX_PAD_Z);
+                if out && (ls.1.touching_mask() & (1u64 << idx)) != 0 && zok { (ret, pr) = (true, true); }
+                if ev == Some(idx) { assert!(out && zok); pk = true; break; }
             }
-        }
-
-        fn assert_all_pads_match(&self, tag: &str) {
-            assert_eq!(
-                self.pads.arena_tick(),
-                self.arena.tick_count(),
-                "{tag}: arena_tick mismatch"
-            );
-            let fast_cds = self.pads.cooldowns();
-            for i in 0..SOCCAR_NUM_PADS {
-                let rs = self.arena.get_boost_pad_state(i);
-                let fp = self.pads.pad_state(i);
-                assert_eq!(
-                    fp.cooldown.to_bits(),
-                    rs.cooldown.to_bits(),
-                    "{tag} pad={i}: cooldown fast={} vs rs={}",
-                    fp.cooldown,
-                    rs.cooldown
-                );
-                assert_eq!(
-                    fast_cds[i].to_bits(),
-                    rs.cooldown.to_bits(),
-                    "{tag} pad={i}: cooldowns() mismatch"
-                );
-                assert_eq!(fp.is_active(), rs.is_active(), "{tag} pad={i}: is_active");
-                assert_eq!(
-                    fp.touching_car_idxs, rs.touching_car_idxs,
-                    "{tag} pad={i}: touching_car_idxs"
-                );
-            }
-        }
-
-        fn step(&mut self, controls: CarControls, label: &str) -> (Option<usize>, Vec3A, f32) {
-            let tag = format!("{label} tick={}", self.tick);
-            let pre = *self.arena.get_car_state(0);
-            let tick_start_pos = pre.phys.pos;
-
-            let cached = self.pads.snapped_end_position(tick_start_pos);
-            if self.expect_snap {
-                let snapped = cached.unwrap_or_else(|| panic!("{tag}: expected cached snap"));
-                assert_vec_bits(
-                    snapped,
-                    quantize_pos_ue3(tick_start_pos),
-                    &format!("{tag} snap"),
-                );
-                assert!(
-                    self.pads
-                        .snapped_end_position(tick_start_pos + Vec3A::new(0.5, 0.0, 0.0))
-                        .is_none(),
-                    "{tag}: perturbed pos must miss snap cache"
-                );
-            } else {
-                assert!(cached.is_none(), "{tag}: unexpected initial cached snap");
-            }
-
-            mirror_pre_tick_boost_update(
-                &mut self.boost,
-                &mut self.boost_amount,
-                &mut self.is_boosting,
-                &mut self.boosting_time,
-                controls.boost,
-                pre.is_demoed,
-            );
-            let pre_pickup_boost = self.boost;
-
-            self.arena.set_car_controls(0, controls);
-            let mut arena_pickup = None;
-            for ev in self.arena.step_tick() {
-                if let ArenaEvent::CarPickupBoost(pickup) = ev {
-                    assert_eq!(pickup.car_idx, 0, "{tag}: unexpected car_idx");
-                    assert!(
-                        arena_pickup.is_none(),
-                        "{tag}: multiple pickups in one tick for 1 car"
-                    );
-                    arena_pickup = Some(pickup.boost_pad_idx);
-                }
-            }
-
-            let post = *self.arena.get_car_state(0);
-            let start_q = quantize_pos_ue3(tick_start_pos);
-            let end_q = quantize_pos_ue3(post.phys.pos);
-            let frame_uu = start_q + (end_q - start_q) * 0.5;
-
-            let mut mirror_car = post;
-            mirror_car.boost = self.boost;
-            let fast_pickup = self.pads.after_car_step(
-                &mut mirror_car,
-                &mut self.boost_amount,
-                self.body_cfg,
-                tick_start_pos,
-            );
-            self.boost = mirror_car.boost;
-
-            assert_eq!(fast_pickup, arena_pickup, "{tag}: pickup event mismatch");
-            assert_eq!(
-                mirror_car.boost.to_bits(),
-                post.boost.to_bits(),
-                "{tag}: boost fast={} ({:#x}) vs rs={} ({:#x})",
-                mirror_car.boost,
-                mirror_car.boost.to_bits(),
-                post.boost,
-                post.boost.to_bits()
-            );
-            assert_eq!(self.is_boosting, post.is_boosting, "{tag}: is_boosting");
-            assert_eq!(
-                self.boosting_time.to_bits(),
-                post.boosting_time.to_bits(),
-                "{tag}: boosting_time"
-            );
-            self.assert_all_pads_match(&tag);
-
-            self.expect_snap = true;
-            self.tick += 1;
-            (fast_pickup, frame_uu, pre_pickup_boost)
+            (ret, pk)
         }
     }
 
     #[test]
     fn layout_size_and_validation_match_rocketsim_soccar() {
-        assert_eq!(std::mem::size_of::<FastBoostPads>(), 128);
-        assert_eq!(std::mem::align_of::<FastBoostPads>(), 8);
-        assert_eq!(soccar_layout().max_pad_z.to_bits(), 168.0f32.to_bits());
-
-        let valid_cds = [0.0f32; SOCCAR_NUM_PADS];
-        let car = CarState::DEFAULT;
-        assert!(
-            FastBoostPads::new_soccar_from_cooldowns(
-                &valid_cds[..33],
-                0,
-                &car,
-                CarBodyConfig::OCTANE
-            )
-            .is_none()
-        );
-        let too_many = [0.0f32; SOCCAR_NUM_PADS + 1];
-        assert!(
-            FastBoostPads::new_soccar_from_cooldowns(&too_many, 0, &car, CarBodyConfig::OCTANE)
-                .is_none()
-        );
-        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
-            let mut cds = valid_cds;
-            cds[14] = bad;
-            assert!(
-                FastBoostPads::new_soccar_from_cooldowns(&cds, 0, &car, CarBodyConfig::OCTANE)
-                    .is_none()
-            );
-            let mut bad_car = car;
-            bad_car.phys.pos.x = bad;
-            assert!(
-                FastBoostPads::new_soccar_from_cooldowns(
-                    &valid_cds,
-                    0,
-                    &bad_car,
-                    CarBodyConfig::OCTANE
-                )
-                .is_none()
-            );
-            let mut bad_boost = car;
-            bad_boost.boost = bad;
-            assert!(
-                FastBoostPads::new_soccar_from_cooldowns(
-                    &valid_cds,
-                    0,
-                    &bad_boost,
-                    CarBodyConfig::OCTANE
-                )
-                .is_none()
-            );
+        blk! {
+            ck! { std::mem::size_of::<Fbp>() => 128; std::mem::align_of::<Fbp>() => 8; soccar_layout().max_pad_z.to_bits() => 168.0f32.to_bits(); }
+            let (car, f) = (CarState::DEFAULT, Fbp::new_soccar_from_cooldowns); ck!(@t f(&ZC[..33], 0, &car, OCT).is_none(); f(&[0.; NP + 1], 0, &car, OCT).is_none(););
+            for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] { let (mut bcds, mut bp, mut bb) = (ZC, car, car); (bcds[14], bp.phys.pos.x, bb.boost) = (bad, bad, bad); ck!(@t f(&bcds, 0, &car, OCT).is_none(); f(&ZC, 0, &bp, OCT).is_none(); f(&ZC, 0, &bb, OCT).is_none();); }
+            let mut order = Vec::with_capacity(NP);
+            for &(s, e) in &soccar_layout().group_chunk_ranges { for ch in &soccar_layout().leaf_chunks[usize::from(s)..usize::from(e)] { let mut m = ch.valid_mask; while m != 0 { let l = m.trailing_zeros() as usize; m &= m - 1; order.push(usize::from(ch.pad_idx[l])); } } }
+            ck! { order => [1, 3, 8, 5, 10, 0, 7, 6, 2, 11, 4, 9, 12, 15, 20, 24, 29, 31, 22, 27, 16, 13, 14, 18, 17, 19, 26, 33, 23, 21, 28, 32, 30, 25]; }
+            if !load_soccar_meshes() { return; }
+            let (arena, cfgs) = (Arena::new(GameMode::Soccar), soccar_pad_configs()); assert_eq!(arena.num_boost_pads(), NP);
+            for (i, c) in cfgs.iter().enumerate() { let rs = arena.get_boost_pad_config(i); assert_vec_bits(c.pos, rs.pos, &format!("pad {i}")); assert_eq!(c.is_big, rs.is_big, "pad {i} big"); }
+            ck!(@t !cfgs[S8].is_big; !cfgs[S14].is_big; cfgs[B15].is_big;);
         }
-
-        // Verify exact SAH BVH left-to-right DFS leaf visit order.
-        let layout = soccar_layout();
-        let mut order = Vec::with_capacity(SOCCAR_NUM_PADS);
-        for &(start, end) in &layout.group_chunk_ranges {
-            for chunk in &layout.leaf_chunks[usize::from(start)..usize::from(end)] {
-                let mut mask = chunk.valid_mask;
-                while mask != 0 {
-                    let lane = mask.trailing_zeros() as usize;
-                    mask &= mask - 1;
-                    order.push(usize::from(chunk.pad_idx[lane]));
-                }
-            }
-        }
-        assert_eq!(order.len(), SOCCAR_NUM_PADS);
-        assert_eq!(
-            order,
-            [
-                1, 3, 8, 5, 10, 0, 7, 6, 2, 11, 4, 9, 12, 15, 20, 24, 29, 31, 22, 27, 16, 13, 14,
-                18, 17, 19, 26, 33, 23, 21, 28, 32, 30, 25
-            ]
-        );
-
-        if !load_soccar_meshes() {
-            return;
-        }
-        let arena = Arena::new(GameMode::Soccar);
-        assert_eq!(arena.num_boost_pads(), SOCCAR_NUM_PADS);
-        let configs = soccar_pad_configs();
-        for (i, cfg) in configs.iter().enumerate() {
-            let rs = arena.get_boost_pad_config(i);
-            assert_vec_bits(cfg.pos, rs.pos, &format!("pad {i} pos"));
-            assert_eq!(cfg.is_big, rs.is_big, "pad {i} is_big");
-        }
-        assert!(!configs[SMALL_PAD_8].is_big);
-        assert!(!configs[SMALL_PAD_14].is_big);
-        assert!(configs[BIG_PAD_15].is_big);
     }
 
     #[test]
     fn small_and_big_pad_pickup_amounts_clamping_and_drain_ulp() {
-        if !load_soccar_meshes() {
-            return;
+        blk! {
+            if !load_soccar_meshes() { return; }
+            let (y, drv, bdrv) = (m!(y2), cc!(throttle: 1.), cc!(throttle: 1., boost: true));
+            for b in [0.0f32, 33.3, 50., 95., 99.9, 100.] {
+                let mut ls = m!(oc m!(mc m!(v 0., -1234., 17.5), m!(v 0., 1200., 0.), y, b, true), &ZC, true); let pk = (0..15).fold(None, |a, _| a.or(ls_step(&mut ls, drv, &format!("s b={b}")).0));
+                assert_eq!((pk, ls.1.picked_up_any()), if b < 100. { (Some(S14), true) } else { (None, false) });
+            }
+            for b in [0.0f32, 33.333, 99.9, 100.] {
+                let mut ls = m!(oc m!(mc m!(v -3584., -240., 17.5), m!(v 0., 1200., 0.), y, b, true), &ZC, true); let pk = (0..15).fold(None, |a, _| a.or(ls_step(&mut ls, drv, &format!("b b={b}")).0));
+                if b < 100. { ck! { pk => Some(B15); ls.3.to_bits() => 100.0f32.to_bits(); } } else { assert_eq!(pk, None); }
+            }
+            let (mut cds7, mut ulp) = (ZC, false); cds7[S7] = 4.;
+            for k in 33..=44 {
+                let mut ls = m!(oc m!(mc m!(v 0., -1192. - (k as f32 + 0.5) * (2300. / 120.), 17.0123), m!(v 0., 2300., 0.), y, 33.3, true), &cds7, true);
+                for _ in 0..(k + 8) { let (ev, _, pb) = ls_step(&mut ls, bdrv, &format!("ulp k={k}")); ulp |= ev == Some(S14) && ((pb / 100. + 0.12).min(1.) * 100.).to_bits() != ls.3.to_bits(); }
+            }
+            assert!(ulp);
         }
-        let cds = [0.0f32; SOCCAR_NUM_PADS];
-        let yaw_y = Mat3A::from_rotation_z(FRAC_PI_2);
-        let drive = CarControls {
-            throttle: 1.0,
-            ..CarControls::DEFAULT
-        };
-
-        for start_boost in [0.0f32, 33.3, 50.0, 95.0, 99.9, 100.0] {
-            let car = make_car_state(
-                Vec3A::new(0.0, -1024.0 - 210.0, 17.5),
-                Vec3A::new(0.0, 1200.0, 0.0),
-                yaw_y,
-                start_boost,
-                true,
-            );
-            let mut ls = Lockstep::new_cooldowns(CarBodyConfig::OCTANE, car, &cds, true);
-            let mut picked = None;
-            for _ in 0..15 {
-                let (ev, _, _) = ls.step(drive, &format!("small b={start_boost}"));
-                picked = picked.or(ev);
-            }
-            if start_boost < 100.0 {
-                assert_eq!(picked, Some(SMALL_PAD_14), "small b={start_boost}");
-                assert!(ls.pads.picked_up_any());
-            } else {
-                assert_eq!(picked, None, "small b=100 must not pick up");
-                assert!(!ls.pads.picked_up_any());
-            }
-        }
-
-        for start_boost in [0.0f32, 33.333, 99.9, 100.0] {
-            let car = make_car_state(
-                Vec3A::new(-3584.0, -240.0, 17.5),
-                Vec3A::new(0.0, 1200.0, 0.0),
-                yaw_y,
-                start_boost,
-                true,
-            );
-            let mut ls = Lockstep::new_cooldowns(CarBodyConfig::OCTANE, car, &cds, true);
-            let mut picked = None;
-            for _ in 0..15 {
-                let (ev, _, _) = ls.step(drive, &format!("big b={start_boost}"));
-                picked = picked.or(ev);
-            }
-            if start_boost < 100.0 {
-                assert_eq!(picked, Some(BIG_PAD_15), "big b={start_boost}");
-                assert_eq!(ls.boost.to_bits(), 100.0f32.to_bits());
-            } else {
-                assert_eq!(picked, None, "big b=100 must not pick up");
-            }
-        }
-
-        // Sweep across small pad 14 right around drain ticks 35..43 where `(boost / 100.0) != boost_amount`
-        // by 1 ULP, verifying exact `0..1` fraction preservation on pickup and subsequent drain ticks.
-        let mut cds_pad7_off = cds;
-        cds_pad7_off[SMALL_PAD_7] = 4.0;
-        let boost_drive = CarControls {
-            throttle: 1.0,
-            boost: true,
-            ..CarControls::DEFAULT
-        };
-        let step_y = 2300.0 / 120.0;
-        let mut saw_ulp_sensitive_pickup = false;
-        for target_tick in 33..=44 {
-            let y0 = -1192.0 - (target_tick as f32 + 0.5) * step_y;
-            let car = make_car_state(
-                Vec3A::new(0.0, y0, 17.0123),
-                Vec3A::new(0.0, 2300.0, 0.0),
-                yaw_y,
-                33.3,
-                true,
-            );
-            let mut ls = Lockstep::new_cooldowns(CarBodyConfig::OCTANE, car, &cds_pad7_off, true);
-            for _ in 0..(target_tick + 8) {
-                let (ev, _, pre_b) = ls.step(boost_drive, &format!("drain_ulp k={target_tick}"));
-                if ev == Some(SMALL_PAD_14) {
-                    let naive = (pre_b / 100.0 + 12.0 / 100.0).min(1.0) * 100.0;
-                    if naive.to_bits() != ls.boost.to_bits() {
-                        saw_ulp_sensitive_pickup = true;
-                    }
-                }
-            }
-        }
-        assert!(
-            saw_ulp_sensitive_pickup,
-            "expected at least one drain tick where naive `boost / 100.0` differs by 1 ULP"
-        );
     }
 
     #[test]
     fn full_boost_retention_box_then_drain_pickup() {
-        if !load_soccar_meshes() {
-            return;
+        blk! {
+            if !load_soccar_meshes() { return; }
+            let lay = soccar_layout(); let (big, sml) = (lay.pads[B15].config.pos.x, lay.pads[S14].config.pos.y);
+            for (car, g, idx, th, hz) in tbl! {
+                m!(mc m!(v big + 135., 135., 19.), m!(v 300., 300., 0.), Mat3A::from_rotation_z(FRAC_PI_4), 100., true), true, B15, 0.5, false;
+                m!(mc m!(v 120., sml + 120., 70.), m!(v 150., 150., 150.), Mat3A::IDENTITY, 100., false), false, S14, 0., false;
+                m!(mc m!(v big, 0., 160.), m!(v 100., 0., 400.), Mat3A::from_rotation_y(85.0f32.to_radians()), 100., false), false, B15, 0., true;
+            } { let (ret, pk) = run_ret(OCT, car, g, idx, th, hz, (&ZC, 20)); assert!(ret && pk); }
         }
-        let cds = [0.0f32; SOCCAR_NUM_PADS];
-        let layout = soccar_layout();
-
-        // 1) Big pad 15 grounded diagonal exit at boost = 100.0 -> boost mid-retention outside cylinder.
-        let big_pad = &layout.pads[BIG_PAD_15];
-        let car = make_car_state(
-            Vec3A::new(big_pad.config.pos.x + 135.0, 135.0, 19.0),
-            Vec3A::new(300.0, 300.0, 0.0),
-            Mat3A::from_rotation_z(FRAC_PI_4),
-            100.0,
-            true,
-        );
-        let mut ls = Lockstep::new_cooldowns(CarBodyConfig::OCTANE, car, &cds, true);
-        let mut press_boost = false;
-        let mut saw_outside_cyl_retained = false;
-        let mut picked_outside_cyl = false;
-        for _ in 0..20 {
-            let ctrl = CarControls {
-                throttle: 0.5,
-                boost: press_boost,
-                ..CarControls::DEFAULT
-            };
-            let (ev, frame_uu, _) = ls.step(ctrl, "retain_big");
-            let outside_cyl = !overlaps_values(big_pad, frame_uu);
-            let retained = (ls.pads.touching_mask() & (1u64 << BIG_PAD_15)) != 0;
-            if outside_cyl && retained {
-                saw_outside_cyl_retained = true;
-                press_boost = true;
-            }
-            if ev == Some(BIG_PAD_15) {
-                assert!(outside_cyl, "pickup should occur outside inner cylinder");
-                picked_outside_cyl = true;
-                break;
-            }
-        }
-        assert!(saw_outside_cyl_retained);
-        assert!(picked_outside_cyl);
-
-        // 2) Small pad 14 airborne diagonal exit (yaw = 0) at boost = 100.0.
-        let small_pad = &layout.pads[SMALL_PAD_14];
-        let car_small = make_car_state(
-            Vec3A::new(120.0, small_pad.config.pos.y + 120.0, 70.0),
-            Vec3A::new(150.0, 150.0, 150.0),
-            Mat3A::IDENTITY,
-            100.0,
-            false,
-        );
-        let mut ls_small = Lockstep::new_cooldowns(CarBodyConfig::OCTANE, car_small, &cds, false);
-        let mut want_boost = false;
-        let mut small_picked_outside = false;
-        for _ in 0..15 {
-            let ctrl = CarControls {
-                boost: want_boost,
-                ..CarControls::DEFAULT
-            };
-            let (ev, frame_uu, _) = ls_small.step(ctrl, "retain_small");
-            let outside_cyl = !overlaps_values(small_pad, frame_uu);
-            let retained = (ls_small.pads.touching_mask() & (1u64 << SMALL_PAD_14)) != 0;
-            if outside_cyl && retained {
-                want_boost = true;
-            }
-            if ev == Some(SMALL_PAD_14) {
-                assert!(outside_cyl, "small pickup should occur outside cylinder");
-                small_picked_outside = true;
-                break;
-            }
-        }
-        assert!(small_picked_outside);
-
-        // 3) High-Z retention above `MAX_PAD_Z` (`168.0 UU`): nose-down Octane stays overlapping big pad box.
-        let car_hi = make_car_state(
-            Vec3A::new(big_pad.config.pos.x, 0.0, 160.0),
-            Vec3A::new(100.0, 0.0, 400.0),
-            Mat3A::from_rotation_y(85.0f32.to_radians()),
-            100.0,
-            false,
-        );
-        let mut ls_hi = Lockstep::new_cooldowns(CarBodyConfig::OCTANE, car_hi, &cds, false);
-        let mut hi_boost = false;
-        let mut hi_picked_above_max_z = false;
-        for _ in 0..15 {
-            let ctrl = CarControls {
-                boost: hi_boost,
-                ..CarControls::DEFAULT
-            };
-            let (ev, frame_uu, _) = ls_hi.step(ctrl, "retain_high_z");
-            let post_z = ls_hi.arena.get_car_state(0).phys.pos.z;
-            if post_z > MAX_PAD_Z && (ls_hi.pads.touching_mask() & (1u64 << BIG_PAD_15)) != 0 {
-                hi_boost = true;
-            }
-            if ev == Some(BIG_PAD_15) {
-                assert!(
-                    post_z > MAX_PAD_Z,
-                    "expected pickup while pos.z ({post_z}) > MAX_PAD_Z"
-                );
-                assert!(!overlaps_values(big_pad, frame_uu));
-                hi_picked_above_max_z = true;
-                break;
-            }
-        }
-        assert!(hi_picked_above_max_z);
     }
 
     #[test]
     fn respawn_while_waiting_in_pad_half_tick_boundary_and_still_car() {
-        if !load_soccar_meshes() {
-            return;
-        }
-        let cds = [0.0f32; SOCCAR_NUM_PADS];
-        let yaw_y = Mat3A::from_rotation_z(FRAC_PI_2);
-
-        // Purely vertical car falling through active small pad 14 cannot acquire (`a < 1e-12`).
-        let still_car = make_car_state(
-            Vec3A::new(0.0, -1024.0, 140.0),
-            Vec3A::ZERO,
-            Mat3A::IDENTITY,
-            20.0,
-            false,
-        );
-        let mut ls_still = Lockstep::new_cooldowns(CarBodyConfig::OCTANE, still_car, &cds, false);
-        for _ in 0..25 {
-            let (ev, _, _) = ls_still.step(CarControls::DEFAULT, "still_vertical");
-            assert_eq!(ev, None);
-            assert_eq!(ls_still.pads.touching_mask(), 0);
-        }
-
-        // Small pad 14: pick up on tick 0, brake to rest inside, blocked at +480, re-awarded at +481.
-        let car_s = make_car_state(
-            Vec3A::new(0.0, -1024.0 - 30.0, 17.0123),
-            Vec3A::new(0.0, 80.0, 0.0),
-            yaw_y,
-            20.0,
-            true,
-        );
-        let mut ls_s = Lockstep::new_cooldowns(CarBodyConfig::OCTANE, car_s, &cds, true);
-        let (first, _, _) = ls_s.step(CarControls::DEFAULT, "small_respawn");
-        assert_eq!(first, Some(SMALL_PAD_14));
-        for elapsed_ticks in 1..=482 {
-            if elapsed_ticks == 480 {
-                assert_eq!(ls_s.pads.cooldown(SMALL_PAD_14).to_bits(), 0.0f32.to_bits());
-                assert!(ls_s.pads.pad_state(SMALL_PAD_14).is_active());
-            }
-            let (ev, _, _) = ls_s.step(CarControls::DEFAULT, "small_respawn");
-            if elapsed_ticks == 480 {
-                assert_eq!(ev, None, "small pad must stay blocked at exact 480 ticks");
-            } else if elapsed_ticks == 481 {
-                assert_eq!(
-                    ev,
-                    Some(SMALL_PAD_14),
-                    "small pad must respawn at 481 ticks"
-                );
-            } else {
-                assert_eq!(ev, None, "unexpected pickup at elapsed={elapsed_ticks}");
-            }
-        }
-
-        // Seeded tiny cooldown `0.001 s` on big pad 15 rounds to `ticks_since_pickup = 1200`:
-        // blocked on tick 0, re-awarded on tick 1.
-        let mut tiny_cds = cds;
-        tiny_cds[BIG_PAD_15] = 0.001;
-        let car_tiny = make_car_state(
-            Vec3A::new(-3584.0, -30.0, 17.0123),
-            Vec3A::new(0.0, 80.0, 0.0),
-            yaw_y,
-            10.0,
-            true,
-        );
-        let mut ls_tiny = Lockstep::new_cooldowns(CarBodyConfig::OCTANE, car_tiny, &tiny_cds, true);
-        assert_eq!(ls_tiny.step(CarControls::DEFAULT, "big_tiny").0, None);
-        assert_eq!(
-            ls_tiny.step(CarControls::DEFAULT, "big_tiny").0,
-            Some(BIG_PAD_15)
-        );
-
-        // Full big pad 15 respawn: pick up at tick 0, drain a sliver before +1200, blocked at +1200,
-        // re-awarded at +1201.
-        let car_b = make_car_state(
-            Vec3A::new(-3584.0, -30.0, 17.0123),
-            Vec3A::new(0.0, 80.0, 0.0),
-            yaw_y,
-            10.0,
-            true,
-        );
-        let mut ls_b = Lockstep::new_cooldowns(CarBodyConfig::OCTANE, car_b, &cds, true);
-        assert_eq!(
-            ls_b.step(CarControls::DEFAULT, "big_respawn").0,
-            Some(BIG_PAD_15)
-        );
-        for elapsed_ticks in 1..=1202 {
-            if elapsed_ticks == 1200 {
-                assert_eq!(ls_b.pads.cooldown(BIG_PAD_15).to_bits(), 0.0f32.to_bits());
-                assert!(ls_b.pads.pad_state(BIG_PAD_15).is_active());
-            }
-            let ctrl = CarControls {
-                boost: elapsed_ticks == 1198,
-                ..CarControls::DEFAULT
-            };
-            let (ev, _, _) = ls_b.step(ctrl, "big_respawn");
-            if elapsed_ticks == 1200 {
-                assert!(ls_b.boost < 100.0);
-                assert_eq!(ev, None, "big pad must stay blocked at exact 1200 ticks");
-            } else if elapsed_ticks == 1201 {
-                assert_eq!(ev, Some(BIG_PAD_15), "big pad must respawn at 1201 ticks");
-                assert_eq!(ls_b.boost.to_bits(), 100.0f32.to_bits());
-            } else {
-                assert_eq!(ev, None, "unexpected pickup at elapsed={elapsed_ticks}");
+        blk! {
+            if !load_soccar_meshes() { return; }
+            let (y, dc) = (m!(y2), CarControls::DEFAULT); let mut st = m!(oc m!(mc m!(v 0., -1024., 140.), Vec3A::ZERO, Mat3A::IDENTITY, 20., false), &ZC, false);
+            for _ in 0..25 { assert!(ls_step(&mut st, dc, "still").0.is_none() && st.1.touching_mask() == 0); }
+            let mut ls_s = m!(oc m!(mc m!(v 0., -1054., 17.0123), m!(v 0., 80., 0.), y, 20., true), &ZC, true); assert_eq!(ls_step(&mut ls_s, dc, "sr").0, Some(S14));
+            for e in 1..=482 { if e == 480 { ck!(@t ls_s.1.cooldown(S14).to_bits() == 0; ls_s.1.pad_state(S14).is_active();); } assert_eq!(ls_step(&mut ls_s, dc, "sr").0, (e == 481).then_some(S14), "s e={e}"); }
+            let (mut tcds, cb) = (ZC, m!(mc m!(v -3584., -30., 17.0123), m!(v 0., 80., 0.), y, 10., true)); tcds[B15] = 0.001;
+            let mut lt = m!(oc cb, &tcds, true); ck! { ls_step(&mut lt, dc, "bt").0 => None; ls_step(&mut lt, dc, "bt").0 => Some(B15); }
+            let mut ls_b = m!(oc cb, &ZC, true); assert_eq!(ls_step(&mut ls_b, dc, "br").0, Some(B15));
+            for e in 1..=1202 {
+                if e == 1200 { ck!(@t ls_b.1.cooldown(B15).to_bits() == 0; ls_b.1.pad_state(B15).is_active();); }
+                let ev = ls_step(&mut ls_b, cc!(boost: e == 1198), "br").0;
+                if e == 1200 { assert!(ls_b.3 < 100. && ev.is_none()); } else if e == 1201 { ck! { ev => Some(B15); ls_b.3.to_bits() => 100.0f32.to_bits(); } } else { assert_eq!(ev, None); }
             }
         }
     }
 
     #[test]
     fn sequential_pickups_snapped_end_position_and_free_air_pairing() {
-        if !load_soccar_meshes() {
-            return;
-        }
-        let cds = [0.0f32; SOCCAR_NUM_PADS];
-        let yaw_y = Mat3A::from_rotation_z(FRAC_PI_2);
-
-        // 180-tick drive along x = -3584 crossing small pad 8 (-2484) and big pad 15 (0).
-        let car = make_car_state(
-            Vec3A::new(-3584.0, -2750.0, 17.0123),
-            Vec3A::new(0.0, 2200.0, 0.0),
-            yaw_y,
-            20.0,
-            true,
-        );
-        let mut ls = Lockstep::new_cooldowns(CarBodyConfig::OCTANE, car, &cds, true);
-        let drive = CarControls {
-            throttle: 1.0,
-            ..CarControls::DEFAULT
-        };
-        let mut pickups = Vec::new();
-        for _ in 0..180 {
-            let (ev, _, _) = ls.step(drive, "seq");
-            if let Some(idx) = ev {
-                pickups.push(idx);
+        blk! {
+            if !load_soccar_meshes() { return; }
+            let (y, dc) = (m!(y2), CarControls::DEFAULT); let mut ls = m!(oc m!(mc m!(v -3584., -2750., 17.0123), m!(v 0., 2200., 0.), y, 20., true), &ZC, true);
+            let pk: Vec<_> = (0..180).filter_map(|_| ls_step(&mut ls, cc!(throttle: 1.), "seq").0).collect(); assert_eq!(pk, [S8, B15]);
+            let (tb, lp) = (ls.1.arena_tick(), ls.0.get_car_state(0).phys.pos); assert!(ls.1.snapped_end_position(lp).is_some()); ls.1.reset();
+            ck!(@t ls.1.arena_tick() == tb; ls.1.snapped_end_position(lp).is_none(); ls.1.touching_mask() == 0; !ls.1.picked_up_any(); ls.1.cooldowns().iter().all(|&c| c.to_bits() == 0););
+            let air = m!(mc m!(v 0., -1250., 140.), m!(v 0., 1500., 200.), y, 40., false); let mut a = make_arena(GameMode::Soccar, OCT, true); seed_arena_car(&mut a, air, false);
+            let (mut fast, mut fp) = (FreeAirCar::new(air, OCT), Fbp::new_soccar_from_cooldowns(&ZC, a.tick_count(), &air, OCT).expect("v")); let (mut amt, mut saw) = (fast.state.boost / 100., false);
+            for t in 0..40 {
+                let s = fast.state.phys.pos; if t > 0 { assert_vec_bits(fp.snapped_end_position(s).expect("snap"), position_uu(s), "snap"); }
+                fast.step_tick(dc); let ev = m!(sfp fp, fast.state, amt, s); a.set_car_controls(0, dc);
+                let rsev = a.step_tick().iter().find_map(|e| match e { ArenaEvent::CarPickupBoost(p) => Some(p.boost_pad_idx), _ => None });
+                assert_eq!(ev, rsev, "air {t}"); saw |= ev == Some(S14); let rs = a.get_car_state(0); assert_vec_bits(fast.state.phys.pos, rs.phys.pos, &format!("air {t}")); assert_eq!(fast.state.boost.to_bits(), rs.boost.to_bits());
             }
+            assert!(saw);
         }
-        assert_eq!(pickups, [SMALL_PAD_8, BIG_PAD_15]);
-
-        // `reset()` clears snap cache, membership, cooldowns, and `picked_up_any`, keeping `arena_tick`.
-        let tick_before = ls.pads.arena_tick();
-        let last_pos = ls.arena.get_car_state(0).phys.pos;
-        assert!(ls.pads.snapped_end_position(last_pos).is_some());
-        ls.pads.reset();
-        assert_eq!(ls.pads.arena_tick(), tick_before);
-        assert!(ls.pads.snapped_end_position(last_pos).is_none());
-        assert_eq!(ls.pads.touching_mask(), 0);
-        assert!(!ls.pads.picked_up_any());
-        assert!(ls.pads.cooldowns().iter().all(|&c| c.to_bits() == 0));
-
-        // End-to-end `FreeAirCar` + `FastBoostPads` airborne glide over small pad 14.
-        let air_car = make_car_state(
-            Vec3A::new(0.0, -1250.0, 140.0),
-            Vec3A::new(0.0, 1500.0, 200.0),
-            yaw_y,
-            40.0,
-            false,
-        );
-        let mut arena = make_soccar_arena(CarBodyConfig::OCTANE);
-        arena.seed_car_state(0, air_car);
-        arena.refresh_car_sticky_gate(0);
-        let mut fast = FreeAirCar::new(air_car, CarBodyConfig::OCTANE);
-        let mut fast_pads = FastBoostPads::new_soccar_from_cooldowns(
-            &cds,
-            arena.tick_count(),
-            &fast.state,
-            CarBodyConfig::OCTANE,
-        )
-        .expect("valid seed");
-        let mut boost_amt = fast.state.boost / 100.0;
-        let mut saw_air_pickup = false;
-        for t in 0..40 {
-            let tick_start = fast.state.phys.pos;
-            if t > 0 {
-                let snapped = fast_pads
-                    .snapped_end_position(tick_start)
-                    .expect("cached snap on continuous tick");
-                assert_vec_bits(snapped, quantize_pos_ue3(tick_start), "air snap");
-            }
-            fast.step_tick(CarControls::DEFAULT);
-            let ev = fast_pads.after_car_step(
-                &mut fast.state,
-                &mut boost_amt,
-                CarBodyConfig::OCTANE,
-                tick_start,
-            );
-            arena.set_car_controls(0, CarControls::DEFAULT);
-            let rs_ev = arena.step_tick().iter().find_map(|e| match e {
-                ArenaEvent::CarPickupBoost(p) => Some(p.boost_pad_idx),
-                _ => None,
-            });
-            assert_eq!(ev, rs_ev, "air tick={t} pickup");
-            if ev == Some(SMALL_PAD_14) {
-                saw_air_pickup = true;
-            }
-            let rs_car = arena.get_car_state(0);
-            assert_vec_bits(fast.state.phys.pos, rs_car.phys.pos, &format!("air t={t}"));
-            assert_eq!(fast.state.boost.to_bits(), rs_car.boost.to_bits());
-        }
-        assert!(saw_air_pickup);
     }
 
     #[test]
     fn seeded_cooldowns_traj_arena_reuse_and_duplicate_membership_restore() {
-        if !load_soccar_meshes() {
-            return;
+        blk! {
+            if !load_soccar_meshes() { return; }
+            let sc = [0., -0., -0.5, 0.001, 0.004, 0.005, 0.05, 0.25, 1.234, 3.99, 4., 5.5, 9.99, 10., 15.];
+            let (cds, y, dc) = (std::array::from_fn(|i| sc[i % sc.len()]), m!(y2), CarControls::DEFAULT); let mut sh = make_arena(GameMode::Soccar, OCT, true);
+            let mut ls = ls_seed(&mut sh, OCT, m!(mc m!(v -3584., -2500., 17.0123), m!(v 0., 400., 0.), y, 25., true), &cds, false, true);
+            for _ in 0..20 { ls_step(&mut ls, dc, "r1"); } sh = ls.0; let sp = sh.get_car_state(0).phys.pos;
+            for (tag, car, n) in tbl! { "reuse_same", m!(mc sp, m!(v 0., 300., 0.), y, 25., true), 15; "reuse_far", m!(mc m!(v 0., -1040., 17.0123), m!(v 0., 250., 0.), y, 15., true), 15; } {
+                let mut l = ls_seed(&mut sh, OCT, car, &cds, false, true); for _ in 0..n { ls_step(&mut l, dc, tag); } sh = l.0;
+            }
+            let mut sts = vec![BoostPadState::DEFAULT; NP]; for i in [5usize, S14, 19] { sts[i].touching_car_idxs = vec![9, 0, 0, 2]; } (sts[5].cooldown, sts[19].cooldown) = (1.5, 0.25);
+            let mut a = make_arena(GameMode::Soccar, OCT, true); a.seed_car_state(0, m!(mc m!(v 0., -1024., 140.), Vec3A::ZERO, Mat3A::IDENTITY, 50., false));
+            for (i, st) in sts.iter().enumerate() { a.set_boost_pad_state(i, st.clone()); }
+            let pads = Fbp::new_from_states(&sts, a.tick_count()).expect("valid"); let mut ld = m!(from a, pads, OCT); ls_assert(&ld, "dup_pre");
+            ck! { ls_step(&mut ld, dc, "dup").0 => Some(S14); ld.1.touching_mask() => 1u64 << S14; }
+            let patched = m!(ps 2.25); ld.0.set_boost_pad_state(S14, patched.clone()); ld.1.set_pad_state(S14, &patched); ls_assert(&ld, "after_set_pad_state");
+            assert!(Fbp::new_from_states(&sts[..33], 0).is_none()); sts[0].cooldown = f32::NAN; assert!(Fbp::new_from_states(&sts, 0).is_none());
         }
-        let sample_cds = [
-            0.0, -0.0, -0.5, 0.001, 0.004, 0.005, 0.05, 0.25, 1.234, 3.99, 4.0, 5.5, 9.99, 10.0,
-            15.0,
-        ];
-        let cds: [f32; SOCCAR_NUM_PADS] = std::array::from_fn(|i| sample_cds[i % sample_cds.len()]);
-        let yaw_y = Mat3A::from_rotation_z(FRAC_PI_2);
-
-        let mut shared_arena = make_soccar_arena(CarBodyConfig::OCTANE);
-        let start_car = make_car_state(
-            Vec3A::new(-3584.0, -2500.0, 17.0123),
-            Vec3A::new(0.0, 400.0, 0.0),
-            yaw_y,
-            25.0,
-            true,
-        );
-        // Rollout 1 on fresh arena.
-        let mut ls1 = Lockstep::seed_into_arena(
-            &mut shared_arena,
-            CarBodyConfig::OCTANE,
-            start_car,
-            &cds,
-            false,
-            true,
-        );
-        for _ in 0..20 {
-            ls1.step(CarControls::DEFAULT, "reuse1");
-        }
-        // Carry over the stepped arena end state to test same-position reuse guard.
-        shared_arena = ls1.arena;
-        let same_pos = shared_arena.get_car_state(0).phys.pos;
-        let same_pos_car = make_car_state(same_pos, Vec3A::new(0.0, 300.0, 0.0), yaw_y, 25.0, true);
-        let mut ls2 = Lockstep::seed_into_arena(
-            &mut shared_arena,
-            CarBodyConfig::OCTANE,
-            same_pos_car,
-            &cds,
-            false,
-            true,
-        );
-        for _ in 0..15 {
-            ls2.step(CarControls::DEFAULT, "reuse_same_pos");
-        }
-        // Far-position reuse without `reset_to_random_kickoff`.
-        shared_arena = ls2.arena;
-        let far_car = make_car_state(
-            Vec3A::new(0.0, -1040.0, 17.0123),
-            Vec3A::new(0.0, 250.0, 0.0),
-            yaw_y,
-            15.0,
-            true,
-        );
-        let mut ls3 = Lockstep::seed_into_arena(
-            &mut shared_arena,
-            CarBodyConfig::OCTANE,
-            far_car,
-            &cds,
-            false,
-            true,
-        );
-        for _ in 0..15 {
-            ls3.step(CarControls::DEFAULT, "reuse_far_pos");
-        }
-
-        // `new_from_states` with duplicate car-0 membership across pads + invalid/repeated car IDs.
-        let mut states = vec![BoostPadState::DEFAULT; SOCCAR_NUM_PADS];
-        for idx in [5usize, SMALL_PAD_14, 19] {
-            states[idx].touching_car_idxs = vec![9, 0, 0, 2];
-        }
-        states[5].cooldown = 1.5;
-        states[19].cooldown = 0.25;
-
-        let mut arena = make_soccar_arena(CarBodyConfig::OCTANE);
-        let drop_car = make_car_state(
-            Vec3A::new(0.0, -1024.0, 140.0),
-            Vec3A::ZERO,
-            Mat3A::IDENTITY,
-            50.0,
-            false,
-        );
-        arena.seed_car_state(0, drop_car);
-        for (i, st) in states.iter().enumerate() {
-            arena.set_boost_pad_state(i, st.clone());
-        }
-        let pads =
-            FastBoostPads::new_from_states(&states, arena.tick_count()).expect("valid states");
-        let seeded = *arena.get_car_state(0);
-        let mut ls_dup = Lockstep {
-            arena,
-            pads,
-            body_cfg: CarBodyConfig::OCTANE,
-            boost: seeded.boost,
-            boost_amount: seeded.boost / 100.0,
-            is_boosting: seeded.is_boosting,
-            boosting_time: seeded.boosting_time,
-            expect_snap: false,
-            tick: 0,
-        };
-        ls_dup.assert_all_pads_match("dup_pre_step");
-        // Pure vertical drop: cannot acquire via sweep, so pickup proves pad 14 was retained while
-        // pads 5 and 19 were dropped.
-        let (ev, _, _) = ls_dup.step(CarControls::DEFAULT, "dup_step");
-        assert_eq!(ev, Some(SMALL_PAD_14));
-        assert_eq!(ls_dup.pads.touching_mask(), 1u64 << SMALL_PAD_14);
-
-        // `set_pad_state` live update matches `Arena::set_boost_pad_state`.
-        let patched = BoostPadState {
-            cooldown: 2.25,
-            touching_car_idxs: Vec::new(),
-        };
-        ls_dup
-            .arena
-            .set_boost_pad_state(SMALL_PAD_14, patched.clone());
-        ls_dup.pads.set_pad_state(SMALL_PAD_14, &patched);
-        ls_dup.assert_all_pads_match("after_set_pad_state");
-
-        // `new_from_states` validation checks.
-        assert!(FastBoostPads::new_from_states(&states[..33], 0).is_none());
-        states[0].cooldown = f32::NAN;
-        assert!(FastBoostPads::new_from_states(&states, 0).is_none());
     }
 
     #[test]
     fn all_seven_stock_hitboxes_parity() {
-        if !load_soccar_meshes() {
-            return;
-        }
-        let cds = [0.0f32; SOCCAR_NUM_PADS];
-        let layout = soccar_layout();
-        let big_pad = &layout.pads[BIG_PAD_15];
-        let yaw_y = Mat3A::from_rotation_z(FRAC_PI_2);
-
-        for hb in ALL_HITBOXES {
-            let body_cfg = hb.config();
-            // 1) Diagonal full-boost retention-box pickup (exercises per-preset `hitbox_size`/`offset`).
-            let car = make_car_state(
-                Vec3A::new(big_pad.config.pos.x + 135.0, 135.0, 19.0),
-                Vec3A::new(300.0, 300.0, 0.0),
-                Mat3A::from_rotation_z(FRAC_PI_4),
-                100.0,
-                true,
-            );
-            let mut ls = Lockstep::new_cooldowns(body_cfg, car, &cds, true);
-            let mut press_boost = false;
-            let mut picked_outside = false;
-            for _ in 0..25 {
-                let ctrl = CarControls {
-                    throttle: 0.5,
-                    boost: press_boost,
-                    ..CarControls::DEFAULT
-                };
-                let (ev, frame_uu, _) = ls.step(ctrl, &format!("hb_retain_{}", hb.name()));
-                let outside_cyl = !overlaps_values(big_pad, frame_uu);
-                if outside_cyl && (ls.pads.touching_mask() & (1u64 << BIG_PAD_15)) != 0 {
-                    press_boost = true;
-                }
-                if ev == Some(BIG_PAD_15) {
-                    assert!(outside_cyl, "{hb:?} expected pickup outside cylinder");
-                    picked_outside = true;
-                    break;
-                }
+        blk! {
+            if !load_soccar_meshes() { return; }
+            let (bx, y) = (soccar_layout().pads[B15].config.pos.x, m!(y2));
+            for hb in ALL_HITBOXES {
+                let cfg = hb.config(); assert!(run_ret(cfg, m!(mc m!(v bx + 135., 135., 19.), m!(v 300., 300., 0.), Mat3A::from_rotation_z(FRAC_PI_4), 100., true), true, B15, 0.5, false, (&ZC, 25)).1, "{hb:?} ret");
+                let mut l2 = m!(new cfg, m!(mc m!(v 0., -1244., 19.), m!(v 0., 1100., 0.), y, 45., true), &ZC, true);
+                assert!((0..20).any(|_| ls_step(&mut l2, cc!(throttle: 1., boost: true), "hb_s").0 == Some(S14)), "{hb:?} s");
             }
-            assert!(picked_outside, "{hb:?} failed retention-box pickup");
-
-            // 2) Standard small-pad pickup while boosting.
-            let car_s = make_car_state(
-                Vec3A::new(0.0, -1024.0 - 220.0, 19.0),
-                Vec3A::new(0.0, 1100.0, 0.0),
-                yaw_y,
-                45.0,
-                true,
-            );
-            let mut ls_s = Lockstep::new_cooldowns(body_cfg, car_s, &cds, true);
-            let mut got_small = false;
-            for _ in 0..20 {
-                let ctrl = CarControls {
-                    throttle: 1.0,
-                    boost: true,
-                    ..CarControls::DEFAULT
-                };
-                if ls_s.step(ctrl, &format!("hb_small_{}", hb.name())).0 == Some(SMALL_PAD_14) {
-                    got_small = true;
-                }
-            }
-            assert!(got_small, "{hb:?} failed small-pad pickup");
         }
     }
 
     #[test]
     fn randomized_lcg_trajectories_copy_branch_and_epoch_rebase() {
-        if !load_soccar_meshes() {
-            return;
-        }
-        let mut rng = Lcg(0x5eed_b005_7bad_c0de);
-        let configs = soccar_pad_configs();
-        let mut total_pickups = 0usize;
-
-        for trial in 0..64 {
-            let hb = ALL_HITBOXES[trial % ALL_HITBOXES.len()];
-            let body_cfg = hb.config();
-            let target_pad = rng.usize(SOCCAR_NUM_PADS);
-            let pad_pos = configs[target_pad].pos;
-
-            let grounded = rng.bool(0.55);
-            let offset_xy = Vec3A::new(rng.f32(-260.0, 260.0), rng.f32(-260.0, 260.0), 0.0);
-            let z = if grounded { 19.0 } else { rng.f32(55.0, 210.0) };
-            let pos = Vec3A::new(
-                (pad_pos.x + offset_xy.x).clamp(-3750.0, 3750.0),
-                (pad_pos.y + offset_xy.y).clamp(-4750.0, 4750.0),
-                z,
-            );
-            // Bias velocity vaguely toward the chosen pad so trajectories produce dense interactions.
-            let to_pad = (pad_pos - pos).truncate().normalize_or_zero();
-            let speed = if rng.bool(0.1) {
-                rng.f32(0.0, 40.0)
-            } else {
-                rng.f32(250.0, 2250.0)
-            };
-            let vel = Vec3A::new(
-                to_pad.x * speed + rng.f32(-300.0, 300.0),
-                to_pad.y * speed + rng.f32(-300.0, 300.0),
-                if grounded {
-                    0.0
-                } else {
-                    rng.f32(-450.0, 450.0)
-                },
-            );
-            let rot_mat = if grounded {
-                Mat3A::from_rotation_z(rng.f32(-PI, PI))
-            } else {
-                let q = Quat::from_xyzw(
-                    rng.f32(-1.0, 1.0),
-                    rng.f32(-1.0, 1.0),
-                    rng.f32(-1.0, 1.0),
-                    rng.f32(-1.0, 1.0),
-                )
-                .normalize();
-                Mat3A::from_quat(q)
-            };
-            let boost = if rng.bool(0.35) {
-                100.0
-            } else {
-                rng.f32(0.0, 99.9)
-            };
-            let cds: [f32; SOCCAR_NUM_PADS] = std::array::from_fn(|_| {
-                let r = rng.f32(0.0, 1.0);
-                if r < 0.65 {
-                    0.0
-                } else if r < 0.85 {
-                    rng.f32(0.001, 0.25)
-                } else {
-                    rng.f32(0.25, 10.0)
-                }
-            });
-
-            let car = make_car_state(pos, vel, rot_mat, boost, grounded);
-            let mut ls = Lockstep::new_cooldowns(body_cfg, car, &cds, grounded);
-            let mut branch_snap: Option<Lockstep> = None;
-
-            for t in 0..40 {
-                if t == 12 && trial.is_multiple_of(8) {
-                    branch_snap = Some(ls.snapshot());
-                }
-                let ctrl = CarControls {
-                    throttle: rng.f32(-1.0, 1.0),
-                    steer: rng.f32(-1.0, 1.0),
-                    pitch: rng.f32(-1.0, 1.0),
-                    yaw: rng.f32(-1.0, 1.0),
-                    roll: rng.f32(-1.0, 1.0),
-                    jump: rng.bool(0.12),
-                    boost: rng.bool(0.45),
-                    handbrake: rng.bool(0.15),
-                };
-                if ls.step(ctrl, &format!("lcg_{trial}")).0.is_some() {
-                    total_pickups += 1;
-                }
+        blk! {
+            if !load_soccar_meshes() { return; }
+            let (mut rng, cfgs, mut tp) = (Lcg(0x5eed_b005_7bad_c0de), soccar_pad_configs(), 0usize);
+            for tr in 0..64 {
+                let (cfg, car, cds, g) = lcg_case(&mut rng, tr, &cfgs); let (mut ls, mut snap) = (m!(new cfg, car, &cds, g), None);
+                for t in 0..40 { if t == 12 && tr.is_multiple_of(8) { snap = Some(Ls(ls.0.clone(), ls.1, ls.2, ls.3, ls.4, ls.5, ls.6, ls.7, ls.8)); } tp += usize::from(ls_step(&mut ls, rc(&mut rng), &format!("lcg_{tr}")).0.is_some()); }
+                if let Some(mut br) = snap { for _ in 0..20 { ls_step(&mut br, cc!(throttle: 1., boost: true), "br"); } }
             }
-
-            // Verify `Copy` mid-rollout branching (mirrors `FastRollSnaps` prefix skipping).
-            if let Some(mut br) = branch_snap {
-                for _ in 0..20 {
-                    let ctrl = CarControls {
-                        throttle: 1.0,
-                        boost: true,
-                        ..CarControls::DEFAULT
-                    };
-                    br.step(ctrl, &format!("lcg_branch_{trial}"));
-                }
-            }
+            assert!(tp >= 10, "too few pickups: {tp}");
+            let (mut cds, mut car, mut amt) = (ZC, m!(mc m!(v 0., 0., 500.), Vec3A::ZERO, Mat3A::IDENTITY, 50., false), 0.5f32); cds[0] = 4.;
+            let mut pads = Fbp::new_soccar_from_cooldowns(&cds, 100, &car, OCT).expect("v");
+            for _ in 0..(usize::from(REBASE_TICK_OFFSET) - 10) { let s = car.phys.pos; assert_eq!(m!(sfp pads, car, amt, s), None); }
+            pads.set_pad_state(S14, &m!(ps 0.05)); let pt = pads.arena_tick(); car.phys.pos = m!(v -3584., 10., 73.);
+            ck! { m!(sfp pads, car, amt, m!(v -3584., -10., 73.)) => Some(B15); car.boost.to_bits() => 100.0f32.to_bits(); }
+            car.phys.pos = m!(v 0., 0., 500.);
+            for _ in 0..25 { let s = car.phys.pos; m!(sfp pads, car, amt, s); assert_eq!(pads.cooldown(B15).to_bits(), (boost_pads::COOLDOWN_BIG - (pads.arena_tick() - pt) as f32 * TICK_TIME).max(0.).to_bits()); }
+            ck! { pads.gave_boost_rel[0] => NO_PICKUP_REL; pads.cooldown(0).to_bits() => 0; pads.cooldown(S14).to_bits() => 0; pads.arena_tick() => 100 + u64::from(REBASE_TICK_OFFSET) + 16; }
+            let (mut demo, mut damt) = (m!(mc m!(v 0., -1014., 70.), Vec3A::ZERO, Mat3A::IDENTITY, 50., false), 0.5f32); pads.reset();
+            ck! { m!(sfp pads, demo, damt, m!(v 0., -1034., 70.)) => Some(S14); pads.touching_mask() => 1u64 << S14; }
+            demo.is_demoed = true; let ds = demo.phys.pos; ck!(@t m!(sfp pads, demo, damt, ds).is_none(); pads.touching_mask() == 0; pads.flags & FLAG_FRAME_VALID == 0;);
         }
-        assert!(
-            total_pickups >= 10,
-            "randomized suite should trigger many pickups (got {total_pickups})"
-        );
-
-        // Epoch rebase across `REBASE_TICK_OFFSET` (`30_000` ticks) preserves active cooldowns bit-exact.
-        let mut cds = [0.0f32; SOCCAR_NUM_PADS];
-        cds[0] = 4.0;
-        let mut car = make_car_state(
-            Vec3A::new(0.0, 0.0, 500.0),
-            Vec3A::ZERO,
-            Mat3A::IDENTITY,
-            50.0,
-            false,
-        );
-        let mut boost_amt = 0.5f32;
-        let mut pads =
-            FastBoostPads::new_soccar_from_cooldowns(&cds, 100, &car, CarBodyConfig::OCTANE)
-                .expect("valid seed");
-        // Advance just shy of the rebase boundary.
-        for _ in 0..(usize::from(REBASE_TICK_OFFSET) - 10) {
-            let start = car.phys.pos;
-            assert_eq!(
-                pads.after_car_step(&mut car, &mut boost_amt, CarBodyConfig::OCTANE, start),
-                None
-            );
-        }
-        // Trigger a big-pad pickup on pad 15 and an older small-pad pickup on pad 14 right before rebase.
-        pads.set_pad_state(
-            SMALL_PAD_14,
-            &BoostPadState {
-                cooldown: 0.05,
-                touching_car_idxs: Vec::new(),
-            },
-        );
-        let pickup_tick = pads.arena_tick();
-        car.phys.pos = Vec3A::new(-3584.0, 10.0, 73.0);
-        let got = pads.after_car_step(
-            &mut car,
-            &mut boost_amt,
-            CarBodyConfig::OCTANE,
-            Vec3A::new(-3584.0, -10.0, 73.0),
-        );
-        assert_eq!(got, Some(BIG_PAD_15));
-        assert_eq!(car.boost.to_bits(), 100.0f32.to_bits());
-
-        // Step across `REBASE_TICK_OFFSET` and verify exact `f32` cooldown formula for 25 ticks.
-        car.phys.pos = Vec3A::new(0.0, 0.0, 500.0);
-        for _ in 0..25 {
-            let start = car.phys.pos;
-            pads.after_car_step(&mut car, &mut boost_amt, CarBodyConfig::OCTANE, start);
-            let elapsed = (pads.arena_tick() - pickup_tick) as f32 * TICK_TIME;
-            let expected = (boost_pads::COOLDOWN_BIG - elapsed).max(0.0);
-            assert_eq!(pads.cooldown(BIG_PAD_15).to_bits(), expected.to_bits());
-        }
-        assert_eq!(pads.gave_boost_rel[0], NO_PICKUP_REL);
-        assert_eq!(pads.cooldown(0).to_bits(), 0.0f32.to_bits());
-        assert_eq!(pads.cooldown(SMALL_PAD_14).to_bits(), 0.0f32.to_bits());
-        assert_eq!(pads.arena_tick(), 100 + u64::from(REBASE_TICK_OFFSET) + 16);
-
-        // Demoed car drops retained membership and clears `FLAG_FRAME_VALID` so a later
-        // non-demoed step does not sweep from the pre-demo frame sample.
-        let mut demo_car = make_car_state(
-            Vec3A::new(0.0, -1024.0 + 10.0, 70.0),
-            Vec3A::ZERO,
-            Mat3A::IDENTITY,
-            50.0,
-            false,
-        );
-        pads.reset();
-        let mut demo_amt = 0.5f32;
-        assert_eq!(
-            pads.after_car_step(
-                &mut demo_car,
-                &mut demo_amt,
-                CarBodyConfig::OCTANE,
-                Vec3A::new(0.0, -1024.0 - 10.0, 70.0),
-            ),
-            Some(SMALL_PAD_14)
-        );
-        assert_eq!(pads.touching_mask(), 1u64 << SMALL_PAD_14);
-        demo_car.is_demoed = true;
-        let demo_start = demo_car.phys.pos;
-        assert_eq!(
-            pads.after_car_step(
-                &mut demo_car,
-                &mut demo_amt,
-                CarBodyConfig::OCTANE,
-                demo_start
-            ),
-            None
-        );
-        assert_eq!(pads.touching_mask(), 0);
-        assert_eq!(pads.flags & FLAG_FRAME_VALID, 0);
     }
 }

@@ -1,14 +1,4 @@
-//! A RocketSim state restored from a file row (`replicar_format::read_states`). The rotation comes back from
-//! a unit quaternion (within 1e-6 per matrix element of the simulated one, RESULTS.md, "v2: the file format"),
-//! the wheels only as touching or not (a touching wheel gets placeholder ray-hit fields), and nothing of
-//! RocketSim's hidden wheel and contact-solver state: a restored state is a snapshot to inspect or to start a new
-//! simulation from, not an exact continuation. For exact states, resimulate (`Converter::resimulate`).
-//!
-//! Put a restored state into an arena with [`set_arena_state`]. It drops the contact state the arena's own past
-//! left behind, places every body, and then refreshes each car's sticky gate. RocketSim keeps that gate from the
-//! previous tick on the car, outside `CarState`: `Arena::reset_car_transient_contacts` clears it and
-//! `Arena::seed_car_state` cannot set it, so without the refresh a grounded car gets no sticky force on its
-//! first tick and keeps the lost velocity (0.5 * g * dt, 2.7 UU/s on the floor) through the whole rollout.
+//! A RocketSim state restored from a file row (`replicar_format::read_states`).
 
 use glam::{Mat3A, Quat, Vec3A};
 use replicar_format::header::Header;
@@ -20,20 +10,24 @@ use rocketsim::{
 };
 
 use crate::Error;
+use crate::decode::NetworkBody;
 use crate::hitbox::Hitbox;
+use crate::update_ticks::quaternion;
+
+macro_rules! mk {
+    (Self => $($f:ident = $v:expr);* $(; ..$r:expr)? $(;)?) => { Self { $($f: $v,)* $(..$r)? } };
+    ($($T:ident)::+ => $($f:ident = $v:expr);* $(; ..$r:expr)? $(;)?) => { $($T)::+ { $($f: $v,)* $(..$r)? } };
+}
+macro_rules! tblk { ($($t:tt)*) => { $($t)* }; }
 
 fn invalid(why: String) -> Error {
     Error::Resimulation(format!("cannot restore the state: {why}"))
 }
 
-/// Ticks stepped on a freshly created scratch arena (before adding cars) so active RocketSim
-/// extra-hit cooldowns (`<= 24` ticks / `0.2s`) never underflow tick 0 on the first roll.
+/// Warmup ticks on a fresh scratch arena so extra-hit cooldowns never underflow tick 0.
 pub(crate) const EXTRA_HIT_WARMUP_TICKS: u64 = 30;
 
-/// Rebases a scratch arena's `last_extra_hit_tick` from `src_tick` coordinates back into replay
-/// `dst_tick` coordinates, preserving the exact age (`src_tick - t`). When `state_hit` is `None`
-/// (no hit in the scratch arena and any prior hit predated tick 0 of the scratch arena), keeps
-/// `fallback` if it does not exceed `dst_tick`.
+/// Rebases `last_extra_hit_tick` from `src_tick` coordinates into replay `dst_tick` coordinates.
 #[must_use]
 pub(crate) fn rebase_last_extra_hit(
     state_hit: Option<u64>,
@@ -49,153 +43,35 @@ pub(crate) fn rebase_last_extra_hit(
     }
 }
 
-pub(crate) fn phys(body: &Body) -> PhysState {
-    PhysState {
-        pos: Vec3A::from(body.position),
-        rot_mat: Mat3A::from_quat(Quat::from_array(body.rotation).normalize()),
-        vel: Vec3A::from(body.velocity),
-        ang_vel: Vec3A::from(body.angular_velocity),
-    }
+pub(crate) fn phys(b: &Body) -> PhysState {
+    mk!(PhysState => pos = Vec3A::from(b.position);
+        rot_mat = Mat3A::from_quat(Quat::from_array(b.rotation).normalize());
+        vel = Vec3A::from(b.velocity); ang_vel = Vec3A::from(b.angular_velocity))
 }
 
 pub(crate) fn controls(c: &Controls) -> CarControls {
-    CarControls {
-        throttle: c.throttle,
-        steer: c.steer,
-        pitch: c.pitch,
-        yaw: c.yaw,
-        roll: c.roll,
-        jump: c.jump,
-        boost: c.boost,
-        handbrake: c.handbrake,
-    }
+    mk!(CarControls => throttle = c.throttle; steer = c.steer; pitch = c.pitch; yaw = c.yaw;
+        roll = c.roll; jump = c.jump; boost = c.boost; handbrake = c.handbrake)
 }
 
-/// A car's state from its row. RocketSim keeps the contact cache private: the ground flag and the touching
-/// wheels go in through `set_contact_flags` (a touching wheel gets placeholder ray-hit fields), the previous
-/// controls through `set_prev_controls`, and the world-contact normal through `set_world_contact_normal`.
+/// Restores a RocketSim `BallState` from a network body updated at `frame`.
+pub(crate) fn network_ball_state(body: &NetworkBody, frame: usize) -> Option<BallState> {
+    ball_impl(body, frame)
+}
+
+/// A car's state from its row.
 pub(crate) fn car_state(car: &Car) -> Result<CarState, Error> {
-    let i = &car.internals;
-    // Fields the file does not store (`jump_hold_broken`, `bump_cooldown_victim`, and any a later RocketSim
-    // release adds) keep their defaults. (A struct literal cannot fill the private cache.)
-    let mut state = CarState::DEFAULT;
-    state.phys = phys(&car.body);
-    state.controls = controls(&car.controls);
-    state.has_jumped = i.has_jumped;
-    state.has_double_jumped = i.has_double_jumped;
-    state.has_flipped = i.has_flipped;
-    state.flip_rel_torque = Vec3A::from(i.flip_relative_torque);
-    state.jump_ticks = i.jump_ticks;
-    state.flip_time = i.flip_time;
-    state.is_flipping = i.is_flipping;
-    state.is_jumping = i.is_jumping;
-    state.air_time = i.air_time;
-    state.air_time_since_jump = i.air_time_since_jump;
-    state.boost = car.boost;
-    state.time_since_boosted = i.time_since_boosted;
-    state.is_boosting = i.is_boosting;
-    state.boosting_time = i.boosting_time;
-    state.is_supersonic = i.is_supersonic;
-    state.supersonic_grace_timer = i.supersonic_grace_timer;
-    state.handbrake_val = i.handbrake_value;
-    state.is_auto_flipping = i.is_auto_flipping;
-    state.auto_flip_timer = i.auto_flip_timer;
-    state.auto_flip_torque_scale = i.auto_flip_torque_scale;
-    state.bump_cooldown_timer = i.bump_cooldown_timer;
-    state.last_extra_hit_tick = i.last_extra_hit_tick;
-    state.is_demoed = i.is_demoed;
-    state.demo_respawn_timer = i.demo_respawn_timer;
-    state.set_contact_flags(i.is_on_ground, i.wheels_with_contact);
-    state.set_prev_controls(controls(&car.previous_controls));
-    state.set_world_contact_normal(i.world_contact_normal.map(Vec3A::from));
-    Ok(state)
+    Ok(car_impl(car))
 }
 
-/// The state of one row: its sim tick, the ball, every player with a car (absent players are left out), and
-/// the pads of the header's layout.
+/// The state of one row: its sim tick, ball, active cars, and pad cooldowns.
 pub fn arena_state(header: &Header, row: &replicar_format::StateRow) -> Result<ArenaState, Error> {
-    let mut state = ArenaState::new_empty(GameMode::Soccar);
-    state.tick_count = row.sim_tick;
-    let mut ball = BallState::default();
-    ball.phys = phys(&row.state.ball.body);
-    ball.tick_count_since_kickoff = row.state.ball.ticks_since_kickoff;
-    state.ball = ball;
-    for (player, car) in header.players.iter().zip(&row.state.cars) {
-        let Some(car) = car else {
-            continue;
-        };
-        let hitbox = Hitbox::from_name(&player.hitbox)
-            .ok_or_else(|| invalid(format!("unknown hitbox {}", player.hitbox)))?;
-        let team = match player.team {
-            0 => rocketsim::Team::Blue,
-            1 => rocketsim::Team::Orange,
-            other => return Err(invalid(format!("team {other}"))),
-        };
-        state.cars.push((
-            CarInfo {
-                idx: usize::from(player.index),
-                team,
-                config: hitbox.config(),
-            },
-            car_state(car)?,
-        ));
-    }
-    for (pad, cooldown) in header.pads.iter().zip(&row.state.pad_cooldowns) {
-        state.boost_pads.push((
-            BoostPadConfig {
-                pos: Vec3A::from(pad.position),
-                is_big: pad.is_big,
-            },
-            BoostPadState {
-                cooldown: *cooldown,
-                ..BoostPadState::default()
-            },
-        ));
-    }
-    Ok(state)
+    arena_impl(header, row)
 }
 
-/// Puts `state` (from [`arena_state`]) into `arena`, whose cars must already exist at the state's car indices and
-/// whose pads must match the state's. Each car's last extra ball hit keeps its age relative to the arena's own
-/// tick count (`None` when that age reaches before the arena's tick 0). The arena's tick count is unchanged.
+/// Puts `state` into `arena`, refreshing each car's sticky gate and rebasing `last_extra_hit_tick`.
 pub fn set_arena_state(arena: &mut Arena, state: &ArenaState) -> Result<(), Error> {
-    if let Some((info, _)) = state
-        .cars
-        .iter()
-        .find(|(info, _)| info.idx >= arena.num_cars())
-    {
-        return Err(invalid(format!(
-            "car {} is not in the arena ({} cars)",
-            info.idx,
-            arena.num_cars()
-        )));
-    }
-    if state.boost_pads.len() != arena.num_boost_pads() {
-        return Err(invalid(format!(
-            "{} pads in the state, {} in the arena",
-            state.boost_pads.len(),
-            arena.num_boost_pads()
-        )));
-    }
-    let now = arena.tick_count();
-    arena.clear_persistent_manifolds();
-    for (info, car) in &state.cars {
-        let mut car = *car;
-        car.last_extra_hit_tick = car
-            .last_extra_hit_tick
-            .and_then(|t| now.checked_sub(state.tick_count.checked_sub(t)?));
-        arena.reset_car_transient_contacts(info.idx);
-        arena.seed_car_state(info.idx, car);
-    }
-    arena.set_ball_state(state.ball);
-    for (p, (_, pad)) in state.boost_pads.iter().enumerate() {
-        arena.set_boost_pad_state(p, pad.clone());
-    }
-    // The gate's raycast must see every body at its restored place.
-    for (info, _) in &state.cars {
-        arena.refresh_car_sticky_gate(info.idx);
-    }
-    Ok(())
+    set_impl(arena, state)
 }
 
 /// Every row's restored state from a file with the `state` group.
@@ -204,117 +80,156 @@ pub fn arena_states(
 ) -> Result<Vec<(replicar_format::FrameIndex, ArenaState)>, Error> {
     let (header, rows) = read_states(path)?;
     rows.iter()
-        .map(|row| Ok((row.frame, arena_state(&header, row)?)))
+        .map(|r| Ok((r.frame, arena_state(&header, r)?)))
         .collect()
+}
+
+tblk! {
+    fn ball_impl(body: &NetworkBody, frame: usize) -> Option<BallState> {
+        let at = |f: replicar_format::FrameIndex| f.get() == frame;
+        let pos = body.position.as_ref().filter(|v| at(v.frame))?;
+        let vel = body.linear_velocity.as_ref().filter(|v| at(v.frame))?;
+        let mut st = BallState::default();
+        (st.phys.pos, st.phys.vel) = (Vec3A::from(pos.value), Vec3A::from(vel.value));
+        if let Some(ang) = body.angular_velocity_raw.as_ref().filter(|v| at(v.frame)) {
+            st.phys.ang_vel = Vec3A::from(ang.value) * 0.01;
+        }
+        if let Some(q) = body.rotation.as_ref().filter(|v| at(v.frame))
+            .and_then(|r| quaternion(r.value)) { st.phys.rot_mat = Mat3A::from_quat(q); }
+        Some(st)
+    }
+    fn car_impl(car: &Car) -> CarState {
+        let (i, mut s) = (&car.internals, CarState::DEFAULT);
+        (s.phys, s.controls, s.flip_rel_torque, s.boost, s.handbrake_val) = (
+            phys(&car.body), controls(&car.controls), Vec3A::from(i.flip_relative_torque),
+            car.boost, i.handbrake_value,
+        );
+        macro_rules! cp { ($($f:ident)*) => { $(s.$f = i.$f;)* }; }
+        cp!(has_jumped has_double_jumped has_flipped jump_ticks flip_time is_flipping is_jumping
+            air_time air_time_since_jump time_since_boosted is_boosting boosting_time is_supersonic
+            supersonic_grace_timer is_auto_flipping auto_flip_timer auto_flip_torque_scale
+            bump_cooldown_timer last_extra_hit_tick is_demoed demo_respawn_timer);
+        s.set_contact_flags(i.is_on_ground, i.wheels_with_contact);
+        s.set_prev_controls(controls(&car.previous_controls));
+        s.set_world_contact_normal(i.world_contact_normal.map(Vec3A::from));
+        s
+    }
+    fn arena_impl(header: &Header, row: &replicar_format::StateRow) -> Result<ArenaState, Error> {
+        let mut st = ArenaState::new_empty(GameMode::Soccar);
+        st.tick_count = row.sim_tick;
+        (st.ball.phys, st.ball.tick_count_since_kickoff) =
+            (phys(&row.state.ball.body), row.state.ball.ticks_since_kickoff);
+        for (p, car) in header.players.iter().zip(&row.state.cars) {
+            let Some(car) = car else { continue };
+            let hb = Hitbox::from_name(&p.hitbox)
+                .ok_or_else(|| invalid(format!("unknown hitbox {}", p.hitbox)))?;
+            let team = match p.team {
+                0 => rocketsim::Team::Blue, 1 => rocketsim::Team::Orange,
+                other => return Err(invalid(format!("team {other}"))),
+            };
+            st.cars.push((
+                mk!(CarInfo => idx = usize::from(p.index); team = team; config = hb.config()),
+                car_state(car)?,
+            ));
+        }
+        st.boost_pads.extend(header.pads.iter().zip(&row.state.pad_cooldowns).map(|(p, &cd)| (
+            mk!(BoostPadConfig => pos = Vec3A::from(p.position); is_big = p.is_big),
+            mk!(BoostPadState => cooldown = cd; ..BoostPadState::default()),
+        )));
+        Ok(st)
+    }
+    fn set_impl(arena: &mut Arena, state: &ArenaState) -> Result<(), Error> {
+        if let Some((info, _)) = state.cars.iter().find(|(info, _)| info.idx >= arena.num_cars()) {
+            return Err(invalid(format!(
+                "car {} is not in the arena ({} cars)", info.idx, arena.num_cars(),
+            )));
+        }
+        if state.boost_pads.len() != arena.num_boost_pads() {
+            return Err(invalid(format!(
+                "{} pads in the state, {} in the arena",
+                state.boost_pads.len(), arena.num_boost_pads(),
+            )));
+        }
+        let now = arena.tick_count();
+        arena.clear_persistent_manifolds();
+        for (info, car) in &state.cars {
+            let mut c = *car;
+            c.last_extra_hit_tick =
+                rebase_last_extra_hit(c.last_extra_hit_tick, state.tick_count, now, None);
+            arena.reset_car_transient_contacts(info.idx);
+            arena.seed_car_state(info.idx, c);
+        }
+        arena.set_ball_state(state.ball);
+        for (p, (_, pad)) in state.boost_pads.iter().enumerate() {
+            arena.set_boost_pad_state(p, pad.clone());
+        }
+        for (info, _) in &state.cars { arena.refresh_car_sticky_gate(info.idx); }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rocketsim::{ArenaConfig, DemoMode, Team};
+    use crate::testkit::{load_soccar_meshes, make_arena};
 
-    fn arena(mode: GameMode) -> Arena {
-        let mut config = ArenaConfig::new(mode);
-        config.mutators.demo_mode = DemoMode::Disabled;
-        let mut arena = Arena::new_with_config(config);
-        arena.add_car(Team::Blue, Hitbox::Octane.config());
-        arena
+    macro_rules! cases {
+        ($f:path; $($($a:expr),+ => $w:expr);+ $(;)?) => { $(assert_eq!($f($($a),+), $w);)+ };
     }
 
-    fn drive(arena: &mut Arena, steer: f32, ticks: usize) {
-        arena.set_car_controls(
-            0,
-            CarControls {
-                throttle: 1.0,
-                steer,
-                ..CarControls::default()
-            },
-        );
-        for _ in 0..ticks {
-            arena.step_tick();
+    tblk! {
+        fn drive(a: &mut Arena, steer: f32, ticks: usize) {
+            let ctl = mk!(CarControls => throttle = 1.0; steer = steer; ..CarControls::default());
+            a.set_car_controls(0, ctl);
+            for _ in 0..ticks { a.step_tick(); }
         }
-    }
-
-    /// Needs the collision meshes, which are local; skips without them.
-    #[test]
-    fn a_restored_grounded_car_steps_like_the_continuing_simulation() {
-        let meshes =
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../collision_meshes");
-        if !meshes.join("soccar").is_dir() {
-            eprintln!("skipping restore test: local meshes missing");
-            return;
+        #[test] fn a_restored_grounded_car_steps_like_the_continuing_simulation() {
+            if !load_soccar_meshes() { return; }
+            let mut live = make_arena(GameMode::Soccar, Hitbox::Octane.config(), true);
+            drive(&mut live, 0.3, 120);
+            assert!(live.get_car_state(0).is_on_ground());
+            let snap = live.get_arena_state();
+            live.step_tick();
+            let mut rest = make_arena(GameMode::Soccar, Hitbox::Octane.config(), true);
+            drive(&mut rest, -1.0, 30);
+            set_arena_state(&mut rest, &snap).expect("restore");
+            assert_eq!(
+                (rest.get_car_state(0).phys, rest.get_ball_state().phys),
+                (snap.cars[0].1.phys, snap.ball.phys),
+            );
+            rest.step_tick();
+            let err = (rest.get_car_state(0).phys.vel - live.get_car_state(0).phys.vel).length();
+            assert!(err < 0.1, "velocity off by {err} UU/s after one tick");
         }
-        crate::Meshes::load(&meshes).expect("meshes");
-        let mut live = arena(GameMode::Soccar);
-        drive(&mut live, 0.3, 120);
-        assert!(live.get_car_state(0).is_on_ground());
-        let snapshot = live.get_arena_state();
-        live.step_tick();
-
-        // An arena with a past of its own, as when one arena restores many rows.
-        let mut restored = arena(GameMode::Soccar);
-        drive(&mut restored, -1.0, 30);
-        set_arena_state(&mut restored, &snapshot).expect("restore");
-        assert_eq!(restored.get_car_state(0).phys, snapshot.cars[0].1.phys);
-        assert_eq!(restored.get_ball_state().phys, snapshot.ball.phys);
-        restored.step_tick();
-
-        let error = (restored.get_car_state(0).phys.vel - live.get_car_state(0).phys.vel).length();
-        assert!(error < 0.1, "velocity off by {error} UU/s after one tick");
-    }
-
-    #[test]
-    fn the_last_extra_hit_keeps_its_age_on_the_arena_tick_count() {
-        let mut void = arena(GameMode::TheVoid);
-        drive(&mut void, 0.0, 10);
-        let mut state = void.get_arena_state();
-        state.tick_count = 1000;
-        for (hit, rebased) in [(Some(995), Some(5)), (Some(980), None), (None, None)] {
-            state.cars[0].1.last_extra_hit_tick = hit;
-            set_arena_state(&mut void, &state).expect("restore");
-            assert_eq!(void.get_car_state(0).last_extra_hit_tick, rebased);
+        #[test] fn the_last_extra_hit_keeps_its_age_on_the_arena_tick_count() {
+            let mut void = make_arena(GameMode::TheVoid, Hitbox::Octane.config(), true);
+            drive(&mut void, 0.0, 10);
+            let mut st = void.get_arena_state();
+            st.tick_count = 1000;
+            for (hit, reb) in [(Some(995), Some(5)), (Some(980), None), (None, None)] {
+                st.cars[0].1.last_extra_hit_tick = hit;
+                set_arena_state(&mut void, &st).expect("restore");
+                assert_eq!(void.get_car_state(0).last_extra_hit_tick, reb);
+            }
         }
-    }
-
-    #[test]
-    fn rebase_last_extra_hit_maps_scratch_ticks_back_to_sim_ticks() {
-        // New hit during roll at scratch tick 1_636_945 when dst sim_tick is 42_303 (age 0 and age 2).
-        assert_eq!(
-            rebase_last_extra_hit(Some(1_636_945), 1_636_945, 42_303, None),
-            Some(42_303)
-        );
-        assert_eq!(
-            rebase_last_extra_hit(Some(1_636_945), 1_636_947, 42_305, None),
-            Some(42_303)
-        );
-        // Inherited hit from 8 ticks earlier.
-        assert_eq!(
-            rebase_last_extra_hit(Some(1_636_937), 1_636_945, 42_303, Some(42_295)),
-            Some(42_295)
-        );
-        // Expired hit outside scratch arena's window preserves historical sim_tick fallback.
-        assert_eq!(
-            rebase_last_extra_hit(None, 40, 42_303, Some(10_000)),
-            Some(10_000)
-        );
-        // Corrupted future fallback is never kept.
-        assert_eq!(rebase_last_extra_hit(None, 40, 42_303, Some(99_999)), None);
-    }
-
-    #[test]
-    fn a_state_that_does_not_fit_the_arena_is_refused() {
-        let mut void = arena(GameMode::TheVoid);
-        let mut state = void.get_arena_state();
-        state.cars[0].0.idx = 1;
-        assert!(set_arena_state(&mut void, &state).is_err());
-        let mut state = void.get_arena_state();
-        state.boost_pads.push((
-            BoostPadConfig {
-                pos: Vec3A::ZERO,
-                is_big: false,
-            },
-            BoostPadState::default(),
-        ));
-        assert!(set_arena_state(&mut void, &state).is_err());
+        #[test] fn rebase_last_extra_hit_maps_scratch_ticks_back_to_sim_ticks() {
+            cases!(rebase_last_extra_hit;
+                Some(1_636_945), 1_636_945, 42_303, None => Some(42_303);
+                Some(1_636_945), 1_636_947, 42_305, None => Some(42_303);
+                Some(1_636_937), 1_636_945, 42_303, Some(42_295) => Some(42_295);
+                None, 40, 42_303, Some(10_000) => Some(10_000);
+                None, 40, 42_303, Some(99_999) => None;
+            );
+        }
+        #[test] fn a_state_that_does_not_fit_the_arena_is_refused() {
+            let mut void = make_arena(GameMode::TheVoid, Hitbox::Octane.config(), true);
+            let mut st = void.get_arena_state();
+            st.cars[0].0.idx = 1;
+            assert!(set_arena_state(&mut void, &st).is_err());
+            let mut st = void.get_arena_state();
+            let pad = mk!(BoostPadConfig => pos = Vec3A::ZERO; is_big = false);
+            st.boost_pads.push((pad, BoostPadState::default()));
+            assert!(set_arena_state(&mut void, &st).is_err());
+        }
     }
 }

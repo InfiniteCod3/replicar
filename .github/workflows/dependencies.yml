@@ -80,7 +80,7 @@ jobs:
               # closing the pipe early could fail gh and the pipeline.
               titles=$(gh issue list --state all --limit 1000 --json title --jq '.[].title')
               if ! grep -Fxq "$title" <<< "$titles"; then
-                gh issue create --title "$title" --body "The daily dependency check found $crate $newest on crates.io. Cargo.toml requires a release compatible with $required, so the automatic update does not reach it: port replicar to it, measure it (RESULTS.md, \"RocketSim 0.2.8 and 0.2.9\"), and raise the requirement."
+                gh issue create --title "$title" --body "The daily dependency check found $crate $newest on crates.io. Cargo.toml requires a release compatible with $required, so the automatic update does not reach it: port replicar to it, measure it, and raise the requirement."
               fi
             fi
           done
@@ -111,7 +111,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
-      - run: cargo test --workspace --all-targets --locked --exclude replicar-v1
+      - run: cargo test --workspace --all-targets --locked
 
   commit:
     name: commit the lock and rebuild the wheels

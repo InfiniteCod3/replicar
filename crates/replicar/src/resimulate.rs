@@ -1,5 +1,4 @@
-//! The `resimulation` group to and from what the simulator needs: the update ticks it applies and the
-//! recorded inference (docs/glossary.md, "Resimulate").
+//! The `resimulation` group to and from what the simulator needs.
 
 use std::collections::BTreeMap;
 
@@ -15,352 +14,212 @@ use crate::infer::{AirSchedule, DodgePlan, GroundChoice, GroundSchedule};
 use crate::update_ticks::UpdateTicks;
 use crate::{Error, PlayerIndex};
 
-const QUESTIONS: [(Question, &str); 8] = [
-    (Question::AirControls, "air_controls"),
-    (Question::FlipPitch, "flip_pitch"),
-    (Question::DodgeStart, "dodge_start"),
-    (Question::AirSchedule, "air_schedule"),
-    (Question::GroundSchedule, "ground_schedule"),
-    (Question::TicksOverride, "ticks_override"),
-    (Question::DodgeHandled, "dodge_handled"),
-    (Question::ControlShift, "control_shift"),
-];
+macro_rules! mk {
+    (Self => $($f:ident = $v:expr);* $(; ..$r:expr)? $(;)?) => { Self { $($f: $v,)* $(..$r)? } };
+    ($($T:ident)::+ => $($f:ident = $v:expr);* $(; ..$r:expr)? $(;)?) => { $($T)::+ { $($f: $v,)* $(..$r)? } };
+}
+macro_rules! tblk { ($($t:tt)*) => { $($t)* }; }
 
-fn question_name(question: Question) -> &'static str {
-    QUESTIONS
-        .iter()
-        .find(|(q, _)| *q == question)
-        .map_or("", |(_, name)| name)
+macro_rules! q_map {
+    ($($q:ident => $s:literal)*) => {
+        fn q_name(q: Question) -> &'static str { match q { $(Question::$q => $s,)* } }
+        fn q_of(s: &str) -> Option<Question> { match s { $($s => Some(Question::$q),)* _ => None } }
+    };
+}
+q_map! {
+    AirControls => "air_controls" FlipPitch => "flip_pitch" DodgeStart => "dodge_start"
+    AirSchedule => "air_schedule" GroundSchedule => "ground_schedule"
+    TicksOverride => "ticks_override" DodgeHandled => "dodge_handled"
+    ControlShift => "control_shift"
 }
 
-fn question_of(name: &str) -> Option<Question> {
-    QUESTIONS.iter().find(|(_, n)| *n == name).map(|(q, _)| *q)
-}
-
-fn dodge(plan: &DodgePlan) -> Dodge {
-    Dodge {
-        activation_frame: plan.activation_frame as u32,
-        start_offset: plan.start_offset,
-        duration: plan.duration,
-        pitch: plan.pitch,
-        yaw: plan.yaw,
-        cancel: plan.cancel,
-        first_update: plan.first_update.map(|(f, t)| (f as u32, t)),
-    }
-}
-
-fn plan(dodge: &Dodge) -> DodgePlan {
-    DodgePlan {
-        activation_frame: dodge.activation_frame as usize,
-        start_offset: dodge.start_offset,
-        duration: dodge.duration,
-        pitch: dodge.pitch,
-        yaw: dodge.yaw,
-        cancel: dodge.cancel,
-        first_update: dodge.first_update.map(|(f, t)| (f as usize, t)),
-        hold_offset: None,
-    }
-}
-
-/// The group of a run: its update ticks (`None`: every update at its frame's tick) and its recording.
+/// The group of a run: its update ticks and its recording.
 #[must_use]
 pub fn to_group(ticks: Option<&UpdateTicks>, recording: &Recording) -> Resimulation {
-    let mut group = Resimulation::default();
-    if let Some(ticks) = ticks {
-        for (frame, (ball, median)) in ticks.ball.iter().zip(&ticks.car_median).enumerate() {
-            if ball.is_some() || median.is_some() {
-                group.ticks.push(FrameTicks {
-                    frame: frame as u32,
-                    ball: *ball,
-                    car_median: *median,
-                });
-            }
-        }
-        group.car_ticks = ticks
-            .cars
-            .iter()
-            .map(|(&(life, frame), &ticks)| CarTicks {
-                frame: frame.0,
-                actor: life.actor.0,
-                created: life.created.0,
-                ticks,
-            })
-            .collect();
-    }
-    let mut previous: Option<(crate::infer::recorded::Key, &Choice)> = None;
-    for (&key, (frame, choice)) in &recording.choices {
-        // The same answer to the next asking of the same question about the same car life extends the run.
-        if let Some(((life, question, ordinal), last)) = previous
-            && let Some(stored) = group.choices.last_mut()
-            && (life, question) == (key.0, key.1)
-            && key.2 == ordinal + 1
-            && last == choice
-        {
-            stored.repeat += 1;
-            previous = Some((key, choice));
-            continue;
-        }
-        previous = Some((key, choice));
-        let (life, question, ordinal) = key;
-        group.choices.push({
-            let mut stored = Stored {
-                frame: *frame,
-                actor: life.actor.0,
-                created: life.created.0,
-                question: question_name(question).to_owned(),
-                ordinal,
-                ..Stored::default()
-            };
-            match choice {
-                Choice::AirControls(c, source) => {
-                    stored.values = [Some(c.pitch), Some(c.yaw), Some(c.roll)];
-                    // 1: solved to the next update (lookahead); 0: persisted from the last two.
-                    stored.integer = Some(i64::from(*source == AirControlSource::Lookahead));
-                }
-                Choice::FlipPitch(p) => stored.values[0] = Some(*p),
-                Choice::DodgeStart(p) => {
-                    stored.dodge = Some(dodge(p));
-                    stored.integer = p.hold_offset.map(|h| h as i64);
-                }
-                Choice::AirSchedule(schedule, shift) => {
-                    stored.player = Some(schedule.player.0);
-                    stored.end_tick = Some(schedule.end_tick);
-                    stored.integer = Some(i64::from(*shift));
-                    stored.entries = schedule
-                        .entries
-                        .iter()
-                        .map(|(tick, c)| ScheduleEntry {
-                            tick: *tick,
-                            pitch: Some(c.pitch),
-                            yaw: Some(c.yaw),
-                            roll: Some(c.roll),
-                            ..ScheduleEntry::default()
-                        })
-                        .collect();
-                }
-                Choice::GroundSchedule(choice) => {
-                    stored.end_tick = Some(choice.schedule.end_tick);
-                    stored.integer = choice.schedule.shift;
-                    stored.dodge = choice.dodge.as_ref().map(dodge);
-                    stored.entries = choice
-                        .schedule
-                        .entries
-                        .iter()
-                        .map(|&(tick, throttle, steer, handbrake, boost, jump)| {
-                            // A jump-only schedule stores the jump alone.
-                            let other = !choice.schedule.jump_only;
-                            ScheduleEntry {
-                                tick,
-                                throttle: other.then_some(throttle),
-                                steer: other.then_some(steer),
-                                handbrake: other.then_some(handbrake),
-                                boost: other.then_some(boost),
-                                jump,
-                                ..ScheduleEntry::default()
-                            }
-                        })
-                        .collect();
-                }
-                Choice::TicksOverride(t) => stored.integer = Some(*t as i64),
-                Choice::DodgeHandled => {}
-                Choice::ControlShift(s) => stored.integer = Some(*s),
-            }
-            stored
-        });
-    }
-    group
+    to_group_impl(ticks, recording)
 }
 
-fn invalid(what: &str) -> Error {
-    Error::Resimulation(format!("the resimulation group has an invalid {what}"))
-}
-
-/// The update ticks and recording of a group, for `frames` frames. The ticks are `None` when the group has
-/// none and `with_ticks` is false (the run applied every update at its frame's tick).
+/// The update ticks and recording of a group, for `frames` frames.
 pub fn from_group(
     group: &Resimulation,
     frames: usize,
     with_ticks: bool,
 ) -> Result<(Option<UpdateTicks>, Recording), Error> {
+    from_group_impl(group, frames, with_ticks)
+}
+
+tblk! {
+fn dodge(p: &DodgePlan) -> Dodge {
+    mk!(Dodge => activation_frame = p.activation_frame as u32; start_offset = p.start_offset;
+        duration = p.duration; pitch = p.pitch; yaw = p.yaw; cancel = p.cancel;
+        first_update = p.first_update.map(|(f, t)| (f as u32, t)))
+}
+fn plan(d: &Dodge) -> DodgePlan {
+    mk!(DodgePlan => activation_frame = d.activation_frame as usize; start_offset = d.start_offset;
+        duration = d.duration; pitch = d.pitch; yaw = d.yaw; cancel = d.cancel;
+        first_update = d.first_update.map(|(f, t)| (f as usize, t)); hold_offset = None)
+}
+fn invalid(what: &str) -> Error {
+    Error::Resimulation(format!("the resimulation group has an invalid {what}"))
+}
+fn need<T>(opt: Option<T>, what: &str) -> Result<T, Error> { opt.ok_or_else(|| invalid(what)) }
+fn to_group_impl(ticks: Option<&UpdateTicks>, recording: &Recording) -> Resimulation {
+    let mut group = Resimulation::default();
+    if let Some(t) = ticks {
+        group.ticks = t.ball.iter().zip(&t.car_median).enumerate()
+            .filter(|(_, (b, m))| b.is_some() || m.is_some())
+            .map(|(f, (&ball, &car_median))| mk!(
+                FrameTicks => frame = f as u32; ball = ball; car_median = car_median
+            )).collect();
+        group.car_ticks = t.cars.iter().map(|(&(life, fr), &ticks)| mk!(
+            CarTicks => frame = fr.0; actor = life.actor.0; created = life.created.0; ticks = ticks
+        )).collect();
+    }
+    let mut prev: Option<(crate::infer::recorded::Key, &Choice)> = None;
+    for (&key, (fr, ch)) in &recording.choices {
+        if let Some(((life, q, ord), last)) = prev && let Some(st) = group.choices.last_mut()
+            && (life, q) == (key.0, key.1) && key.2 == ord + 1 && last == ch
+        {
+            st.repeat += 1; prev = Some((key, ch)); continue;
+        }
+        prev = Some((key, ch));
+        let (life, q, ordinal) = key;
+        let mut st = mk!(Stored => frame = *fr; actor = life.actor.0; created = life.created.0;
+            question = q_name(q).to_owned(); ordinal = ordinal; ..Stored::default());
+        match ch {
+            Choice::AirControls(c, src) => {
+                st.values = [Some(c.pitch), Some(c.yaw), Some(c.roll)];
+                st.integer = Some(i64::from(*src == AirControlSource::Lookahead));
+            }
+            Choice::FlipPitch(p) => st.values[0] = Some(*p),
+            Choice::DodgeStart(p) =>
+                (st.dodge, st.integer) = (Some(dodge(p)), p.hold_offset.map(|h| h as i64)),
+            Choice::AirSchedule(sc, shift) => {
+                (st.player, st.end_tick, st.integer) =
+                    (Some(sc.player.0), Some(sc.end_tick), Some(i64::from(*shift)));
+                st.entries = sc.entries.iter().map(|&(tick, c)| mk!(ScheduleEntry =>
+                    tick = tick; pitch = Some(c.pitch); yaw = Some(c.yaw);
+                    roll = Some(c.roll); ..ScheduleEntry::default()
+                )).collect();
+            }
+            Choice::GroundSchedule(gc) => {
+                (st.end_tick, st.integer, st.dodge) =
+                    (Some(gc.schedule.end_tick), gc.schedule.shift, gc.dodge.as_ref().map(dodge));
+                let full = !gc.schedule.jump_only;
+                st.entries = gc.schedule.entries.iter()
+                    .map(|&(tick, th, sr, hb, bst, jump)| mk!(
+                        ScheduleEntry => tick = tick; throttle = full.then_some(th);
+                        steer = full.then_some(sr); handbrake = full.then_some(hb);
+                        boost = full.then_some(bst); jump = jump; ..ScheduleEntry::default()
+                    )).collect();
+            }
+            Choice::TicksOverride(t) => st.integer = Some(*t as i64),
+            Choice::DodgeHandled => {}
+            Choice::ControlShift(s) => st.integer = Some(*s),
+        }
+        group.choices.push(st);
+    }
+    group
+}
+fn from_group_impl(
+    group: &Resimulation, frames: usize, with_ticks: bool,
+) -> Result<(Option<UpdateTicks>, Recording), Error> {
     let ticks = with_ticks.then(|| {
-        let mut ticks = UpdateTicks {
-            ball: vec![None; frames],
-            car_median: vec![None; frames],
-            ..UpdateTicks::default()
-        };
+        let mut ticks = mk!(UpdateTicks =>
+            ball = vec![None; frames]; car_median = vec![None; frames]; ..UpdateTicks::default()
+        );
         for t in &group.ticks {
             if let Some(f) = ticks.ball.get_mut(t.frame as usize) {
-                *f = t.ball;
-                ticks.car_median[t.frame as usize] = t.car_median;
+                (*f, ticks.car_median[t.frame as usize]) = (t.ball, t.car_median);
             }
         }
-        ticks.cars = group
-            .car_ticks
-            .iter()
-            .map(|t| {
-                let life = CarLife {
-                    actor: ActorId(t.actor),
-                    created: FrameIndex(t.created),
-                };
-                ((life, FrameIndex(t.frame)), t.ticks)
-            })
-            .collect();
+        ticks.cars = group.car_ticks.iter().map(|t| (
+            (mk!(CarLife => actor = ActorId(t.actor); created = FrameIndex(t.created)),
+                FrameIndex(t.frame)),
+            t.ticks,
+        )).collect();
         ticks
     });
     let mut choices = BTreeMap::new();
-    for stored in &group.choices {
-        let question = question_of(&stored.question).ok_or_else(|| invalid("question"))?;
-        let life = CarLife {
-            actor: ActorId(stored.actor),
-            created: FrameIndex(stored.created),
-        };
-        let value = |k: usize| stored.values[k].ok_or_else(|| invalid("value"));
-        let integer = || stored.integer.ok_or_else(|| invalid("integer"));
-        let choice = match question {
+    for s in &group.choices {
+        let q = need(q_of(&s.question), "question")?;
+        let life = mk!(CarLife => actor = ActorId(s.actor); created = FrameIndex(s.created));
+        let val = |k: usize| need(s.values[k], "value");
+        let int = || need(s.integer, "integer");
+        let ch = match q {
             Question::AirControls => Choice::AirControls(
-                AirControls {
-                    pitch: value(0)?,
-                    yaw: value(1)?,
-                    roll: value(2)?,
-                },
-                if integer()? == 1 {
-                    AirControlSource::Lookahead
-                } else {
-                    AirControlSource::Persisted
-                },
+                mk!(AirControls => pitch = val(0)?; yaw = val(1)?; roll = val(2)?),
+                if int()? == 1 { AirControlSource::Lookahead } else { AirControlSource::Persisted },
             ),
-            Question::FlipPitch => Choice::FlipPitch(value(0)?),
+            Question::FlipPitch => Choice::FlipPitch(val(0)?),
             Question::DodgeStart => {
-                let mut p = plan(stored.dodge.as_ref().ok_or_else(|| invalid("dodge"))?);
-                p.hold_offset = stored
-                    .integer
-                    .map(|h| u64::try_from(h).map_err(|_| invalid("hold offset")))
-                    .transpose()?;
+                let mut p = plan(need(s.dodge.as_ref(), "dodge")?);
+                p.hold_offset = s.integer
+                    .map(|h| u64::try_from(h).map_err(|_| invalid("hold offset"))).transpose()?;
                 Choice::DodgeStart(p)
             }
-            Question::AirSchedule => Choice::AirSchedule(
-                AirSchedule {
-                    player: PlayerIndex(stored.player.ok_or_else(|| invalid("player"))?),
-                    end_tick: stored.end_tick.ok_or_else(|| invalid("end tick"))?,
-                    entries: stored
-                        .entries
-                        .iter()
-                        .map(|e| {
-                            Ok((
-                                e.tick,
-                                AirControls {
-                                    pitch: e.pitch.ok_or_else(|| invalid("pitch"))?,
-                                    yaw: e.yaw.ok_or_else(|| invalid("yaw"))?,
-                                    roll: e.roll.ok_or_else(|| invalid("roll"))?,
-                                },
-                            ))
-                        })
-                        .collect::<Result<_, Error>>()?,
-                },
-                i32::try_from(integer()?).map_err(|_| invalid("shift"))?,
-            ),
-            Question::GroundSchedule => Choice::GroundSchedule(GroundChoice {
-                schedule: {
-                    // A schedule whose entries hold the jump alone is jump-only.
-                    let jump_only = !stored.entries.is_empty()
-                        && stored.entries.iter().all(|e| {
-                            e.jump.is_some()
-                                && e.throttle.is_none()
-                                && e.steer.is_none()
-                                && e.handbrake.is_none()
-                                && e.boost.is_none()
-                        });
-                    GroundSchedule {
-                        end_tick: stored.end_tick.ok_or_else(|| invalid("end tick"))?,
-                        entries: stored
-                            .entries
-                            .iter()
-                            .map(|e| {
-                                if jump_only {
-                                    return Ok((e.tick, 0.0, 0.0, false, false, e.jump));
-                                }
-                                Ok((
-                                    e.tick,
-                                    e.throttle.ok_or_else(|| invalid("throttle"))?,
-                                    e.steer.ok_or_else(|| invalid("steer"))?,
-                                    e.handbrake.ok_or_else(|| invalid("handbrake"))?,
-                                    e.boost.ok_or_else(|| invalid("boost"))?,
-                                    e.jump,
-                                ))
-                            })
-                            .collect::<Result<_, Error>>()?,
-                        shift: stored.integer,
-                        jump_only,
-                    }
-                },
-                dodge: stored.dodge.as_ref().map(plan),
-            }),
-            Question::TicksOverride => {
-                Choice::TicksOverride(u64::try_from(integer()?).map_err(|_| invalid("ticks"))?)
+            Question::AirSchedule => {
+                let entries = s.entries.iter().map(|e| Ok((e.tick, mk!(AirControls =>
+                    pitch = need(e.pitch, "pitch")?; yaw = need(e.yaw, "yaw")?;
+                    roll = need(e.roll, "roll")?
+                )))).collect::<Result<_, Error>>()?;
+                let sc = mk!(AirSchedule => player = PlayerIndex(need(s.player, "player")?);
+                    end_tick = need(s.end_tick, "end tick")?; entries = entries);
+                Choice::AirSchedule(sc, i32::try_from(int()?).map_err(|_| invalid("shift"))?)
             }
+            Question::GroundSchedule => {
+                let jo = !s.entries.is_empty() && s.entries.iter().all(|e| {
+                    e.jump.is_some() && e.throttle.is_none() && e.steer.is_none()
+                        && e.handbrake.is_none() && e.boost.is_none()
+                });
+                let entries = s.entries.iter().map(|e| if jo {
+                    Ok((e.tick, 0.0, 0.0, false, false, e.jump))
+                } else {
+                    Ok((e.tick, need(e.throttle, "throttle")?, need(e.steer, "steer")?,
+                        need(e.handbrake, "handbrake")?, need(e.boost, "boost")?, e.jump))
+                }).collect::<Result<_, Error>>()?;
+                Choice::GroundSchedule(mk!(GroundChoice =>
+                    schedule = mk!(GroundSchedule => end_tick = need(s.end_tick, "end tick")?;
+                        entries = entries; shift = s.integer; jump_only = jo);
+                    dodge = s.dodge.as_ref().map(plan)
+                ))
+            }
+            Question::TicksOverride => Choice::TicksOverride(
+                u64::try_from(int()?).map_err(|_| invalid("ticks"))?,
+            ),
             Question::DodgeHandled => Choice::DodgeHandled,
-            Question::ControlShift => Choice::ControlShift(integer()?),
+            Question::ControlShift => Choice::ControlShift(int()?),
         };
-        for ordinal in stored.ordinal..=stored.ordinal.saturating_add(stored.repeat) {
-            choices.insert((life, question, ordinal), (stored.frame, choice.clone()));
+        for ord in s.ordinal..=s.ordinal.saturating_add(s.repeat) {
+            choices.insert((life, q, ord), (s.frame, ch.clone()));
         }
     }
-    Ok((
-        ticks,
-        Recording {
-            choices,
-            asked: BTreeMap::new(),
-        },
-    ))
+    Ok((ticks, mk!(Recording => choices = choices; asked = BTreeMap::new())))
+}
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[test]
-    fn dodge_start_hold_offset_roundtrips_through_resimulation_group() {
-        let life = CarLife {
-            actor: ActorId(7),
-            created: FrameIndex(12),
-        };
-        let mut choices = BTreeMap::new();
-        let with_hold = DodgePlan {
-            activation_frame: 100,
-            start_offset: 11,
-            duration: 14,
-            pitch: -0.75,
-            yaw: 0.5,
-            cancel: 0.25,
-            first_update: Some((101, 2)),
-            hold_offset: Some(6),
-        };
-        let without_hold = DodgePlan {
-            hold_offset: None,
-            ..with_hold
-        };
-        choices.insert(
-            (life, Question::DodgeStart, 0),
-            (99, Choice::DodgeStart(with_hold)),
-        );
-        choices.insert(
-            (life, Question::DodgeStart, 1),
-            (150, Choice::DodgeStart(without_hold)),
-        );
-        let recording = Recording {
-            choices,
-            asked: BTreeMap::new(),
-        };
-        let group = to_group(None, &recording);
-        let (_, restored) = from_group(&group, 200, false).expect("valid group");
-        assert_eq!(restored.choices.len(), 2);
-        match &restored.choices[&(life, Question::DodgeStart, 0)].1 {
-            Choice::DodgeStart(p) => assert_eq!(p.hold_offset, Some(6)),
-            other => panic!("unexpected choice: {other:?}"),
-        }
-        match &restored.choices[&(life, Question::DodgeStart, 1)].1 {
-            Choice::DodgeStart(p) => assert_eq!(p.hold_offset, None),
-            other => panic!("unexpected choice: {other:?}"),
+    tblk! {
+        #[test] fn dodge_start_hold_offset_roundtrips_through_resimulation_group() {
+            let life = mk!(CarLife => actor = ActorId(7); created = FrameIndex(12));
+            let wh = mk!(DodgePlan => activation_frame = 100; start_offset = 11; duration = 14;
+                pitch = -0.75; yaw = 0.5; cancel = 0.25;
+                first_update = Some((101, 2)); hold_offset = Some(6));
+            let choices = BTreeMap::from([
+                ((life, Question::DodgeStart, 0), (99, Choice::DodgeStart(wh))),
+                ((life, Question::DodgeStart, 1),
+                    (150, Choice::DodgeStart(mk!(DodgePlan => hold_offset = None; ..wh)))),
+            ]);
+            let g = to_group(None, &mk!(Recording => choices = choices; asked = BTreeMap::new()));
+            let (_, r) = from_group(&g, 200, false).expect("valid group");
+            assert_eq!(r.choices.len(), 2);
+            assert!(matches!(&r.choices[&(life, Question::DodgeStart, 0)].1,
+                Choice::DodgeStart(p) if p.hold_offset == Some(6)));
+            assert!(matches!(&r.choices[&(life, Question::DodgeStart, 1)].1,
+                Choice::DodgeStart(p) if p.hold_offset.is_none()));
         }
     }
 }

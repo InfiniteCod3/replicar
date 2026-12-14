@@ -12,10 +12,8 @@
 /// retains the car. Cooldowns tick in
 /// [`crate::Arena::step_tick`] from `MutatorConfig::boost_pad_cooldown_*`.
 #[derive(Clone, Debug)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct BoostPadState {
     /// Car members in retained-entry order. A car index can occur on one pad only.
-    #[cfg_attr(feature = "serde", serde(default))]
     pub touching_car_idxs: Vec<usize>,
     /// Seconds of cooldown left (`0` = active).
     pub cooldown: f32,

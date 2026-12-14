@@ -2,7 +2,7 @@ use fastrand::Rng;
 
 use super::{Arena, ContactTrackerSnapshot};
 use crate::{
-    ArenaEvent, BoostPadGridSnapshot, Car, GameMode, MutatorConfig, TileStates,
+    ArenaEvent, BoostPadGridSnapshot, Car, GameMode, MutatorConfig,
     bullet::dynamics::{
         discrete_dynamics_world::DiscreteWorldSnapshot, rigid_body::same_vec3_bits,
     },
@@ -37,7 +37,6 @@ pub struct ArenaSnapshot {
     world: DiscreteWorldSnapshot,
     has_boost_pad_grid: bool,
     boost_pad_grid: BoostPadGridSnapshot,
-    tile_states: Option<TileStates>,
     contact_tracker: ContactTrackerSnapshot,
     events: Vec<ArenaEvent>,
     rng: SnapshotRng,
@@ -77,7 +76,6 @@ impl Arena {
             dst.has_boost_pad_grid = false;
         }
 
-        dst.tile_states = self.tile_states;
         self.contact_tracker.save_snapshot(&mut dst.contact_tracker);
         self.events.copy_to(&mut dst.events);
         dst.rng.0 = self.rng.clone();
@@ -85,16 +83,15 @@ impl Arena {
 
     /// Restore all mutable simulation state in place from `src`, reusing existing capacities.
     ///
-    /// Keeps any attached visualizer (`self.vis`) unchanged. Both arenas must
-    /// share the same static boost-pad layout (positions and sizes are not
-    /// checked beyond pad count), and static bodies are assumed unmodified
-    /// between [`Arena::save_snapshot`] and `restore_snapshot`.
+    /// Both arenas must share the same static boost-pad layout (positions and sizes are not
+    /// checked beyond pad count), and static bodies are assumed unmodified between
+    /// [`Arena::save_snapshot`] and `restore_snapshot`.
     ///
     /// # Panics
     ///
     /// Panics if `src` has not been populated by [`Arena::save_snapshot`], or if
     /// `self` has a different game mode, ball radius, car count, car hitbox layout,
-    /// boost-pad count, Dropshot tile presence, or dynamic rigid-body layout.
+    /// boost-pad count, or dynamic rigid-body layout.
     pub fn restore_snapshot(&mut self, src: &ArenaSnapshot) {
         let game_mode = src
             .game_mode
@@ -145,11 +142,6 @@ impl Arena {
         if let Some(grid) = self.boost_pad_grid.as_ref() {
             grid.assert_snapshot_compatible(&src.boost_pad_grid);
         }
-        assert_eq!(
-            self.tile_states.is_some(),
-            src.tile_states.is_some(),
-            "snapshot restore tile state presence mismatch"
-        );
 
         self.bullet_world.restore_snapshot(&src.world);
 
@@ -164,12 +156,6 @@ impl Arena {
         self.config.mutators = mutators;
         self.ball_quantized_clean = src.ball_quantized_clean;
 
-        let tiles_changed = self.tile_states != src.tile_states;
-        self.tile_states = src.tile_states;
-        if tiles_changed && self.tile_states.is_some() {
-            self.update_tile_states();
-        }
-
         self.contact_tracker.restore_snapshot(&src.contact_tracker);
         self.events.copy_from(&src.events);
         self.rng = src.rng.0.clone();
@@ -178,644 +164,173 @@ impl Arena {
 
 #[cfg(test)]
 mod tests {
-    use std::path::Path;
-
-    use glam::{Mat3A, Vec3A};
-
     use super::*;
     use crate::{
-        ActivationState, ArenaConfig, ArenaMemWeightMode, BallState, BoostPadState, CarBodyConfig,
-        CarControls, CarCore, CarState, PhysState, RaycastHitInfo, Team,
-        bullet::dynamics::rigid_body::same_mat3_bits,
+        ActivationState, ArenaConfig, ArenaMemWeightMode, BallState, CarBodyConfig, CarControls,
+        CarCore, CarState, PhysState, RaycastHitInfo, Team,
     };
+    use glam::{Mat3A, Vec3A};
+    use std::path::Path;
 
-    fn try_init_soccar_meshes() -> bool {
+    macro_rules! vb { {$v:expr} => { $v.to_array().map(f32::to_bits) }; }
+    macro_rules! mk { {$m:expr} => { [vb!{$m.x_axis}, vb!{$m.y_axis}, vb!{$m.z_axis}] }; }
+    macro_rules! pk { {$p:expr} => { [[vb!{$p.pos}, vb!{$p.vel}, vb!{$p.ang_vel}], mk!{$p.rot_mat}] }; }
+    macro_rules! ck { {$c:expr} => { ([$c.throttle, $c.steer, $c.pitch, $c.yaw, $c.roll].map(f32::to_bits), [$c.jump, $c.boost, $c.handbrake]) }; }
+    macro_rules! v { {$x:expr,$y:expr,$z:expr} => { Vec3A::new($x, $y, $z) }; }
+    macro_rules! u { {$t:expr,$s:expr,$p:expr,$y:expr,$r:expr,$m:expr} => { { let m: u8 = $m; CarControls { throttle: $t, steer: $s, pitch: $p, yaw: $y, roll: $r, jump: m&1!=0, boost: m&2!=0, handbrake: m&4!=0 } } }; }
+    macro_rules! ps { {$p:expr,$r:expr,$v:expr,$w:expr} => { PhysState { pos: $p, rot_mat: $r, vel: $v, ang_vel: $w } }; }
+    macro_rules! bs { {$p:expr,$v:expr,$w:expr,$s:expr} => { BallState { phys: ps!{$p, Mat3A::IDENTITY, $v, $w}, activation_state: $s, ..BallState::DEFAULT } }; }
+    macro_rules! sb { {$a:expr,$p:expr,$v:expr,$w:expr,$s:expr} => { $a.set_ball_state(bs!{$p,$v,$w,$s}); }; }
+    macro_rules! put { {$a:expr,$t:expr,$o:expr,$b:expr,$r:expr,$p:expr,$v:expr,$w:expr} => { { let ar = $a; let (i, ph) = (ar.add_car($t, if $o { CarBodyConfig::OCTANE } else { CarBodyConfig::DOMINUS }), ps!{$p,$r,$v,$w}); let c = if $b < 0. { CarCore::grounded(ph, -$b) } else { CarCore::aerial(ph).with_boost($b) }; ar.seed_car_state(i, CarState::from(c)); ar.reset_car_transient_contacts(i); i } }; }
+    macro_rules! s2 { {$a:expr,$n:expr,$t:ident,$u0:expr,$u1:expr} => { { let ar = $a; for $t in 0..$n { ar.set_car_controls(0, $u0); ar.set_car_controls(1, $u1); ar.step_tick(); } } }; }
+    macro_rules! ar { {$soc:expr,$mw:expr,$s:expr} => { { let mut c = ArenaConfig::new([GameMode::TheVoid, GameMode::Soccar][usize::from($soc)]).with_rng_seed($s); let mw: usize = $mw; c.mem_weight_mode = [ArenaMemWeightMode::Light, ArenaMemWeightMode::Balanced][mw]; Arena::new_with_config(c) } }; }
+    macro_rules! eqb { {$a:expr,$b:expr} => { { let (ba, bb) = ($a, $b); assert!(pk!{ba.phys} == pk!{bb.phys} && ba.tick_count_since_kickoff == bb.tick_count_since_kickoff && ba.activation_state == bb.activation_state && ba.deactivation_time.to_bits() == bb.deactivation_time.to_bits()); } }; }
+    macro_rules! rest { {$a:expr,$s:expr,$cl:expr,$f:expr} => { { let (a, s, cl) = ($a, $s, $cl); a.restore_snapshot(s); eq_arenas(a, cl); for k in 1..=30 { let [u0, u1] = ($f)(k); for ar in [&mut *a, &mut *cl] { ar.set_car_controls(0, u0); ar.set_car_controls(1, u1); ar.step_tick(); } eq_arenas(a, cl); } } }; }
+
+    fn meshes() -> bool {
         if !crate::is_initialized() {
-            for candidate in [
+            for p in [
                 "collision_meshes",
                 "../../collision_meshes",
                 r"C:\stainless2\collision_meshes",
             ] {
-                let path = Path::new(candidate);
-                if path.is_dir() && crate::init(path, true).is_ok() {
+                if Path::new(p).is_dir() && crate::init(p, true).is_ok() {
                     break;
                 }
             }
         }
-        crate::loaded_mesh_modes().contains(&GameMode::Soccar)
+        crate::try_get_arena_collision_mesh_files(GameMode::Soccar).is_ok()
     }
-
-    fn assert_vec3_bits_eq(a: Vec3A, b: Vec3A, label: &str) {
-        assert!(
-            same_vec3_bits(a, b),
-            "{label} mismatch: got {a:?} ({:#010x}, {:#010x}, {:#010x}), expected {b:?} ({:#010x}, {:#010x}, {:#010x})",
-            a.x.to_bits(),
-            a.y.to_bits(),
-            a.z.to_bits(),
-            b.x.to_bits(),
-            b.y.to_bits(),
-            b.z.to_bits()
-        );
-    }
-
-    fn assert_opt_vec3_bits_eq(a: Option<Vec3A>, b: Option<Vec3A>, label: &str) {
-        match (a, b) {
-            (Some(va), Some(vb)) => assert_vec3_bits_eq(va, vb, label),
-            (None, None) => {}
-            _ => panic!("{label} mismatch: got {a:?}, expected {b:?}"),
-        }
-    }
-
-    fn assert_phys_bits_eq(a: &PhysState, b: &PhysState, label: &str) {
-        assert_vec3_bits_eq(a.pos, b.pos, &format!("{label}.pos"));
-        assert!(
-            same_mat3_bits(&a.rot_mat, &b.rot_mat),
-            "{label}.rot_mat mismatch: got {:?}, expected {:?}",
-            a.rot_mat,
-            b.rot_mat
-        );
-        assert_vec3_bits_eq(a.vel, b.vel, &format!("{label}.vel"));
-        assert_vec3_bits_eq(a.ang_vel, b.ang_vel, &format!("{label}.ang_vel"));
-    }
-
-    fn assert_ball_bits_eq(a: &BallState, b: &BallState, label: &str) {
-        assert_phys_bits_eq(&a.phys, &b.phys, label);
-        assert_eq!(a.hs_info.y_target_dir, b.hs_info.y_target_dir);
-        assert_eq!(
-            a.hs_info.cur_target_speed.to_bits(),
-            b.hs_info.cur_target_speed.to_bits()
-        );
-        assert_eq!(
-            a.hs_info.time_since_hit.to_bits(),
-            b.hs_info.time_since_hit.to_bits()
-        );
-        assert_eq!(a.ds_info.charge_level, b.ds_info.charge_level);
-        assert_eq!(
-            a.ds_info.accumulated_hit_force.to_bits(),
-            b.ds_info.accumulated_hit_force.to_bits()
-        );
-        assert_eq!(a.ds_info.y_target_dir, b.ds_info.y_target_dir);
-        assert_eq!(a.ds_info.last_damage_tick, b.ds_info.last_damage_tick);
-        assert_eq!(a.tick_count_since_kickoff, b.tick_count_since_kickoff);
-        assert_eq!(a.activation_state, b.activation_state);
-        assert_eq!(a.deactivation_time.to_bits(), b.deactivation_time.to_bits());
-    }
-
-    fn assert_controls_bits_eq(a: &CarControls, b: &CarControls, label: &str) {
-        assert_eq!(
-            a.throttle.to_bits(),
-            b.throttle.to_bits(),
-            "{label}.throttle"
-        );
-        assert_eq!(a.steer.to_bits(), b.steer.to_bits(), "{label}.steer");
-        assert_eq!(a.pitch.to_bits(), b.pitch.to_bits(), "{label}.pitch");
-        assert_eq!(a.yaw.to_bits(), b.yaw.to_bits(), "{label}.yaw");
-        assert_eq!(a.roll.to_bits(), b.roll.to_bits(), "{label}.roll");
-        assert_eq!(a.jump, b.jump, "{label}.jump");
-        assert_eq!(a.boost, b.boost, "{label}.boost");
-        assert_eq!(a.handbrake, b.handbrake, "{label}.handbrake");
-    }
-
-    fn assert_hit_bits_eq(a: Option<RaycastHitInfo>, b: Option<RaycastHitInfo>, label: &str) {
-        match (a, b) {
-            (Some(ha), Some(hb)) => {
-                assert_vec3_bits_eq(ha.hit_point, hb.hit_point, &format!("{label}.hit_point"));
-                assert_vec3_bits_eq(ha.hit_normal, hb.hit_normal, &format!("{label}.hit_normal"));
-                assert_eq!(ha.hit_fraction.to_bits(), hb.hit_fraction.to_bits());
-                assert_eq!(ha.user_info, hb.user_info);
-            }
-            (None, None) => {}
-            _ => panic!("{label} mismatch: got {a:?}, expected {b:?}"),
-        }
-    }
-
-    fn assert_car_bits_eq(a: &CarState, b: &CarState, label: &str) {
-        assert_phys_bits_eq(&a.phys, &b.phys, label);
-        assert_controls_bits_eq(&a.controls, &b.controls, &format!("{label}.controls"));
-        assert_eq!(a.has_jumped, b.has_jumped);
-        assert_eq!(a.has_double_jumped, b.has_double_jumped);
-        assert_eq!(a.has_flipped, b.has_flipped);
-        assert_vec3_bits_eq(a.flip_rel_torque, b.flip_rel_torque, label);
-        assert_eq!(a.jump_ticks, b.jump_ticks);
-        assert_eq!(a.flip_time.to_bits(), b.flip_time.to_bits());
-        assert_eq!(a.is_flipping, b.is_flipping);
-        assert_eq!(a.is_jumping, b.is_jumping);
-        assert_eq!(a.jump_hold_broken, b.jump_hold_broken);
-        assert_eq!(a.air_time.to_bits(), b.air_time.to_bits());
-        assert_eq!(
-            a.air_time_since_jump.to_bits(),
-            b.air_time_since_jump.to_bits()
-        );
-        assert_eq!(a.boost.to_bits(), b.boost.to_bits());
-        assert_eq!(a.handbrake_val.to_bits(), b.handbrake_val.to_bits());
-        assert_eq!(a.is_supersonic, b.is_supersonic);
-        assert_eq!(
-            a.supersonic_grace_timer.to_bits(),
-            b.supersonic_grace_timer.to_bits()
-        );
-        assert_eq!(
-            a.time_since_boosted.to_bits(),
-            b.time_since_boosted.to_bits()
-        );
-        assert_eq!(a.boosting_time.to_bits(), b.boosting_time.to_bits());
-        assert_eq!(a.is_boosting, b.is_boosting);
-        assert_eq!(a.is_auto_flipping, b.is_auto_flipping);
-        assert_eq!(a.auto_flip_timer.to_bits(), b.auto_flip_timer.to_bits());
-        assert_eq!(
-            a.auto_flip_torque_scale.to_bits(),
-            b.auto_flip_torque_scale.to_bits()
-        );
-        assert_eq!(
-            a.bump_cooldown_timer.to_bits(),
-            b.bump_cooldown_timer.to_bits()
-        );
-        assert_eq!(a.bump_cooldown_victim, b.bump_cooldown_victim);
-        assert_eq!(a.last_extra_hit_tick, b.last_extra_hit_tick);
-        assert_eq!(a.is_demoed, b.is_demoed);
-        assert_eq!(
-            a.demo_respawn_timer.to_bits(),
-            b.demo_respawn_timer.to_bits()
-        );
-        assert_eq!(a.cache.is_on_ground, b.cache.is_on_ground);
-        for (w_idx, (wa, wb)) in a
-            .cache
-            .wheels_with_contact
-            .iter()
-            .zip(&b.cache.wheels_with_contact)
-            .enumerate()
-        {
-            assert_hit_bits_eq(*wa, *wb, &format!("{label}.wheel[{w_idx}]"));
-        }
-        assert_opt_vec3_bits_eq(
-            a.cache.world_contact_normal,
-            b.cache.world_contact_normal,
-            &format!("{label}.world_contact_normal"),
-        );
-        assert_opt_vec3_bits_eq(
-            a.cache.world_contact_normal_last,
-            b.cache.world_contact_normal_last,
-            &format!("{label}.world_contact_normal_last"),
-        );
-        assert!(same_mat3_bits(
-            &a.cache.tick_start_basis,
-            &b.cache.tick_start_basis
-        ));
-        assert_controls_bits_eq(
-            &a.cache.prev_controls,
-            &b.cache.prev_controls,
-            &format!("{label}.prev_controls"),
-        );
-        assert_eq!(a.cache.world_wheels_prev, b.cache.world_wheels_prev);
-        assert_eq!(a.cache.demo_tick, b.cache.demo_tick);
-        assert_eq!(a.cache.demoer_idx, b.cache.demoer_idx);
-        assert_eq!(
-            a.cache.boost_amount.to_bits(),
-            b.cache.boost_amount.to_bits()
-        );
-        assert_vec3_bits_eq(a.cache.tick_start_pos, b.cache.tick_start_pos, label);
-        assert_vec3_bits_eq(a.cache.tick_start_vel, b.cache.tick_start_vel, label);
-        assert_eq!(
-            a.cache.jump_elapsed.to_bits(),
-            b.cache.jump_elapsed.to_bits()
-        );
-        assert_eq!(
-            a.cache.jump_inactive.to_bits(),
-            b.cache.jump_inactive.to_bits()
-        );
-        assert_eq!(a.cache.jump_blocked, b.cache.jump_blocked);
-        assert_eq!(a.cache.jump_cached_ground, b.cache.jump_cached_ground);
-        assert_eq!(a.cache.previous_extra_hit, b.cache.previous_extra_hit);
-    }
-
-    fn assert_pad_bits_eq(a: &BoostPadState, b: &BoostPadState, idx: usize) {
-        assert_eq!(
-            a.cooldown.to_bits(),
-            b.cooldown.to_bits(),
-            "boost pad {idx} cooldown mismatch"
-        );
-        assert_eq!(
-            a.touching_car_idxs, b.touching_car_idxs,
-            "boost pad {idx} touching_car_idxs mismatch"
-        );
-    }
-
-    fn assert_arenas_match_bit_exact(a: &Arena, b: &Arena, step: usize) {
-        assert_eq!(a.tick_count(), b.tick_count(), "tick_count at step {step}");
-        assert_ball_bits_eq(
-            a.get_ball_state(),
-            b.get_ball_state(),
-            &format!("ball@step{step}"),
-        );
-        assert_eq!(a.num_cars(), b.num_cars());
+    fn eq_arenas(a: &Arena, b: &Arena) {
+        macro_rules! chk { {$($e:expr);+} => { $(assert!($e);)+ }; }
+        chk! { a.tick_count() == b.tick_count() && a.num_cars() == b.num_cars() && a.num_boost_pads() == b.num_boost_pads() }
+        eqb! { a.get_ball_state(), b.get_ball_state() }
         for c in 0..a.num_cars() {
-            assert_car_bits_eq(
-                a.get_car_state(c),
-                b.get_car_state(c),
-                &format!("car{c}@step{step}"),
-            );
-            assert_eq!(
-                a.cars()[c].sticky_gate_prev,
-                b.cars()[c].sticky_gate_prev,
-                "car{c} sticky_gate_prev at step {step}"
-            );
+            let (x, y) = (a.get_car_state(c), b.get_car_state(c));
+            macro_rules! ev { {$($f:ident),+} => { $(assert_eq!(x.$f, y.$f);)+ }; }
+            macro_rules! eb { {$($f:ident),+} => { $(assert_eq!(x.$f.to_bits(), y.$f.to_bits());)+ }; }
+            macro_rules! cv { {$($f:ident),+} => { $(assert_eq!(x.cache.$f, y.cache.$f);)+ }; }
+            macro_rules! cb { {$($f:ident),+} => { $(assert_eq!(x.cache.$f.to_bits(), y.cache.$f.to_bits());)+ }; }
+            macro_rules! wk { {$w:expr} => { $w.map(|h: RaycastHitInfo| (vb!{h.hit_point}, vb!{h.hit_normal}, h.hit_fraction.to_bits(), h.user_info)) }; }
+            chk! { pk!{x.phys} == pk!{y.phys} && ck!{x.controls} == ck!{y.controls} && vb!{x.flip_rel_torque} == vb!{y.flip_rel_torque} }
+            ev! { has_jumped, has_double_jumped, has_flipped, jump_ticks, is_flipping, is_jumping, jump_hold_broken }
+            ev! { is_supersonic, is_boosting, is_auto_flipping, bump_cooldown_victim, last_extra_hit_tick, is_demoed }
+            eb! { flip_time, air_time, air_time_since_jump, boost, handbrake_val, supersonic_grace_timer }
+            eb! { time_since_boosted, boosting_time, auto_flip_timer, auto_flip_torque_scale, bump_cooldown_timer, demo_respawn_timer }
+            let (xc, yc) = (&x.cache, &y.cache);
+            chk! { xc.wheels_with_contact.map(|w| wk!{w}) == yc.wheels_with_contact.map(|w| wk!{w}) }
+            chk! { xc.world_contact_normal.map(|v| vb!{v}) == yc.world_contact_normal.map(|v| vb!{v}) }
+            chk! { xc.world_contact_normal_last.map(|v| vb!{v}) == yc.world_contact_normal_last.map(|v| vb!{v}) }
+            chk! { mk!{xc.tick_start_basis} == mk!{yc.tick_start_basis} && ck!{xc.prev_controls} == ck!{yc.prev_controls} }
+            chk! { vb!{xc.tick_start_pos} == vb!{yc.tick_start_pos} && vb!{xc.tick_start_vel} == vb!{yc.tick_start_vel} }
+            cv! { is_on_ground, world_wheels_prev, demo_tick, demoer_idx, jump_blocked, jump_cached_ground, previous_extra_hit }
+            cb! { boost_amount, jump_elapsed, jump_inactive }
+            chk! { a.cars()[c].sticky_gate_prev == b.cars()[c].sticky_gate_prev }
         }
-        assert_eq!(a.num_boost_pads(), b.num_boost_pads());
         for p in 0..a.num_boost_pads() {
-            assert_pad_bits_eq(&a.get_boost_pad_state(p), &b.get_boost_pad_state(p), p);
+            let (pa, pb) = (a.get_boost_pad_state(p), b.get_boost_pad_state(p));
+            chk! { pa.cooldown.to_bits() == pb.cooldown.to_bits() && pa.touching_car_idxs == pb.touching_car_idxs }
         }
-        assert_eq!(
-            a.get_last_step_events().len(),
-            b.get_last_step_events().len(),
-            "event count mismatch at step {step}"
-        );
+        chk! { a.get_last_step_events().len() == b.get_last_step_events().len() }
     }
-
-    fn verify_soccar_snapshot_mode(mem_mode: ArenaMemWeightMode) {
-        let config = ArenaConfig::new(GameMode::Soccar)
-            .with_mem_weight_mode(mem_mode)
-            .with_rng_seed(42);
-        let mut arena = Arena::new_with_config(config);
-        let c0 = arena.add_car(Team::Blue, CarBodyConfig::OCTANE);
-        let c1 = arena.add_car(Team::Orange, CarBodyConfig::DOMINUS);
-
-        // Drive car 0 straight over a flat midfield boost pad.
-        let pad_idx = (0..arena.num_boost_pads())
-            .find(|&i| {
-                let p = arena.get_boost_pad_config(i).pos;
-                p.x.abs() < 2000.0 && p.y.abs() < 2000.0
-            })
-            .expect("Soccar has midfield boost pads");
-        let pad_pos = arena.get_boost_pad_config(pad_idx).pos;
-        arena.place_car(
-            c0,
-            CarCore::grounded(
-                PhysState {
-                    pos: Vec3A::new(pad_pos.x - 160.0, pad_pos.y, 17.01),
-                    rot_mat: Mat3A::IDENTITY,
-                    vel: Vec3A::new(1100.0, 0.0, 0.0),
-                    ang_vel: Vec3A::ZERO,
-                },
-                20.0,
-            ),
-        );
-        // Drive car 1 toward a tilted wall/floor contact and ball near center.
-        arena.place_car(
-            c1,
-            CarCore::grounded(
-                PhysState {
-                    pos: Vec3A::new(-220.0, 0.0, 22.0),
-                    rot_mat: Mat3A::from_rotation_y(0.18),
-                    vel: Vec3A::new(1400.0, 20.0, -80.0),
-                    ang_vel: Vec3A::new(0.2, 0.4, -0.1),
-                },
-                60.0,
-            ),
-        );
-        arena.set_ball_state(BallState {
-            phys: PhysState {
-                pos: Vec3A::new(0.0, 0.0, 92.75),
-                rot_mat: Mat3A::IDENTITY,
-                vel: Vec3A::ZERO,
-                ang_vel: Vec3A::ZERO,
-            },
-            activation_state: ActivationState::Sleeping,
-            ..BallState::DEFAULT
-        });
-
-        let mut snap = ArenaSnapshot::default();
-        // Warm up snapshot once before overwriting to exercise in-place reuse.
-        arena.save_snapshot(&mut snap);
-
-        for t in 0..10 {
-            arena.set_car_controls(c0, CarControls::default().with_throttle(1.0));
-            arena.set_car_controls(
-                c1,
-                CarControls::default()
-                    .with_throttle(1.0)
-                    .with_boost(t < 6)
-                    .with_steer(0.1),
-            );
-            arena.step_tick();
-        }
-
-        arena.save_snapshot(&mut snap);
-        let mut cloned = arena.clone();
-
-        // Diverge heavily: collisions, pad cooldown edits, sample resets, jumps, flips.
-        for t in 0..20 {
-            arena.set_car_controls(
-                c0,
-                CarControls::default()
-                    .with_throttle(-1.0)
-                    .with_steer(-0.8)
-                    .with_jump(t == 2 || t == 7)
-                    .with_pitch(-1.0)
-                    .with_boost(true),
-            );
-            arena.set_car_controls(
-                c1,
-                CarControls::default()
-                    .with_throttle(1.0)
-                    .with_steer(0.9)
-                    .with_handbrake(true)
-                    .with_boost(true),
-            );
-            arena.step_tick();
-        }
-        arena.set_boost_pad_cooldown_fast(pad_idx, 3.5);
-        arena.reset_boost_pad_car_samples();
-        arena.wake_ball();
-        arena.step_tick();
-
-        arena.restore_snapshot(&snap);
-        assert_arenas_match_bit_exact(&arena, &cloned, 0);
-
-        for step in 1..=30 {
-            let ctrl0 = CarControls::default()
-                .with_throttle(1.0)
-                .with_steer(if step % 9 < 4 { 0.35 } else { -0.25 })
-                .with_boost(step % 3 == 0);
-            let ctrl1 = CarControls::default()
-                .with_throttle(1.0)
-                .with_steer(-0.2)
-                .with_jump(step == 18)
-                .with_boost(step < 15);
-            arena.set_car_controls(c0, ctrl0);
-            arena.set_car_controls(c1, ctrl1);
-            cloned.set_car_controls(c0, ctrl0);
-            cloned.set_car_controls(c1, ctrl1);
-            arena.step_tick();
-            cloned.step_tick();
-            assert_arenas_match_bit_exact(&arena, &cloned, step);
-        }
+    fn near(a: &Arena, b: &Arena, n: usize) {
+        assert!(a.get_ball_state().pos.distance(b.get_ball_state().pos) < 0.5);
+        assert!((0..n).all(|c| a.get_car_state(c).pos.distance(b.get_car_state(c).pos) < 0.5));
     }
 
     #[test]
     fn snapshot_restore_matches_clone_bit_exact() {
-        // Always test a 2-car + ball collision scenario in TheVoid (no external meshes needed).
-        let config = ArenaConfig::new(GameMode::TheVoid).with_rng_seed(7);
-        let mut arena = Arena::new_with_config(config);
-        let c0 = arena.add_car(Team::Blue, CarBodyConfig::OCTANE);
-        let c1 = arena.add_car(Team::Orange, CarBodyConfig::DOMINUS);
-
-        arena.place_car(
-            c0,
-            CarCore::aerial(PhysState {
-                pos: Vec3A::new(-180.0, 0.0, 500.0),
-                rot_mat: Mat3A::IDENTITY,
-                vel: Vec3A::new(1400.0, 50.0, 120.0),
-                ang_vel: Vec3A::new(0.4, -0.7, 0.9),
-            })
-            .with_boost(80.0),
+        let (id, rz, mut snap) = (
+            Mat3A::IDENTITY,
+            Mat3A::from_rotation_z(std::f32::consts::PI),
+            ArenaSnapshot::new(),
         );
-        arena.place_car(
-            c1,
-            CarCore::aerial(PhysState {
-                pos: Vec3A::new(180.0, 10.0, 500.0),
-                rot_mat: Mat3A::from_rotation_z(std::f32::consts::PI),
-                vel: Vec3A::new(-1300.0, -40.0, 100.0),
-                ang_vel: Vec3A::new(-0.3, 0.5, -0.6),
-            })
-            .with_boost(70.0),
-        );
-        arena.set_ball_state(BallState {
-            phys: PhysState {
-                pos: Vec3A::new(0.0, 0.0, 500.0),
-                rot_mat: Mat3A::IDENTITY,
-                vel: Vec3A::new(20.0, -10.0, 80.0),
-                ang_vel: Vec3A::new(1.1, -0.8, 1.5),
-            },
-            ..BallState::DEFAULT
-        });
-
-        for _ in 0..8 {
-            arena.set_car_controls(c0, CarControls::default().with_boost(true).with_pitch(0.3));
-            arena.set_car_controls(c1, CarControls::default().with_boost(true).with_yaw(-0.4));
-            arena.step_tick();
+        let mut a = ar! {false, 1, 7};
+        put! { &mut a, Team::Blue, true, 80., id, v!{-180.,0.,500.}, v!{1400.,50.,120.}, v!{0.4,-0.7,0.9} };
+        put! { &mut a, Team::Orange, false, 70., rz, v!{180.,10.,500.}, v!{-1300.,-40.,100.}, v!{-0.3,0.5,-0.6} };
+        sb! { &mut a, v!{0.,0.,500.}, v!{20.,-10.,80.}, v!{1.1,-0.8,1.5}, ActivationState::Active }
+        s2! { &mut a, 8, _t, u!{0.,0.,0.3,0.,0.,2}, u!{0.,0.,0.,-0.4,0.,2} }
+        let mut cl = a.clone();
+        a.save_snapshot(&mut snap);
+        s2! { &mut a, 15, t, u!{0.,0.,-1.,0.,0.6,u8::from(t==1)}, u!{0.,0.,0.,1.,0.,0} }
+        rest! { &mut a, &snap, &mut cl, |s| [u!{0.,0.,0.25,-0.15,0.5,2*u8::from(s%2==0)}, u!{0.,0.,-0.35,0.4,0.,2*u8::from(s%3!=0)}] }
+        if !meshes() {
+            return;
         }
-
-        let mut snap = ArenaSnapshot::new();
-        arena.save_snapshot(&mut snap);
-        let mut cloned = arena.clone();
-
-        // Divergent steps (including flip & car/ball collision).
-        for t in 0..15 {
-            arena.set_car_controls(
-                c0,
-                CarControls::default()
-                    .with_pitch(-1.0)
-                    .with_roll(0.6)
-                    .with_jump(t == 1),
-            );
-            arena.set_car_controls(c1, CarControls::default().with_boost(false).with_yaw(1.0));
-            arena.step_tick();
-        }
-
-        arena.restore_snapshot(&snap);
-        assert_arenas_match_bit_exact(&arena, &cloned, 0);
-
-        for step in 1..=30 {
-            let ctrl0 = CarControls::default()
-                .with_boost(step % 2 == 0)
-                .with_pitch(0.25)
-                .with_yaw(-0.15)
-                .with_roll(0.5);
-            let ctrl1 = CarControls::default()
-                .with_boost(step % 3 != 0)
-                .with_pitch(-0.35)
-                .with_yaw(0.4);
-            arena.set_car_controls(c0, ctrl0);
-            arena.set_car_controls(c1, ctrl1);
-            cloned.set_car_controls(c0, ctrl0);
-            cloned.set_car_controls(c1, ctrl1);
-            arena.step_tick();
-            cloned.step_tick();
-            assert_arenas_match_bit_exact(&arena, &cloned, step);
-        }
-
-        // Also verify full Soccar (single-cell Light + multi-cell Balanced) when meshes exist.
-        if try_init_soccar_meshes() {
-            verify_soccar_snapshot_mode(ArenaMemWeightMode::Light);
-            verify_soccar_snapshot_mode(ArenaMemWeightMode::Balanced);
+        for mw in [0, 1] {
+            let mut x = ar! {true, mw, 42};
+            let pi = (0..x.num_boost_pads())
+                .find(|&i| {
+                    let p = x.get_boost_pad_config(i).pos;
+                    p.x.abs() < 2000. && p.y.abs() < 2000.
+                })
+                .expect("pad");
+            let pp = x.get_boost_pad_config(pi).pos;
+            put! { &mut x, Team::Blue, true, -20., id, v!{pp.x-160.,pp.y,17.01}, v!{1100.,0.,0.}, Vec3A::ZERO };
+            put! { &mut x, Team::Orange, false, -60., Mat3A::from_rotation_y(0.18), v!{-220.,0.,22.}, v!{1400.,20.,-80.}, v!{0.2,0.4,-0.1} };
+            sb! { &mut x, v!{0.,0.,92.75}, Vec3A::ZERO, Vec3A::ZERO, ActivationState::Sleeping }
+            let mut warm = ArenaSnapshot::default();
+            x.save_snapshot(&mut warm);
+            s2! { &mut x, 10, t, u!{1.,0.,0.,0.,0.,0}, u!{1.,0.1,0.,0.,0.,2*u8::from(t<6)} }
+            x.save_snapshot(&mut snap);
+            let mut cl2 = x.clone();
+            s2! { &mut x, 20, t, u!{-1.,-0.8,-1.,0.,0.,2+u8::from(t==2||t==7)}, u!{1.,0.9,0.,0.,0.,6} }
+            x.set_boost_pad_cooldown_fast(pi, 3.5);
+            x.reset_boost_pad_car_samples();
+            x.wake_ball();
+            x.step_tick();
+            rest! { &mut x, &snap, &mut cl2, |s| [u!{1.,if s%9<4{0.35}else{-0.25},0.,0.,0.,2*u8::from(s%3==0)}, u!{1.,-0.2,0.,0.,0.,u8::from(s==18)+2*u8::from(s<15)}] }
         }
     }
 
     #[test]
     fn step_tick_probe_tracks_step_tick_closely() {
-        let mut arena_ref =
-            Arena::new_with_config(ArenaConfig::new(GameMode::TheVoid).with_rng_seed(1));
-        let c0 = arena_ref.add_car(Team::Blue, CarBodyConfig::OCTANE);
-        let c1 = arena_ref.add_car(Team::Orange, CarBodyConfig::DOMINUS);
-        arena_ref.place_car(
-            c0,
-            CarCore::aerial(PhysState {
-                pos: Vec3A::new(0.0, -400.0, 500.0),
-                rot_mat: Mat3A::IDENTITY,
-                vel: Vec3A::new(600.0, 200.0, 100.0),
-                ang_vel: Vec3A::new(0.5, -1.0, 0.8),
-            })
-            .with_boost(100.0),
-        );
-        arena_ref.place_car(
-            c1,
-            CarCore::aerial(PhysState {
-                pos: Vec3A::new(300.0, 400.0, 600.0),
-                rot_mat: Mat3A::from_rotation_z(0.6),
-                vel: Vec3A::new(-400.0, 500.0, -100.0),
-                ang_vel: Vec3A::new(-0.4, 0.9, -0.5),
-            })
-            .with_boost(50.0),
-        );
-        arena_ref.set_ball_state(BallState {
-            phys: PhysState {
-                pos: Vec3A::new(0.0, 0.0, 400.0),
-                rot_mat: Mat3A::IDENTITY,
-                vel: Vec3A::new(800.0, -600.0, 300.0),
-                ang_vel: Vec3A::new(2.0, 1.5, -1.0),
-            },
-            ..BallState::DEFAULT
-        });
-
-        let mut arena_probe = arena_ref.clone();
-        for tick in 0..15 {
-            let ctrl0 = CarControls::default()
-                .with_throttle(1.0)
-                .with_boost(true)
-                .with_pitch(0.4)
-                .with_yaw(-0.3)
-                .with_roll(0.2);
-            let ctrl1 = CarControls::default()
-                .with_throttle(0.75)
-                .with_boost(tick < 8)
-                .with_pitch(-0.5)
-                .with_yaw(0.25);
-            arena_ref.set_car_controls(c0, ctrl0);
-            arena_ref.set_car_controls(c1, ctrl1);
-            arena_probe.set_car_controls(c0, ctrl0);
-            arena_probe.set_car_controls(c1, ctrl1);
-            arena_ref.step_tick();
-            arena_probe.step_tick_probe();
-        }
-
-        let ball_err = arena_probe
-            .get_ball_state()
-            .pos
-            .distance(arena_ref.get_ball_state().pos);
-        assert!(
-            ball_err < 0.5,
-            "TheVoid ball probe drift {ball_err} >= 0.5 uu"
-        );
-        for c in [c0, c1] {
-            let car_err = arena_probe
-                .get_car_state(c)
-                .pos
-                .distance(arena_ref.get_car_state(c).pos);
-            assert!(
-                car_err < 0.5,
-                "TheVoid car {c} probe drift {car_err} >= 0.5 uu"
-            );
-        }
-
-        if try_init_soccar_meshes() {
-            let mut s_ref =
-                Arena::new_with_config(ArenaConfig::new(GameMode::Soccar).with_rng_seed(9));
-            let sc0 = s_ref.add_car(Team::Blue, CarBodyConfig::OCTANE);
-            s_ref.place_car(
-                sc0,
-                CarCore::grounded(
-                    PhysState {
-                        pos: Vec3A::new(0.0, -1500.0, 17.01),
-                        rot_mat: Mat3A::IDENTITY,
-                        vel: Vec3A::new(900.0, 0.0, 0.0),
-                        ang_vel: Vec3A::ZERO,
-                    },
-                    80.0,
-                ),
-            );
-            s_ref.refresh_car_contacts(sc0);
-            s_ref.set_ball_state(BallState {
-                phys: PhysState {
-                    pos: Vec3A::new(-500.0, 500.0, 112.0),
-                    rot_mat: Mat3A::IDENTITY,
-                    vel: Vec3A::new(400.0, -300.0, -400.0),
-                    ang_vel: Vec3A::new(1.2, -0.8, 2.0),
-                },
-                ..BallState::DEFAULT
-            });
-
-            let mut s_probe = s_ref.clone();
-            for _ in 0..15 {
-                let ctrl = CarControls::default()
-                    .with_throttle(1.0)
-                    .with_steer(0.2)
-                    .with_boost(true);
-                s_ref.set_car_controls(sc0, ctrl);
-                s_probe.set_car_controls(sc0, ctrl);
-                s_ref.step_tick();
-                s_probe.step_tick_probe();
+        let (id, mut r) = (Mat3A::IDENTITY, ar! {false, 1, 1});
+        put! { &mut r, Team::Blue, true, 100., id, v!{0.,-400.,500.}, v!{600.,200.,100.}, v!{0.5,-1.,0.8} };
+        put! { &mut r, Team::Orange, false, 50., Mat3A::from_rotation_z(0.6), v!{300.,400.,600.}, v!{-400.,500.,-100.}, v!{-0.4,0.9,-0.5} };
+        sb! { &mut r, v!{0.,0.,400.}, v!{800.,-600.,300.}, v!{2.,1.5,-1.}, ActivationState::Active }
+        let mut p = r.clone();
+        for t in 0..15 {
+            for a in [&mut r, &mut p] {
+                a.set_car_controls(0, u! {1.,0.,0.4,-0.3,0.2,2});
+                a.set_car_controls(1, u! {0.75,0.,-0.5,0.25,0.,2*u8::from(t<8)});
             }
-
-            let ball_err = s_probe
-                .get_ball_state()
-                .pos
-                .distance(s_ref.get_ball_state().pos);
-            let car_err = s_probe
-                .get_car_state(sc0)
-                .pos
-                .distance(s_ref.get_car_state(sc0).pos);
-            assert!(
-                ball_err < 0.5,
-                "Soccar ball probe drift {ball_err} >= 0.5 uu"
-            );
-            assert!(car_err < 0.5, "Soccar car probe drift {car_err} >= 0.5 uu");
+            r.step_tick();
+            p.step_tick_probe();
         }
+        near(&p, &r, 2);
+        if !meshes() {
+            return;
+        }
+        let mut sr = ar! {true, 1, 9};
+        let sc0 = put! { &mut sr, Team::Blue, true, -80., id, v!{0.,-1500.,17.01}, v!{900.,0.,0.}, Vec3A::ZERO };
+        sr.refresh_car_contacts(sc0);
+        sb! { &mut sr, v!{-500.,500.,112.}, v!{400.,-300.,-400.}, v!{1.2,-0.8,2.}, ActivationState::Active }
+        let (mut sp, cu) = (sr.clone(), u! {1.,0.2,0.,0.,0.,2});
+        for _ in 0..15 {
+            sr.set_car_controls(sc0, cu);
+            sp.set_car_controls(sc0, cu);
+            sr.step_tick();
+            sp.step_tick_probe();
+        }
+        near(&sp, &sr, 1);
     }
 
     #[test]
     fn step_ball_only_fast_matches_step_tick_bit_exact() {
-        let mode = if try_init_soccar_meshes() {
-            GameMode::Soccar
-        } else {
-            GameMode::TheVoid
-        };
-        let mut fast = Arena::new(mode);
-        let mut exact = Arena::new(mode);
-
-        let starts = [
-            BallState {
-                phys: PhysState {
-                    pos: Vec3A::new(120.0, -340.0, 140.0),
-                    rot_mat: Mat3A::IDENTITY,
-                    vel: Vec3A::new(650.0, -420.0, -300.0),
-                    ang_vel: Vec3A::new(1.5, -2.0, 0.7),
-                },
-                ..BallState::DEFAULT
-            },
-            BallState {
-                phys: PhysState {
-                    pos: Vec3A::new(0.0, -0.0, 92.75),
-                    rot_mat: Mat3A::IDENTITY,
-                    vel: Vec3A::splat(-0.0),
-                    ang_vel: Vec3A::splat(-0.0),
-                },
-                activation_state: ActivationState::Sleeping,
-                ..BallState::DEFAULT
-            },
-        ];
-
-        let mut out = Vec::new();
-        for (case_idx, start) in starts.into_iter().enumerate() {
+        let mode = [GameMode::TheVoid, GameMode::Soccar][usize::from(meshes())];
+        let (mut fast, mut exact, mut out) = (Arena::new(mode), Arena::new(mode), Vec::new());
+        for start in [
+            bs! {v!{120.,-340.,140.}, v!{650.,-420.,-300.}, v!{1.5,-2.,0.7}, ActivationState::Active},
+            bs! {v!{0.,-0.,92.75}, Vec3A::splat(-0.), Vec3A::splat(-0.), ActivationState::Sleeping},
+        ] {
             fast.step_ball_only_fast(start, 25, &mut out);
             exact.clear_persistent_manifolds();
             exact.set_ball_state(start);
             assert_eq!(out.len(), 25);
-            for (step, got) in out.iter().enumerate() {
+            for got in &out {
                 exact.step_tick();
-                assert_ball_bits_eq(
-                    got,
-                    exact.get_ball_state(),
-                    &format!("case{case_idx}@step{step}"),
-                );
+                eqb! { got, exact.get_ball_state() }
             }
             assert_eq!(fast.tick_count(), exact.tick_count());
         }
@@ -824,12 +339,9 @@ mod tests {
     #[test]
     #[should_panic(expected = "car count mismatch")]
     fn snapshot_restore_panics_on_car_count_mismatch() {
-        let mut a = Arena::new(GameMode::TheVoid);
+        let (mut a, mut b, mut snap) = (ar! {false, 1, 0}, ar! {false, 1, 0}, ArenaSnapshot::new());
         a.add_car(Team::Blue, CarBodyConfig::OCTANE);
-        let mut snap = ArenaSnapshot::new();
         a.save_snapshot(&mut snap);
-
-        let mut b = Arena::new(GameMode::TheVoid);
         b.add_car(Team::Blue, CarBodyConfig::OCTANE);
         b.add_car(Team::Orange, CarBodyConfig::OCTANE);
         b.restore_snapshot(&snap);

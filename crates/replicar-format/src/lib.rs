@@ -5,6 +5,22 @@
 //! replay parser nor RocketSim, so reading a file needs neither. The words used here are defined in
 //! docs/glossary.md.
 
+macro_rules! pub_structs {
+    ($($(#[$m:meta])* pub struct $name:ident { $($(#[$fm:meta])* $f:ident : $t:ty),* $(,)? })*) => {$(
+        $(#[$m])*
+        pub struct $name { $($(#[$fm])* pub $f: $t,)* }
+    )*};
+}
+
+macro_rules! mk {
+    (def $t:ident => $($k:ident $(: $v:expr)?),* $(,)?) => {
+        $t { $($k $(: $v)?,)* ..Default::default() }
+    };
+    ($($t:ident)::+ => $($k:ident $(: $v:expr)?),* $(,)?) => {
+        $($t)::+ { $($k $(: $v)?),* }
+    };
+}
+
 mod columns;
 mod game;
 pub mod header;

@@ -270,18 +270,6 @@ impl BoostPadGrid {
         self.max_cooldown[self.geometry.pads()[pad_idx].class_index()]
     }
 
-    /// Apply runtime cooldown and amount mutators to this arena only.
-    pub fn set_mutators(&mut self, mutators: &MutatorConfig) {
-        self.max_cooldown = [
-            mutators.boost_pad_cooldown_small,
-            mutators.boost_pad_cooldown_big,
-        ];
-        self.boost_amount = [
-            mutators.boost_pad_amount_small,
-            mutators.boost_pad_amount_big,
-        ];
-    }
-
     pub fn reset(&mut self) {
         self.gave_boost_tick_counts.fill(NO_PICKUP_TICK);
         for members in &mut self.touching_car_idxs {

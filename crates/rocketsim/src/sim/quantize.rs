@@ -95,7 +95,7 @@ fn floor_vec3a_sse2_bounded(v: Vec3A) -> Vec3A {
 /// on the fast path.
 #[inline]
 #[must_use]
-fn floor_vec3a(v: Vec3A) -> Vec3A {
+pub fn floor_vec3a(v: Vec3A) -> Vec3A {
     #[cfg(all(target_arch = "x86_64", target_feature = "sse4.1"))]
     {
         use std::arch::x86_64::_mm_floor_ps;
@@ -196,7 +196,7 @@ fn pack_quat_components(doubled: Vec3A) -> Vec3A {
 }
 
 #[inline]
-fn quantize_quat(q_in: Quat) -> Quat {
+pub fn quantize_quat(q_in: Quat) -> Quat {
     let q = normalize_quat(q_in, 1e-8);
 
     let q = Vec4::from(q);
@@ -241,14 +241,20 @@ fn quantize_quat(q_in: Quat) -> Quat {
 
 /// Snap a position in Unreal units to the tick-start grid.
 #[inline]
-pub(super) fn position_uu(pos: Vec3A) -> Vec3A {
+pub fn position_uu(pos: Vec3A) -> Vec3A {
     quantize_vec_ue3(pos, quantize::POS_SCALE, VecQuantizeMode::Position)
 }
 
 /// Snap a velocity in Unreal units to the tick-start grid.
 #[inline]
-pub(super) fn velocity_uu(vel: Vec3A) -> Vec3A {
+pub fn velocity_uu(vel: Vec3A) -> Vec3A {
     quantize_vec_ue3(vel, quantize::VEL_SCALE, VecQuantizeMode::Velocity)
+}
+
+/// Snap a vector with velocity-style tie-breaking at a caller-supplied scale.
+#[inline]
+pub fn quantize_vel_ue3(vel: Vec3A, scale: f32) -> Vec3A {
+    quantize_vec_ue3(vel, scale, VecQuantizeMode::Velocity)
 }
 
 /// Quantize position, orientation, linear velocity, and angular velocity.
@@ -305,7 +311,7 @@ pub(super) fn reproject_car_velocities(body: &mut RigidBody) {
 }
 
 #[inline]
-pub(super) fn limit_length(vel: Vec3A, max: f32) -> Vec3A {
+pub fn limit_length(vel: Vec3A, max: f32) -> Vec3A {
     let len_sq = vel.length_squared();
     if max * max < len_sq {
         (vel * (1.0 / len_sq.sqrt())) * max

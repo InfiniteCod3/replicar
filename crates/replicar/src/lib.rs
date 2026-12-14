@@ -19,15 +19,18 @@ mod fast_air;
 mod fast_mesh;
 mod fast_pads;
 mod fast_plane;
+mod fast_roll;
 pub mod hitbox;
 mod holds;
 pub mod infer;
 mod meshes;
 mod network_columns;
+mod opt;
 mod refine;
 mod resets;
 mod resimulate;
 pub mod restore;
+mod scene_arena;
 mod scene_traj;
 pub mod simulate;
 #[cfg(test)]

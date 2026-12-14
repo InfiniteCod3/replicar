@@ -1,16 +1,22 @@
-//! What the replay reports at the end of an interval: demolitions and flip resets, applied to the simulation.
+//! Observed demolitions and flip resets applied at the end of an interval.
 
 use rocketsim::CarState;
 
+use super::updates::set_demo;
 use super::{HoldSource, Simulator};
-use crate::decode::{DemolitionReport, NetworkCar, NetworkEvent, NetworkFrame};
+use crate::decode::{ActorId, CarLife, DemolitionReport, NetworkCar, NetworkEvent, NetworkFrame};
+
+fn active_victim<'a>(
+    cars: &[&'a NetworkCar],
+    actor: ActorId,
+    created: replicar_format::FrameIndex,
+) -> Option<&'a NetworkCar> {
+    cars.iter()
+        .copied()
+        .find(|c| c.life.actor == actor && c.life.created == created && c.player.is_some())
+}
 
 impl Simulator<'_, '_> {
-    /// Observed demolitions, after the interval (so that the bump of the demolition is still simulated). A
-    /// repeated report is skipped, as is a victim that is gone from the frame or is not its player's current
-    /// car. A goal explosion demolishes only a wreck (a car whose player link is inactive, or sleeping) and
-    /// holds it until the player's next car life or a live update; another demolition holds the car
-    /// demolished for 3 s (360 ticks), longer when its car is a wreck.
     pub(super) fn apply_demolitions(
         &mut self,
         frame: &NetworkFrame,
@@ -18,139 +24,69 @@ impl Simulator<'_, '_> {
         replay_tick: u64,
     ) {
         for event in &frame.events {
-            let NetworkEvent::Demolition {
-                report,
-                victim_car: Some(victim),
-                repeat,
-                ..
-            } = event
-            else {
-                continue;
-            };
-            let goal_explosion = *report == DemolitionReport::GoalExplosion;
-            if (!goal_explosion && *repeat) || !frame.cars.iter().any(|c| c.life.actor == *victim) {
-                continue;
-            }
-            let Some(&(player, created)) = self.players.by_actor.get(victim) else {
-                continue;
-            };
-            let Some(victim_car) = frame_cars.iter().find(|c| {
-                c.life.actor == *victim && c.life.created == created && c.player.is_some()
-            }) else {
-                continue;
-            };
-            let sleeping = victim_car.body.sleeping.as_ref().is_some_and(|s| s.value);
-            if goal_explosion && victim_car.player_link_active && !sleeping {
-                continue;
-            }
-            // A demolition of a car still held on its spawn pose is an ordinary demolition.
-            if self.holds.spawning.remove(&player).is_some() {
-                self.cars
-                    .entry(victim_car.life)
-                    .or_default()
-                    .spawn_demolished = true;
-            }
+            let_or!(NetworkEvent::Demolition { report, victim_car: Some(victim), repeat, .. } = event => continue);
+            let goal_exp = *report == DemolitionReport::GoalExplosion;
+            skip_if!((!goal_exp && *repeat) || !frame.cars.iter().any(|c| c.life.actor == *victim));
+            let_or!(Some(&(player, created)) = self.players.by_actor.get(victim) => continue);
+            let_or!(Some(vcar) = active_victim(frame_cars, *victim, created) => continue);
+            let sleeping = vcar.body.sleeping.as_ref().is_some_and(|s| s.value);
+            skip_if!(goal_exp && vcar.player_link_active && !sleeping);
+            when!(self.holds.spawning.remove(&player).is_some() => self.track(vcar.life).spawn_demolished = true);
             let slot = player.get();
-            if !self.arena.get_car_state(slot).is_demoed || goal_explosion {
-                self.arena.edit_car_state(slot, |state| {
-                    state.is_demoed = true;
-                    state.demo_respawn_timer = 3.0;
-                });
-                self.arena.refresh_car_sticky_gate(slot);
-            }
-            if goal_explosion {
-                // Counted once per hold (the replay re-sends the report); a hold begun by a sleeping update
-                // becomes observed.
-                let new_hold = !self
+            when!(!self.st(slot).is_demoed || goal_exp => { self.arena.edit_car_state(slot, |s| set_demo(s, true)); self.arena.refresh_car_sticky_gate(slot); });
+            if goal_exp {
+                let held = self
                     .holds
                     .wrecks
-                    .get(&player)
-                    .is_some_and(|&(life, source)| {
-                        life == victim_car.life && source == HoldSource::Observed
-                    });
-                self.holds
-                    .wrecks
-                    .insert(player, (victim_car.life, HoldSource::Observed));
-                if new_hold {
-                    self.diagnostics.goal_explosion_demolitions += 1;
-                }
+                    .insert(player, (vcar.life, HoldSource::Observed))
+                    .is_some_and(|(l, s)| l == vcar.life && s == HoldSource::Observed);
+                when!(!held => self.diag.goal_explosion_demolitions += 1);
             } else {
                 self.holds
                     .demolished_until
                     .insert(player, replay_tick + 360);
-                // A demolished car whose body is a wreck stays out of the simulation until the player's next
-                // car life or a live update, not just 3 s.
-                if (!victim_car.player_link_active || sleeping)
+                if (!vcar.player_link_active || sleeping)
                     && !self
                         .holds
                         .wrecks
                         .get(&player)
-                        .is_some_and(|&(life, _)| life == victim_car.life)
+                        .is_some_and(|&(l, _)| l == vcar.life)
                 {
                     self.holds
                         .wrecks
-                        .insert(player, (victim_car.life, HoldSource::Observed));
-                    self.diagnostics.wrecks_after_demolition += 1;
+                        .insert(player, (vcar.life, HoldSource::Observed));
+                    self.diag.wrecks_after_demolition += 1;
                 }
             }
         }
     }
 
-    /// Observed flip resets: when the simulation has not reset the car's flip itself, do what RocketSim does on
-    /// the tick a wheel touches something. The controls survive the state change.
     pub(super) fn apply_flip_resets(&mut self, frame: &NetworkFrame, frame_cars: &[&NetworkCar]) {
         for event in &frame.events {
-            let NetworkEvent::FlipReset { car, .. } = event else {
-                continue;
-            };
-            let Some(&(player, created)) = self.players.by_actor.get(car) else {
-                continue;
-            };
-            if !frame_cars
-                .iter()
-                .any(|c| c.life.actor == *car && c.life.created == created && c.player.is_some())
-            {
-                continue;
-            }
-            self.diagnostics.flip_resets_observed += 1;
-            let slot = player.get();
-            let state = self.arena.get_car_state(slot);
-            if state.is_demoed
-                || !(state.has_jumped
-                    || state.has_double_jumped
-                    || state.has_flipped
-                    || state.is_flipping)
-            {
-                continue;
-            }
-            self.arena.edit_car_state(slot, reset_flip);
-            self.diagnostics.flip_resets_applied += 1;
-            // A reset refreshes the car as touching the ground does: the action counters it has now are its new
-            // baseline, so the counter rule does not set the flags it just cleared again.
-            if let Some(track) = self.cars.get_mut(&crate::decode::CarLife {
-                actor: *car,
-                created,
-            }) {
-                track.ground_counters = track.last_counters;
-            }
+            let_or!(NetworkEvent::FlipReset { car, .. } = event => continue);
+            let_or!(Some(&(player, created)) = self.players.by_actor.get(car) => continue);
+            skip_if!(active_victim(frame_cars, *car, created).is_none());
+            self.diag.flip_resets_observed += 1;
+            let s = self.st(player.get());
+            skip_if!(
+                s.is_demoed
+                    || !(s.has_jumped || s.has_double_jumped || s.has_flipped || s.is_flipping)
+            );
+            self.arena.edit_car_state(player.get(), reset_flip);
+            self.diag.flip_resets_applied += 1;
+            if_let!(Some(track) = self.cars.get_mut(&CarLife { actor: *car, created }) => track.ground_counters = track.last_counters);
         }
     }
 }
 
-/// What RocketSim does to a car's flags on the tick a wheel touches something (an observed or inferred flip reset).
+/// Clears jump/flip flags as wheel contact does. Starts post-flip clock at `TICK_TIME` if mid-flip.
 pub(super) fn reset_flip(state: &mut CarState) {
-    state.has_jumped = false;
-    state.has_double_jumped = false;
-    state.has_flipped = false;
-    // RocketSim's `flip_time` is the time since the flip activity last changed and keeps the pitch locked below
-    // 0.3 s once the flip clock has started: touching restarts it only for a car still flipping (as landing
-    // does). In RocketSim 0.4.0, seeding `flip_time = 0.0` with `!is_flipping && !has_flipped` would leave
-    // `flip_clock_started = false`, so start the post-flip clock at `TICK_TIME` as landing mid-flip does.
-    if state.is_flipping {
-        state.flip_time = rocketsim::consts::TICK_TIME;
-    }
-    state.is_flipping = false;
-    state.is_jumping = false;
-    state.air_time = 0.0;
-    state.air_time_since_jump = 0.0;
+    (state.has_jumped, state.has_double_jumped, state.has_flipped) = (false, false, false);
+    when!(state.is_flipping => state.flip_time = rocketsim::consts::TICK_TIME);
+    (
+        state.is_flipping,
+        state.is_jumping,
+        state.air_time,
+        state.air_time_since_jump,
+    ) = (false, false, 0.0, 0.0);
 }

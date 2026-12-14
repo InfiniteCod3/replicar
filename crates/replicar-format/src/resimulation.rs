@@ -5,431 +5,180 @@
 //! outside play segments too): each entry carries its frame and is stored in the row of the first written
 //! frame at or after it, or in the last row. The entries are three lists of records per row.
 
-use std::sync::Arc;
-
+use crate::columns::{
+    Columns, child_arr, child_bool, child_f32, child_i64, child_u8, child_u32, child_u64,
+    child_utf8, list_array, struct_array,
+};
+use crate::read::{ReadError, col};
 use arrow_array::{
-    Array, ArrayRef, BooleanArray, Float32Array, Int64Array, ListArray, RecordBatch, StringArray,
+    Array, BooleanArray, Float32Array, Int64Array, ListArray, RecordBatch, StringArray,
     StructArray, UInt8Array, UInt32Array, UInt64Array,
 };
-use arrow_buffer::OffsetBuffer;
-use arrow_schema::{DataType, Field, Fields};
 
-use crate::columns::{Columns, child_bool, child_f32, child_u8, child_u64};
-use crate::read::ReadError;
+pub_structs! {
+    /// The update ticks of a frame: how many ticks before the frame the ball's update and the frame's median car
+    /// update are.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct FrameTicks { frame: u32, ball: Option<u32>, car_median: Option<u32> }
 
-/// The update ticks of a frame: how many ticks before the frame the ball's update and the frame's median car
-/// update are.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct FrameTicks {
-    pub frame: u32,
-    pub ball: Option<u32>,
-    pub car_median: Option<u32>,
-}
+    /// The update ticks of one car's update.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct CarTicks {
+        frame: u32,
+        /// The car life: actor id and creation frame.
+        actor: i32, created: u32, ticks: u32,
+    }
 
-/// The update ticks of one car's update.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct CarTicks {
-    pub frame: u32,
-    /// The car life: actor id and creation frame.
-    pub actor: i32,
-    pub created: u32,
-    pub ticks: u32,
-}
+    /// One tick of a schedule: from `tick` on, these controls (`None`: unchanged).
+    #[derive(Debug, Clone, Copy, PartialEq, Default)]
+    pub struct ScheduleEntry {
+        tick: u64, throttle: Option<f32>, steer: Option<f32>, pitch: Option<f32>, yaw: Option<f32>,
+        roll: Option<f32>, jump: Option<bool>, boost: Option<bool>, handbrake: Option<bool>,
+    }
 
-/// One tick of a schedule: from `tick` on, these controls (`None`: unchanged).
-#[derive(Debug, Clone, Copy, PartialEq, Default)]
-pub struct ScheduleEntry {
-    pub tick: u64,
-    pub throttle: Option<f32>,
-    pub steer: Option<f32>,
-    pub pitch: Option<f32>,
-    pub yaw: Option<f32>,
-    pub roll: Option<f32>,
-    pub jump: Option<bool>,
-    pub boost: Option<bool>,
-    pub handbrake: Option<bool>,
-}
+    /// A planned dodge.
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    pub struct Dodge {
+        activation_frame: u32, start_offset: u64, duration: u64, pitch: f32, yaw: f32, cancel: f32,
+        /// The first update after the activation and its ticks before its frame.
+        first_update: Option<(u32, u64)>,
+    }
 
-/// A planned dodge.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct Dodge {
-    pub activation_frame: u32,
-    pub start_offset: u64,
-    pub duration: u64,
-    pub pitch: f32,
-    pub yaw: f32,
-    pub cancel: f32,
-    /// The first update after the activation and its ticks before its frame.
-    pub first_update: Option<(u32, u64)>,
-}
+    /// One answer of the inference: the question about a car life, how many times it was asked about that car
+    /// life before, and the answer's values. Which fields a question uses is up to the converter.
+    #[derive(Debug, Clone, PartialEq, Default)]
+    pub struct Choice {
+        frame: u32, actor: i32, created: u32, question: String, ordinal: u32,
+        /// The same answer to the next `repeat` askings too (a value kept for a car life, such as its control
+        /// shift, is asked at every update).
+        repeat: u32,
+        values: [Option<f32>; 3], integer: Option<i64>, player: Option<u8>,
+        end_tick: Option<u64>, entries: Vec<ScheduleEntry>, dodge: Option<Dodge>,
+    }
 
-/// One answer of the inference: the question about a car life, how many times it was asked about that car
-/// life before, and the answer's values. Which fields a question uses is up to the converter.
-#[derive(Debug, Clone, PartialEq, Default)]
-pub struct Choice {
-    pub frame: u32,
-    pub actor: i32,
-    pub created: u32,
-    pub question: String,
-    pub ordinal: u32,
-    /// The same answer to the next `repeat` askings too (a value kept for a car life, such as its control
-    /// shift, is asked at every update).
-    pub repeat: u32,
-    pub values: [Option<f32>; 3],
-    pub integer: Option<i64>,
-    pub player: Option<u8>,
-    pub end_tick: Option<u64>,
-    pub entries: Vec<ScheduleEntry>,
-    pub dodge: Option<Dodge>,
-}
-
-/// The whole group.
-#[derive(Debug, Clone, PartialEq, Default)]
-pub struct Resimulation {
-    pub ticks: Vec<FrameTicks>,
-    pub car_ticks: Vec<CarTicks>,
-    pub choices: Vec<Choice>,
+    /// The whole group.
+    #[derive(Debug, Clone, PartialEq, Default)]
+    pub struct Resimulation { ticks: Vec<FrameTicks>, car_ticks: Vec<CarTicks>, choices: Vec<Choice> }
 }
 
 const GROUP: &str = "resimulation";
 
-/// The row each frame's entries go to: the first row at or after the frame, else the last.
-fn row_of(rows: &[u32], frame: u32) -> usize {
-    rows.partition_point(|&r| r < frame).min(rows.len() - 1)
-}
-
-/// Lengths per row of entries placed by their frames (`frames` in order of the entries, which must be sorted).
-fn lengths(rows: &[u32], frames: impl Iterator<Item = u32>) -> Vec<usize> {
-    let mut lengths = vec![0; rows.len()];
-    if !rows.is_empty() {
-        for frame in frames {
-            lengths[row_of(rows, frame)] += 1;
-        }
-    }
-    lengths
-}
-
-fn u32s(name: &str, values: Vec<Option<u32>>) -> (Field, ArrayRef) {
-    (
-        Field::new(name, DataType::UInt32, true),
-        Arc::new(UInt32Array::from(values)),
-    )
-}
-
-fn i64s(name: &str, values: Vec<Option<i64>>) -> (Field, ArrayRef) {
-    (
-        Field::new(name, DataType::Int64, true),
-        Arc::new(Int64Array::from(values)),
-    )
-}
-
-/// A list column of records made of `children`, `lengths` per item.
-fn nested(name: &str, lengths: &[usize], children: Vec<(Field, ArrayRef)>) -> (Field, ArrayRef) {
-    let (fields, arrays): (Vec<Field>, Vec<ArrayRef>) = children.into_iter().unzip();
-    let fields = Fields::from(fields);
-    let item = Arc::new(Field::new("item", DataType::Struct(fields.clone()), false));
-    let list = ListArray::new(
-        item,
-        OffsetBuffer::from_lengths(lengths.iter().copied()),
-        Arc::new(StructArray::new(fields, arrays, None)),
-        None,
-    );
-    (
-        Field::new(name, list.data_type().clone(), true),
-        Arc::new(list),
-    )
-}
-
-fn dodge_children(dodges: &[Option<Dodge>]) -> Vec<(Field, ArrayRef)> {
-    let d = |f: fn(&Dodge) -> Option<f32>| dodges.iter().map(|d| d.as_ref().and_then(f)).collect();
-    vec![
-        u32s(
-            "activation_frame",
-            dodges
-                .iter()
-                .map(|d| d.map(|d| d.activation_frame))
-                .collect(),
-        ),
-        child_u64(
-            "start_offset",
-            dodges.iter().map(|d| d.map(|d| d.start_offset)).collect(),
-        ),
-        child_u64(
-            "duration",
-            dodges.iter().map(|d| d.map(|d| d.duration)).collect(),
-        ),
-        child_f32("pitch", d(|d| Some(d.pitch))),
-        child_f32("yaw", d(|d| Some(d.yaw))),
-        child_f32("cancel", d(|d| Some(d.cancel))),
-        u32s(
-            "first_update_frame",
-            dodges
-                .iter()
-                .map(|d| d.and_then(|d| d.first_update).map(|f| f.0))
-                .collect(),
-        ),
-        child_u64(
-            "first_update_ticks",
-            dodges
-                .iter()
-                .map(|d| d.and_then(|d| d.first_update).map(|f| f.1))
-                .collect(),
-        ),
-    ]
-}
-
-/// Writes the group's columns for the written rows' frames `rows` (ascending): the entries of frames after `after`
-/// and through `through` (each unbounded when `None`).
-pub(crate) fn columns(
-    columns: &mut Columns,
+fn prepare<T: Clone>(
+    s: &[T],
     rows: &[u32],
-    group: &Resimulation,
-    after: Option<u32>,
-    through: Option<u32>,
-) {
-    // The entries in frame order, so that each row's are contiguous; none without a row to hold them.
-    let mut group = group.clone();
-    let keep = |frame: u32| after.is_none_or(|a| frame > a) && through.is_none_or(|t| frame <= t);
-    group.ticks.retain(|t| keep(t.frame));
-    group.car_ticks.retain(|t| keep(t.frame));
-    group.choices.retain(|c| keep(c.frame));
+    a: Option<u32>,
+    z: Option<u32>,
+    f: fn(&T) -> u32,
+) -> (Vec<T>, Vec<usize>) {
     if rows.is_empty() {
-        group = Resimulation::default();
+        return (vec![], vec![]);
     }
-    group.ticks.sort_by_key(|t| t.frame);
-    group.car_ticks.sort_by_key(|t| t.frame);
-    group.choices.sort_by_key(|c| c.frame);
-    let ticks = &group.ticks;
-    columns.records(
-        "resim_update_ticks",
-        GROUP,
-        &lengths(rows, ticks.iter().map(|t| t.frame)),
-        vec![
-            u32s("frame", ticks.iter().map(|t| Some(t.frame)).collect()),
-            u32s("ball", ticks.iter().map(|t| t.ball).collect()),
-            u32s("car_median", ticks.iter().map(|t| t.car_median).collect()),
-        ],
-    );
-    let cars = &group.car_ticks;
-    columns.records(
-        "resim_car_update_ticks",
-        GROUP,
-        &lengths(rows, cars.iter().map(|t| t.frame)),
-        vec![
-            u32s("frame", cars.iter().map(|t| Some(t.frame)).collect()),
-            i64s(
-                "actor",
-                cars.iter().map(|t| Some(i64::from(t.actor))).collect(),
-            ),
-            u32s("created", cars.iter().map(|t| Some(t.created)).collect()),
-            u32s("ticks", cars.iter().map(|t| Some(t.ticks)).collect()),
-        ],
-    );
-    let choices = &group.choices;
-    let entries: Vec<&ScheduleEntry> = choices.iter().flat_map(|c| &c.entries).collect();
-    let entry_lengths: Vec<usize> = choices.iter().map(|c| c.entries.len()).collect();
-    let dodges: Vec<Option<Dodge>> = choices.iter().map(|c| c.dodge).collect();
-    let value = |k: usize| choices.iter().map(|c| c.values[k]).collect();
-    let mut children = vec![
-        u32s("frame", choices.iter().map(|c| Some(c.frame)).collect()),
-        i64s(
-            "actor",
-            choices.iter().map(|c| Some(i64::from(c.actor))).collect(),
-        ),
-        u32s("created", choices.iter().map(|c| Some(c.created)).collect()),
-        (
-            Field::new("question", DataType::Utf8, true),
-            Arc::new(StringArray::from(
-                choices
-                    .iter()
-                    .map(|c| Some(c.question.as_str()))
-                    .collect::<Vec<_>>(),
-            )) as ArrayRef,
-        ),
-        u32s("ordinal", choices.iter().map(|c| Some(c.ordinal)).collect()),
-        u32s("repeat", choices.iter().map(|c| Some(c.repeat)).collect()),
-        child_f32("value_0", value(0)),
-        child_f32("value_1", value(1)),
-        child_f32("value_2", value(2)),
-        i64s("integer", choices.iter().map(|c| c.integer).collect()),
-        child_u8("player", choices.iter().map(|c| c.player).collect()),
-        child_u64("end_tick", choices.iter().map(|c| c.end_tick).collect()),
-    ];
-    children.push(nested(
-        "entries",
-        &entry_lengths,
-        vec![
-            child_u64("tick", entries.iter().map(|e| Some(e.tick)).collect()),
-            child_f32("throttle", entries.iter().map(|e| e.throttle).collect()),
-            child_f32("steer", entries.iter().map(|e| e.steer).collect()),
-            child_f32("pitch", entries.iter().map(|e| e.pitch).collect()),
-            child_f32("yaw", entries.iter().map(|e| e.yaw).collect()),
-            child_f32("roll", entries.iter().map(|e| e.roll).collect()),
-            child_bool("jump", entries.iter().map(|e| e.jump).collect()),
-            child_bool("boost", entries.iter().map(|e| e.boost).collect()),
-            child_bool("handbrake", entries.iter().map(|e| e.handbrake).collect()),
-        ],
-    ));
-    let dodge_fields = dodge_children(&dodges);
-    let (fields, arrays): (Vec<Field>, Vec<ArrayRef>) = dodge_fields.into_iter().unzip();
-    let validity = dodges.iter().map(Option::is_some).collect::<Vec<_>>();
-    let dodge = StructArray::new(Fields::from(fields), arrays, Some(validity.into()));
-    children.push((
-        Field::new("dodge", dodge.data_type().clone(), true),
-        Arc::new(dodge),
-    ));
-    columns.records(
-        "resim_choices",
-        GROUP,
-        &lengths(rows, choices.iter().map(|c| c.frame)),
-        children,
-    );
+    let ok = |x: &&T| a.is_none_or(|a| f(x) > a) && z.is_none_or(|z| f(x) <= z);
+    let mut out: Vec<T> = s.iter().filter(ok).cloned().collect();
+    out.sort_by_key(f);
+    let mut lens = vec![0; rows.len()];
+    for x in &out {
+        lens[rows.partition_point(|&r| r < f(x)).min(rows.len() - 1)] += 1;
+    }
+    (out, lens)
 }
 
-/// The items of a list column of records, flattened over the rows.
-fn items(batch: &RecordBatch, name: &str) -> Result<StructArray, ReadError> {
-    let column = batch
-        .column_by_name(name)
-        .ok_or_else(|| ReadError::MissingColumn(name.to_owned()))?;
-    let list = column
-        .as_any()
-        .downcast_ref::<ListArray>()
-        .ok_or_else(|| ReadError::MissingColumn(name.to_owned()))?;
-    let values = list.values();
-    let start = list.value_offsets()[0] as usize;
-    let end = list.value_offsets()[list.len()] as usize;
-    let records = values
-        .as_any()
-        .downcast_ref::<StructArray>()
-        .ok_or_else(|| ReadError::MissingColumn(name.to_owned()))?;
-    Ok(records.slice(start, end - start))
+macro_rules! map_cols {
+    ($s:expr => $($b:ident($n:literal, |$it:pat_param| $e:expr)),* $(,)?) => {
+        vec![$($b($n, $s.iter().map(|$it| $e).collect())),*]
+    };
 }
 
-fn field<'a, T: 'static>(records: &'a StructArray, name: &str) -> Result<&'a T, ReadError> {
-    records
-        .column_by_name(name)
-        .and_then(|c| c.as_any().downcast_ref::<T>())
-        .ok_or_else(|| ReadError::MissingColumn(name.to_owned()))
+/// Writes the group's columns for the written rows' frames `rows` (ascending).
+pub(crate) fn columns(
+    c: &mut Columns,
+    rows: &[u32],
+    g: &Resimulation,
+    a: Option<u32>,
+    z: Option<u32>,
+) {
+    macro_rules! list_col {
+        ($src:expr, $col:literal, $f:expr => $($spec:tt)*) => {{
+            let (it, ln) = prepare($src, rows, a, z, $f);
+            c.records($col, GROUP, &ln, map_cols! { it => $($spec)* });
+        }};
+    }
+    list_col! { &g.ticks, "resim_update_ticks", |t| t.frame =>
+        child_u32("frame", |&t| Some(t.frame)), child_u32("ball", |&t| t.ball), child_u32("car_median", |&t| t.car_median)
+    }
+    list_col! { &g.car_ticks, "resim_car_update_ticks", |t| t.frame =>
+        child_u32("frame", |&t| Some(t.frame)), child_i64("actor", |&t| Some(i64::from(t.actor))), child_u32("created", |&t| Some(t.created)), child_u32("ticks", |&t| Some(t.ticks))
+    }
+    let (ch, ch_lens) = prepare(&g.choices, rows, a, z, |c| c.frame);
+    let es: Vec<_> = ch.iter().flat_map(|c| &c.entries).collect();
+    let e_lens: Vec<_> = ch.iter().map(|c| c.entries.len()).collect();
+    let mut cols = map_cols! { ch =>
+        child_u32("frame", |c| Some(c.frame)), child_i64("actor", |c| Some(i64::from(c.actor))), child_u32("created", |c| Some(c.created)),
+        child_utf8("question", |c| Some(c.question.as_str())), child_u32("ordinal", |c| Some(c.ordinal)), child_u32("repeat", |c| Some(c.repeat)),
+        child_f32("value_0", |c| c.values[0]), child_f32("value_1", |c| c.values[1]), child_f32("value_2", |c| c.values[2]),
+        child_i64("integer", |c| c.integer), child_u8("player", |c| c.player), child_u64("end_tick", |c| c.end_tick),
+    };
+    let ec = map_cols! { es =>
+        child_u64("tick", |e| Some(e.tick)), child_f32("throttle", |e| e.throttle), child_f32("steer", |e| e.steer),
+        child_f32("pitch", |e| e.pitch), child_f32("yaw", |e| e.yaw), child_f32("roll", |e| e.roll),
+        child_bool("jump", |e| e.jump), child_bool("boost", |e| e.boost), child_bool("handbrake", |e| e.handbrake),
+    };
+    let df = map_cols! { ch =>
+        child_u32("activation_frame", |c| c.dodge.map(|d| d.activation_frame)), child_u64("start_offset", |c| c.dodge.map(|d| d.start_offset)), child_u64("duration", |c| c.dodge.map(|d| d.duration)),
+        child_f32("pitch", |c| c.dodge.map(|d| d.pitch)), child_f32("yaw", |c| c.dodge.map(|d| d.yaw)), child_f32("cancel", |c| c.dodge.map(|d| d.cancel)),
+        child_u32("first_update_frame", |c| c.dodge.and_then(|d| d.first_update).map(|f| f.0)), child_u64("first_update_ticks", |c| c.dodge.and_then(|d| d.first_update).map(|f| f.1)),
+    };
+    let mask = ch.iter().map(|c| c.dodge.is_some()).collect();
+    cols.push(child_arr("entries", list_array(&e_lens, ec)));
+    cols.push(child_arr("dodge", struct_array(df, Some(mask))));
+    c.records("resim_choices", GROUP, &ch_lens, cols);
 }
 
-fn opt<A: Array, T>(array: &A, i: usize, value: impl Fn(&A, usize) -> T) -> Option<T> {
-    array.is_valid(i).then(|| value(array, i))
+fn items(b: &RecordBatch, n: &str) -> Result<StructArray, ReadError> {
+    let l = col::<ListArray>(b.column_by_name(n), n)?;
+    let o = l.value_offsets();
+    Ok(col::<StructArray>(Some(l.values()), n)?.slice(o[0] as usize, (o[l.len()] - o[0]) as usize))
+}
+
+macro_rules! fields {
+    ($rec:expr => $($var:ident $(as $col:literal)? : $ty:ty),* $(,)?) => {
+        $(let $var = col::<$ty>($rec.column_by_name(fields!(@n $var $(, $col)?)), fields!(@n $var $(, $col)?))?;)*
+    };
+    (@n $var:ident) => { stringify!($var) };
+    (@n $var:ident, $col:literal) => { $col };
+}
+
+macro_rules! opt {
+    ($a:expr, $i:expr) => {
+        $a.is_valid($i).then(|| $a.value($i))
+    };
 }
 
 /// The group from a file's columns `resim_update_ticks`, `resim_car_update_ticks` and `resim_choices`.
 pub fn read(batch: &RecordBatch) -> Result<Resimulation, ReadError> {
-    let ticks = items(batch, "resim_update_ticks")?;
-    let (frame, ball, median) = (
-        field::<UInt32Array>(&ticks, "frame")?,
-        field::<UInt32Array>(&ticks, "ball")?,
-        field::<UInt32Array>(&ticks, "car_median")?,
-    );
-    let ticks = (0..ticks.len())
-        .map(|i| FrameTicks {
-            frame: frame.value(i),
-            ball: opt(ball, i, UInt32Array::value),
-            car_median: opt(median, i, UInt32Array::value),
-        })
-        .collect();
-    let cars = items(batch, "resim_car_update_ticks")?;
-    let (frame, actor, created, count) = (
-        field::<UInt32Array>(&cars, "frame")?,
-        field::<Int64Array>(&cars, "actor")?,
-        field::<UInt32Array>(&cars, "created")?,
-        field::<UInt32Array>(&cars, "ticks")?,
-    );
-    let car_ticks = (0..cars.len())
-        .map(|i| CarTicks {
-            frame: frame.value(i),
-            actor: actor.value(i) as i32,
-            created: created.value(i),
-            ticks: count.value(i),
-        })
-        .collect();
-    Ok(Resimulation {
-        ticks,
-        car_ticks,
-        choices: read_choices(&items(batch, "resim_choices")?)?,
-    })
+    let tr = items(batch, "resim_update_ticks")?;
+    fields! { tr => frame: UInt32Array, ball: UInt32Array, car_median: UInt32Array }
+    let ticks = (0..tr.len()).map(|i| mk! { FrameTicks => frame: frame.value(i), ball: opt!(ball, i), car_median: opt!(car_median, i) }).collect();
+    let cr = items(batch, "resim_car_update_ticks")?;
+    fields! { cr => frame: UInt32Array, actor: Int64Array, created: UInt32Array, ticks_col as "ticks": UInt32Array }
+    let car_ticks = (0..cr.len()).map(|i| mk! { CarTicks => frame: frame.value(i), actor: actor.value(i) as i32, created: created.value(i), ticks: ticks_col.value(i) }).collect();
+    let choices = read_choices(&items(batch, "resim_choices")?)?;
+    Ok(mk! { Resimulation => ticks, car_ticks, choices })
 }
 
-fn read_choices(records: &StructArray) -> Result<Vec<Choice>, ReadError> {
-    let frame = field::<UInt32Array>(records, "frame")?;
-    let actor = field::<Int64Array>(records, "actor")?;
-    let created = field::<UInt32Array>(records, "created")?;
-    let question = field::<StringArray>(records, "question")?;
-    let ordinal = field::<UInt32Array>(records, "ordinal")?;
-    let repeat = field::<UInt32Array>(records, "repeat")?;
-    let values = [
-        field::<Float32Array>(records, "value_0")?,
-        field::<Float32Array>(records, "value_1")?,
-        field::<Float32Array>(records, "value_2")?,
-    ];
-    let integer = field::<Int64Array>(records, "integer")?;
-    let player = field::<UInt8Array>(records, "player")?;
-    let end_tick = field::<UInt64Array>(records, "end_tick")?;
-    let entries = field::<ListArray>(records, "entries")?;
-    let entry_records = entries
-        .values()
-        .as_any()
-        .downcast_ref::<StructArray>()
-        .ok_or_else(|| ReadError::MissingColumn("entries".to_owned()))?;
-    let tick = field::<UInt64Array>(entry_records, "tick")?;
-    let axes = ["throttle", "steer", "pitch", "yaw", "roll"]
-        .map(|n| field::<Float32Array>(entry_records, n));
-    let buttons = ["jump", "boost", "handbrake"].map(|n| field::<BooleanArray>(entry_records, n));
-    let axes = axes.into_iter().collect::<Result<Vec<_>, _>>()?;
-    let buttons = buttons.into_iter().collect::<Result<Vec<_>, _>>()?;
-    let dodge = field::<StructArray>(records, "dodge")?;
-    let activation = field::<UInt32Array>(dodge, "activation_frame")?;
-    let start_offset = field::<UInt64Array>(dodge, "start_offset")?;
-    let duration = field::<UInt64Array>(dodge, "duration")?;
-    let dodge_axes = ["pitch", "yaw", "cancel"].map(|n| field::<Float32Array>(dodge, n));
-    let dodge_axes = dodge_axes.into_iter().collect::<Result<Vec<_>, _>>()?;
-    let first_frame = field::<UInt32Array>(dodge, "first_update_frame")?;
-    let first_ticks = field::<UInt64Array>(dodge, "first_update_ticks")?;
-    let offsets = entries.value_offsets();
-    let mut out = Vec::with_capacity(records.len());
-    for i in 0..records.len() {
-        let entries = (offsets[i] as usize..offsets[i + 1] as usize)
-            .map(|e| ScheduleEntry {
-                tick: tick.value(e),
-                throttle: opt(axes[0], e, Float32Array::value),
-                steer: opt(axes[1], e, Float32Array::value),
-                pitch: opt(axes[2], e, Float32Array::value),
-                yaw: opt(axes[3], e, Float32Array::value),
-                roll: opt(axes[4], e, Float32Array::value),
-                jump: opt(buttons[0], e, BooleanArray::value),
-                boost: opt(buttons[1], e, BooleanArray::value),
-                handbrake: opt(buttons[2], e, BooleanArray::value),
-            })
-            .collect();
-        out.push(Choice {
-            frame: frame.value(i),
-            actor: actor.value(i) as i32,
-            created: created.value(i),
-            question: question.value(i).to_owned(),
-            ordinal: ordinal.value(i),
-            repeat: repeat.value(i),
-            values: values.map(|v| opt(v, i, Float32Array::value)),
-            integer: opt(integer, i, Int64Array::value),
-            player: opt(player, i, UInt8Array::value),
-            end_tick: opt(end_tick, i, UInt64Array::value),
-            entries,
-            dodge: dodge.is_valid(i).then(|| Dodge {
-                activation_frame: activation.value(i),
-                start_offset: start_offset.value(i),
-                duration: duration.value(i),
-                pitch: dodge_axes[0].value(i),
-                yaw: dodge_axes[1].value(i),
-                cancel: dodge_axes[2].value(i),
-                first_update: first_frame
-                    .is_valid(i)
-                    .then(|| (first_frame.value(i), first_ticks.value(i))),
-            }),
-        });
-    }
-    Ok(out)
+fn read_choices(r: &StructArray) -> Result<Vec<Choice>, ReadError> {
+    fields! { r => frame: UInt32Array, actor: Int64Array, created: UInt32Array, question: StringArray, ordinal: UInt32Array, repeat: UInt32Array,
+    value_0: Float32Array, value_1: Float32Array, value_2: Float32Array, integer: Int64Array, player: UInt8Array, end_tick: UInt64Array, entries: ListArray, dodge: StructArray }
+    let er = col::<StructArray>(Some(entries.values()), "entries")?;
+    fields! { er => tick: UInt64Array, throttle: Float32Array, steer: Float32Array, pitch: Float32Array, yaw: Float32Array, roll: Float32Array, jump: BooleanArray, boost: BooleanArray, handbrake: BooleanArray }
+    fields! { dodge => activation_frame: UInt32Array, start_offset: UInt64Array, duration: UInt64Array, d_pitch as "pitch": Float32Array, d_yaw as "yaw": Float32Array, cancel: Float32Array, first_update_frame: UInt32Array, first_update_ticks: UInt64Array }
+    let off = entries.value_offsets();
+    macro_rules! entry { ($e:expr; $($f:ident),*) => { ScheduleEntry { tick: tick.value($e), $($f: opt!($f, $e),)* } }; }
+    Ok((0..r.len()).map(|i| {
+        let es = (off[i] as usize..off[i + 1] as usize).map(|e| entry!(e; throttle, steer, pitch, yaw, roll, jump, boost, handbrake)).collect();
+        let dg = dodge.is_valid(i).then(|| mk! { Dodge => activation_frame: activation_frame.value(i), start_offset: start_offset.value(i), duration: duration.value(i), pitch: d_pitch.value(i), yaw: d_yaw.value(i), cancel: cancel.value(i), first_update: opt!(first_update_frame, i).map(|f| (f, first_update_ticks.value(i))) });
+        mk! { Choice => frame: frame.value(i), actor: actor.value(i) as i32, created: created.value(i), question: question.value(i).to_owned(), ordinal: ordinal.value(i), repeat: repeat.value(i), values: [opt!(value_0, i), opt!(value_1, i), opt!(value_2, i)], integer: opt!(integer, i), player: opt!(player, i), end_tick: opt!(end_tick, i), entries: es, dodge: dg }
+    }).collect())
 }
 
 #[cfg(test)]
@@ -438,83 +187,20 @@ mod tests {
 
     #[test]
     fn the_group_reads_back_with_entries_of_frames_without_rows() {
-        let group = Resimulation {
-            ticks: vec![
-                FrameTicks {
-                    frame: 1,
-                    ball: Some(2),
-                    car_median: None,
-                },
-                FrameTicks {
-                    frame: 9,
-                    ball: None,
-                    car_median: Some(3),
-                },
-            ],
-            car_ticks: vec![CarTicks {
-                frame: 4,
-                actor: -1,
-                created: 2,
-                ticks: 1,
-            }],
-            choices: vec![
-                Choice {
-                    frame: 5,
-                    actor: 7,
-                    created: 2,
-                    question: "ground_schedule".to_owned(),
-                    ordinal: 3,
-                    repeat: 0,
-                    integer: Some(-2),
-                    end_tick: Some(40),
-                    entries: vec![ScheduleEntry {
-                        tick: 38,
-                        throttle: Some(1.0),
-                        steer: Some(-0.5),
-                        jump: None,
-                        boost: Some(true),
-                        handbrake: Some(false),
-                        ..ScheduleEntry::default()
-                    }],
-                    dodge: Some(Dodge {
-                        activation_frame: 5,
-                        start_offset: 1,
-                        duration: 6,
-                        pitch: -1.0,
-                        yaw: 0.25,
-                        cancel: 0.5,
-                        first_update: None,
-                    }),
-                    ..Choice::default()
-                },
-                Choice {
-                    frame: 2,
-                    actor: 7,
-                    created: 2,
-                    question: "control_shift".to_owned(),
-                    ordinal: 0,
-                    repeat: 12,
-                    integer: Some(1),
-                    ..Choice::default()
-                },
-            ],
+        let s = mk! { def ScheduleEntry => tick: 38, throttle: Some(1.0), steer: Some(-0.5), boost: Some(true), handbrake: Some(false) };
+        let d = mk! { Dodge => activation_frame: 5, start_offset: 1, duration: 6, pitch: -1.0, yaw: 0.25, cancel: 0.5, first_update: None };
+        let mut g = mk! { Resimulation =>
+            ticks: vec![mk! { FrameTicks => frame: 1, ball: Some(2), car_median: None }, mk! { FrameTicks => frame: 9, ball: None, car_median: Some(3) }],
+            car_ticks: vec![mk! { CarTicks => frame: 4, actor: -1, created: 2, ticks: 1 }],
+            choices: vec![mk! { def Choice => frame: 5, actor: 7, created: 2, question: "ground_schedule".into(), ordinal: 3, integer: Some(-2), end_tick: Some(40), entries: vec![s], dodge: Some(d) }, mk! { def Choice => frame: 2, actor: 7, created: 2, question: "control_shift".into(), repeat: 12, integer: Some(1) }],
         };
-        // Rows for frames 3 and 6: frames 1-3 go to the first, 4-6 and the later 9 to the second.
-        let mut columns = Columns::default();
-        columns.u32("frame", "frame", None, [Some(3), Some(6)]);
-        super::columns(&mut columns, &[3, 6], &group, None, None);
-        let schema = Arc::new(arrow_schema::Schema::new(columns.fields));
-        let batch = RecordBatch::try_new(schema, columns.arrays).unwrap();
-        let lists = batch
-            .column_by_name("resim_update_ticks")
-            .unwrap()
-            .as_any()
-            .downcast_ref::<ListArray>()
-            .unwrap();
-        assert_eq!(lists.value_length(0), 1);
-        assert_eq!(lists.value_length(1), 1);
-        let mut expected = group.clone();
-        expected.choices.sort_by_key(|c| c.frame);
-        assert_eq!(read(&batch).unwrap(), expected);
+        let mut cols = Columns::default();
+        cols.u32("frame", "frame", None, [Some(3), Some(6)]);
+        super::columns(&mut cols, &[3, 6], &g, None, None);
+        let batch = cols.finish().unwrap();
+        let l = col::<ListArray>(batch.column_by_name("resim_update_ticks"), "").unwrap();
+        g.choices.sort_by_key(|c| c.frame);
+        assert_eq!((l.value_length(0), l.value_length(1)), (1, 1));
+        assert_eq!(read(&batch).unwrap(), g);
     }
 }

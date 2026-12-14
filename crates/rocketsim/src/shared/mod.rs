@@ -1,5 +1,4 @@
 mod aabb;
-mod angle;
 pub(crate) mod bvh;
 pub mod geometry;
 mod linear_piece_curve;
@@ -14,7 +13,6 @@ pub mod rsmath {
 }
 
 pub use aabb::*;
-pub use angle::Angle;
 pub use linear_piece_curve::LinearPieceCurve;
 pub use quad_ray::*;
 pub(crate) use round::{round_ties_even, round_ties_even_vec3a};

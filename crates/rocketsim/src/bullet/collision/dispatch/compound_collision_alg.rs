@@ -1,8 +1,7 @@
 use glam::Affine3A;
 
 use super::{
-    box_mesh_collision_alg, collision_obj_wrapper::RigidBodyWrapper, convex_convex_collision_alg,
-    convex_plane_collision_alg,
+    box_mesh_collision_alg, collision_obj_wrapper::RigidBodyWrapper, convex_plane_collision_alg,
 };
 use crate::{
     bullet::{
@@ -127,19 +126,6 @@ pub(crate) fn process_collision_after_child_gate<T: ContactAddedCallback>(
                 &compound_obj_wrap,
                 other_obj,
                 plane,
-                contact_added_callback,
-                out,
-            )
-        }
-        CollisionShapes::ConvexHull(_) => {
-            let compound_obj_wrap = RigidBodyWrapper {
-                obj: compound_obj,
-                world_trans: new_child_world_trans,
-                child_shape_override: Some(box_shape),
-            };
-            convex_convex_collision_alg::process_collision(
-                &compound_obj_wrap,
-                other_obj,
                 contact_added_callback,
                 out,
             )

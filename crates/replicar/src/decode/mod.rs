@@ -1,6 +1,4 @@
-//! Decode: the replay's network feed as typed values per frame, each with the frame of its last change
-//! (docs/glossary.md, "Network value"). The first stage of the pipeline; nothing here is inferred except
-//! the spawn pose and a start-of-match score of 0, both marked as such.
+//! Decode: the replay's network feed as typed values per frame with last-change frame.
 
 mod attributes;
 mod network;
@@ -26,105 +24,90 @@ pub fn decode(replay: &Replay) -> Result<NetworkReplay, Error> {
     if u32::try_from(frames.len()).is_err() {
         return Err(Error::TooManyFrames(frames.len()));
     }
-    let name_of = |object: boxcars::ObjectId| {
-        usize::try_from(object.0)
+    let name_of = |obj: boxcars::ObjectId| {
+        usize::try_from(obj.0)
             .ok()
-            .and_then(|index| replay.objects.get(index))
+            .and_then(|i| replay.objects.get(i))
             .map(String::as_str)
     };
-    let keyframes: HashSet<usize> = replay
+    let kfs: HashSet<usize> = replay
         .keyframes
         .iter()
         .map(|kf| kf.frame as usize)
         .collect();
-    let mut tracker = tracker::Tracker::default();
-    let mut decoded = Vec::with_capacity(frames.len());
-    let mut previous_time: Option<f32> = None;
-    for (index, frame) in frames.iter().enumerate() {
-        let is_keyframe = keyframes.contains(&index);
-        let index = FrameIndex(index as u32);
-        if previous_time.is_some_and(|previous| frame.time < previous) {
-            tracker.diagnostics.non_monotonic_frame_times += 1;
+    let (mut tr, mut decoded, mut prev_t) = (
+        tracker::Tracker::default(),
+        Vec::with_capacity(frames.len()),
+        None::<f32>,
+    );
+    for (i, fr) in frames.iter().enumerate() {
+        let (kf, idx) = (kfs.contains(&i), FrameIndex(i as u32));
+        if prev_t.is_some_and(|p| fr.time < p) {
+            tr.diagnostics.non_monotonic_frame_times += 1;
         }
-        previous_time = Some(frame.time);
-        for actor in &frame.deleted_actors {
-            tracker.delete(ActorId(actor.0));
+        prev_t = Some(fr.time);
+        for a in &fr.deleted_actors {
+            tr.delete(ActorId(a.0));
         }
-        for actor in &frame.new_actors {
-            if let Some(class) = name_of(actor.object_id) {
-                tracker.announce(
-                    ActorId(actor.actor_id.0),
-                    class,
-                    index,
-                    &actor.initial_trajectory,
-                );
+        for a in &fr.new_actors {
+            if let Some(cls) = name_of(a.object_id) {
+                tr.announce(ActorId(a.actor_id.0), cls, idx, &a.initial_trajectory);
             }
         }
         // Links first, so that every value below finds its car, component and player.
-        for update in &frame.updated_actors {
-            if let Some(property) = name_of(update.object_id) {
-                tracker.link(
-                    ActorId(update.actor_id.0),
-                    property,
-                    &update.attribute,
-                    index,
-                );
+        for u in &fr.updated_actors {
+            if let Some(p) = name_of(u.object_id) {
+                tr.link(ActorId(u.actor_id.0), p, &u.attribute, idx);
             }
         }
-        let mut reports = tracker::FrameReports::default();
-        for update in &frame.updated_actors {
-            if let Some(property) = name_of(update.object_id) {
-                tracker.observe(
-                    ActorId(update.actor_id.0),
-                    property,
-                    &update.attribute,
+        let mut rep = tracker::FrameReports::default();
+        for u in &fr.updated_actors {
+            if let Some(p) = name_of(u.object_id) {
+                tr.observe(
+                    ActorId(u.actor_id.0),
+                    p,
+                    &u.attribute,
                     &replay.names,
-                    index,
-                    is_keyframe,
-                    &mut reports,
+                    (idx, kf),
+                    &mut rep,
                 );
             }
         }
-        decoded.push(tracker.snapshot(index, frame.time, frame.delta, reports));
+        decoded.push(tr.snapshot(idx, fr.time, fr.delta, rep));
     }
-    let mut diagnostics = tracker.diagnostics;
-    diagnostics.map_name =
-        replay
-            .properties
-            .iter()
-            .find_map(|(name, prop)| match (name.as_str(), prop) {
-                (attributes::HEADER_MAP_NAME, HeaderProp::Name(map) | HeaderProp::Str(map)) => {
-                    Some(map.clone())
-                }
-                _ => None,
-            });
-    diagnostics.nonstandard_notes =
-        tracker::nonstandard_notes(diagnostics.map_name.as_deref(), &diagnostics.game_settings);
+    let mut diag = tr.diagnostics;
+    diag.map_name = replay
+        .properties
+        .iter()
+        .find_map(|(n, p)| match (n.as_str(), p) {
+            (attributes::HEADER_MAP_NAME, HeaderProp::Name(m) | HeaderProp::Str(m)) => {
+                Some(m.clone())
+            }
+            _ => None,
+        });
+    diag.nonstandard_notes =
+        tracker::nonstandard_notes(diag.map_name.as_deref(), &diag.game_settings);
+    let int = |key: &str| {
+        replay.properties.iter().find_map(|(n, p)| match p {
+            HeaderProp::Int(v) if n == key => Some(*v),
+            _ => None,
+        })
+    };
     Ok(NetworkReplay {
         header: ReplayHeader {
             game_type: replay.game_type.clone(),
             levels: replay.levels.clone(),
             final_scores: [
-                header_int(replay, attributes::HEADER_BLUE_SCORE),
-                header_int(replay, attributes::HEADER_ORANGE_SCORE),
+                int(attributes::HEADER_BLUE_SCORE),
+                int(attributes::HEADER_ORANGE_SCORE),
             ],
             counted_stats: attributes::STAT_PROPERTIES
                 .iter()
-                .filter(|(_, property)| replay.objects.iter().any(|o| o == property))
-                .map(|(kind, _)| *kind)
+                .filter(|(_, p)| replay.objects.iter().any(|o| o == p))
+                .map(|(k, _)| *k)
                 .collect(),
         },
         frames: decoded,
-        diagnostics,
+        diagnostics: diag,
     })
-}
-
-fn header_int(replay: &Replay, key: &str) -> Option<i32> {
-    replay
-        .properties
-        .iter()
-        .find_map(|(name, prop)| match prop {
-            HeaderProp::Int(value) if name == key => Some(*value),
-            _ => None,
-        })
 }

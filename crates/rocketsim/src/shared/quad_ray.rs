@@ -3,9 +3,6 @@ use glam::{Vec3A, Vec4};
 use super::Aabb;
 
 /// Four-wide ray packet + union AABB for the SIMD raycast path.
-///
-/// You normally don't build this directly — use [`crate::Arena::cast_rays`]
-/// with `[`crate::RaycastQuery`; N]` arrays.
 #[derive(Clone, Copy)]
 pub struct QuadRayInfo<'a> {
     pub ray_sources: &'a [Vec3A; 4],

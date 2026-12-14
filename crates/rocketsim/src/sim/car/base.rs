@@ -104,7 +104,7 @@ impl Car {
 
         let rigid_body_idx = bullet_world.add_rigid_body(
             body,
-            CollisionFilterGroups::Default | CollisionFilterGroups::DropshotFloor,
+            CollisionFilterGroups::Default as u8,
             CollisionFilterGroups::ALL,
         );
 

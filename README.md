@@ -36,7 +36,7 @@ Common CLI flags:
 | `--groups game,updates,future,resimulation` | Omit state rows. Rebuild them later with `replicar resimulate`. |
 | `--all-frames` | Include frames outside active play (countdowns, goal pauses, and goal replays). |
 
-Typical output size per replay is about 8 MB at 120 Hz, 3 MB with `--rows frames`, and 1.7 MB with `--tick-step 8`. See [RESULTS.md](RESULTS.md) for upstream baseline measurements.
+Typical output size per replay is about 8 MB at 120 Hz, 3 MB with `--rows frames`, and 1.7 MB with `--tick-step 8`.
 
 ## Reading output files
 
@@ -250,10 +250,9 @@ To trade accuracy for faster conversion without rebuilding, set any of these env
 | `crates/replicar` | Core library: decoding, update-tick alignment, simulation, inference, refinement, Parquet rows. |
 | `crates/rocketsim` | Vendored RocketSim 0.4.0 (excluded from the root workspace). |
 | `crates/replicar-format` | Parquet row types, header metadata, reader, and writer (no parser or simulator). |
-| `crates/replicar-cli` | The `replicar` CLI binary. |
+| `crates/replicar-cli` | The `replicar` command. |
 | `crates/replicar-python`, `python/v2` | Python reader package, native extension, and RocketSim / RLGym bridges. |
-| `crates/replicar-eval` | Evaluation tools, error budget scripts, and v1 parity checks (unpublished). |
-| `src/`, `python/replicar.py` | Legacy version 1 implementation kept for reference. |
+| `data/` | Car-body to hitbox catalog (`scripts/build_body_hitboxes.py`). |
 
 Run the test suites:
 
@@ -269,16 +268,11 @@ Evaluation tools refuse paths containing a `test` component unless you pass `--f
 
 ### Additional docs
 
-- [RESULTS.md](RESULTS.md): Upstream baselines, experiments, and test-split assessments.
-- [docs/v2-plan.md](docs/v2-plan.md) and [PLAN.md](PLAN.md): Design notes and upstream work log.
-- [TEST_PROTOCOL.md](TEST_PROTOCOL.md): Evaluation protocol for test splits.
-- [ROCKETSIM_NOTES.md](ROCKETSIM_NOTES.md): Differences between RocketSim and Rocket League.
+- [docs/v2-file-format.md](docs/v2-file-format.md): Parquet schema and column groups.
+- [docs/v2-guide.md](docs/v2-guide.md): CLI, Python, and Rust usage guide.
+- [docs/glossary.md](docs/glossary.md): Terms and column semantics.
 - [AGENTS.md](AGENTS.md): Notes for contributors and coding agents.
 - [data/README.md](data/README.md): Car-body to hitbox mapping.
-
-### Version 1
-
-Version 1 (tag `v1-final`) remains available as the `replicar-v1` package. Run `cargo run --release --bin convert_replay -- my_match.replay my_match.parquet` to write its legacy format (see [docs/output-format.md](docs/output-format.md)). `python/replicar.py` and `python/replay_columnar.py` read version 1 outputs.
 
 ## License
 

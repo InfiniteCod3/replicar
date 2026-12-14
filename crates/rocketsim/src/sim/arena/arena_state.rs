@@ -1,23 +1,21 @@
-use crate::{BallState, BoostPadConfig, BoostPadState, CarInfo, CarState, GameMode, TileStates};
+use crate::{BallState, BoostPadConfig, BoostPadState, CarInfo, CarState, GameMode};
 
 /// Point-in-time snapshot from [`crate::Arena::get_arena_state`].
 ///
 /// `cars` and `boost_pads` are `(info/config, state)` pairs in arena order.
 /// Add the cars before you restore pad states. The pad setter drops membership
-/// IDs that do not exist yet. `tile_states` is `Some` only in Dropshot.
+/// IDs that do not exist yet.
 ///
 /// Use [`crate::Arena::seed_car_state`] to import the recorded car fields.
 /// This snapshot does not include the physics world or internal contact
 /// history. Use [`crate::Arena::clone`] for exact continuation.
 #[derive(Debug, Clone)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct ArenaState {
     pub(crate) game_mode: GameMode,
     pub tick_count: u64,
     pub cars: Vec<(CarInfo, CarState)>,
     pub ball: BallState,
     pub boost_pads: Vec<(BoostPadConfig, BoostPadState)>,
-    pub tile_states: Option<TileStates>,
 }
 
 impl ArenaState {
@@ -36,7 +34,6 @@ impl ArenaState {
             cars: Vec::new(),
             ball: BallState::default(),
             boost_pads: Vec::new(),
-            tile_states: None,
         }
     }
 

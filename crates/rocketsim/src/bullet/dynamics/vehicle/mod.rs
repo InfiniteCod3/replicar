@@ -1,7 +1,7 @@
 mod ball_ray;
 mod car_ray;
 mod raycaster;
-mod vehicle_rl;
+pub(crate) mod vehicle_rl;
 mod wheel_info;
 
 pub const NUM_WHEELS: usize = 4;

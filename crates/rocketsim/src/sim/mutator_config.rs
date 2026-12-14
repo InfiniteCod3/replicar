@@ -2,14 +2,8 @@ use glam::Vec3A;
 
 use crate::{GameMode, sim::consts};
 
-#[cfg(feature = "serde")]
-fn default_boost_pads_enabled() -> bool {
-    true
-}
-
 /// How demos are awarded on car-car contact (see `Arena` bumper logic).
 #[derive(Clone, Copy, Debug, Default, Hash, PartialEq, Eq)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum DemoMode {
     /// Supersonic + in-cone bumps demolish (teammates spared by default).
     #[default]
@@ -28,7 +22,6 @@ pub enum DemoMode {
 /// units. `1.0` scales (`ball_hit_extra_force_scale`, `bump_force_scale`)
 /// mean "default Rocket League behavior".
 #[derive(Clone, Copy, Debug)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct MutatorConfig {
     /// Gravity vector in uu/s² (default `(0, 0, -650)`).
     pub gravity: Vec3A,
@@ -92,7 +85,6 @@ pub struct MutatorConfig {
     /// Check car overlap with boost pads and grant boost (default `true`).
     /// Disabled pads stay initialized. Their cooldown and membership state remain.
     /// Re-enabling checks current membership before boost pickup.
-    #[cfg_attr(feature = "serde", serde(default = "default_boost_pads_enabled"))]
     pub boost_pads_enabled: bool,
 }
 
@@ -114,42 +106,32 @@ impl MutatorConfig {
     /// let config = ArenaConfig::new(GameMode::Soccar).with_mutators(mutators);
     /// ```
     #[must_use]
-    pub const fn new(game_mode: GameMode) -> Self {
+    pub const fn new(_game_mode: GameMode) -> Self {
         Self {
             gravity: Vec3A::new(0., 0., consts::GRAVITY_Z),
             car_mass: consts::car::MASS_BT,
-            ball_mass: if matches!(game_mode, GameMode::Snowday) {
-                consts::snowday::PUCK_MASS_BT
-            } else {
-                consts::ball::MASS_BT
-            },
+            ball_mass: consts::ball::MASS_BT,
             ball_max_speed: consts::ball::MAX_SPEED,
             ball_drag: consts::ball::DRAG,
             jump_accel: consts::car::jump::ACCEL,
             jump_immediate_force: consts::car::jump::IMMEDIATE_FORCE,
             boost_accel_ground: consts::car::boost::ACCEL_GROUND,
             boost_accel_air: consts::car::boost::ACCEL_AIR,
-            boost_used_per_second: match game_mode {
-                GameMode::Heatseeker => 0.0,
-                _ => consts::car::boost::USED_PER_SECOND,
-            },
+            boost_used_per_second: consts::car::boost::USED_PER_SECOND,
             respawn_delay: consts::car::spawn::RESPAWN_TIME,
             bump_cooldown_time: consts::car::bump::COOLDOWN_TIME,
             car_max_boost_amount: consts::car::boost::MAX,
-            car_spawn_boost_amount: match game_mode {
-                GameMode::Heatseeker | GameMode::Dropshot => 100.,
-                _ => consts::car::boost::SPAWN_AMOUNT,
-            },
+            car_spawn_boost_amount: consts::car::boost::SPAWN_AMOUNT,
             boost_pad_amount_big: consts::boost_pads::BOOST_AMOUNT_BIG,
             boost_pad_amount_small: consts::boost_pads::BOOST_AMOUNT_SMALL,
             boost_pad_cooldown_big: consts::boost_pads::COOLDOWN_BIG,
             boost_pad_cooldown_small: consts::boost_pads::COOLDOWN_SMALL,
             ball_hit_extra_force_scale: 1.,
             bump_force_scale: 1.,
-            ball_radius: consts::ball::get_radius(game_mode),
+            ball_radius: consts::ball::get_radius(GameMode::Soccar),
             unlimited_flips: false,
             unlimited_double_jumps: false,
-            recharge_boost_enabled: matches!(game_mode, GameMode::Dropshot),
+            recharge_boost_enabled: false,
             recharge_boost_per_second: consts::car::boost::RECHARGE_PER_SECOND,
             recharge_boost_delay: consts::car::boost::RECHARGE_DELAY,
             demo_mode: DemoMode::Normal,

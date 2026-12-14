@@ -1,76 +1,335 @@
 //! When an airborne dodge started.
 
 use glam::Vec3A;
-use replicar_format::FrameIndex;
-use rocketsim::{Arena, BallState, CarState};
+use rocketsim::{Arena, BallState, CarBodyConfig, CarControls, CarState};
 
 use super::jump_timing::{WIDE_MIN_SHIFT, control_entries_wide};
-use super::{DodgePlan, FitContext, refine_cancel, same_car, seed_car, vec3};
-use crate::fast_air::{
-    FreeAirCar, ball_can_touch_tight, ball_sweep_radius_sq, in_free_air_oriented,
+use super::{
+    DodgePlan, FitContext, FreeAirGuard, clamp_omega, dodge_pitch_yaw, fresh_pvw, pos_vel_err,
+    raw_u8, refine_cancel, same_car, seed_arena, step_arena,
 };
 use crate::infer::FitQuery;
 
-/// Given an airborne car's update at `index` and a dodge counter that turns odd (with a torque) before the
-/// next update, every start tick up to the second next update (both with chained ticks) is simulated, and
-/// the one whose position and velocity best match that update wins; then the pitch cancel is chosen from its
-/// angular velocity. The plan drives the interval to the next update only. Refused for spans with a withheld
-/// or inactive frame. The ball is simulated from its state at this update's tick; other cars are not.
+type NoDodge = (Vec<CarState>, Vec<u64>, Vec<BallState>);
+type FreshItem = (u64, Vec3A, Vec3A, Vec3A);
+
+struct DodgeEnv<'a> {
+    ctx: FitContext<'a>,
+    st: CarState,
+    ball: BallState,
+    base: CarControls,
+    now: u64,
+    pitch: f32,
+    yaw: f32,
+    cfg: CarBodyConfig,
+    fresh: &'a [FreshItem],
+    max_h: u64,
+    ftick: i64,
+    gap: i64,
+}
+
+impl DodgeEnv<'_> {
+    fn boost_at(&self, prof: Option<&[bool]>, tick: u64) -> bool {
+        prof.map_or(self.base.boost, |p| p[tick as usize - 1])
+    }
+
+    fn win(&self, si: usize, hor: u64) -> Option<(u64, u64)> {
+        let (lo, hi) = (
+            (self.ftick - self.gap).max(1),
+            self.ftick.min(hor as i64 - 1),
+        );
+        (si == 1 && self.ctx.fit_on_next_update && self.ctx.dodge_first_update_tick && lo <= hi)
+            .then_some((lo as u64, hi as u64))
+    }
+
+    fn roll_nd(
+        &self,
+        sc: &mut Arena,
+        pfx: Option<(&NoDodge, usize)>,
+        (lim, keep_j): (u64, bool),
+        prof: Option<&[bool]>,
+    ) -> NoDodge {
+        let (mut path, mut ticks, mut balls, lo) = match pfx {
+            Some((full, h)) => (
+                full.0[..=h].to_vec(),
+                full.1[..=h].to_vec(),
+                full.2[..=h].to_vec(),
+                h as u64 + 1,
+            ),
+            None => (vec![self.st], vec![self.now], vec![self.ball], 1),
+        };
+        if lo <= lim {
+            seed_arena(
+                sc,
+                Some(*balls.last().unwrap()),
+                *path.last().unwrap(),
+                *ticks.last().unwrap(),
+            );
+            for step in lo..=lim {
+                let mut ctl = self.base;
+                ctl.boost = self.boost_at(prof, step);
+                if !keep_j {
+                    ctl.jump = false;
+                }
+                step_arena::<false>(sc, ctl);
+                path.push(*sc.get_car_state(0));
+                ticks.push(sc.tick_count());
+                balls.push(*sc.get_ball_state());
+            }
+        }
+        (path, ticks, balls)
+    }
+
+    fn run_with(
+        &self,
+        sc: &mut Arena,
+        nd: &NoDodge,
+        prof: Option<&[bool]>,
+        (dt, hor, cancel): (u64, u64, f32),
+    ) -> Vec<CarState> {
+        let res = dt as usize - 1;
+        let held = nd.0[res].prev_controls().jump;
+        if held && res == 0 {
+            return Vec::new();
+        }
+        let sidx = if held { res - 1 } else { res };
+        let (scar, steps) = (nd.0[sidx], (hor - dt + 1) as usize + usize::from(held));
+        let can_b = self.base.boost || prof.is_some_and(|p| p.iter().any(|&b| b));
+        let rel_ctl = |t: u64| {
+            let mut c = self.base;
+            (c.boost, c.jump) = (self.boost_at(prof, t), false);
+            c
+        };
+        let post_ctl = |tick: u64, fy: f32| {
+            let mut c = self.base;
+            c.boost = self.boost_at(prof, tick);
+            if tick == dt {
+                (c.jump, c.pitch, c.yaw, c.roll) = (true, self.pitch, self.yaw, 0.0);
+            } else {
+                (c.jump, c.pitch) = (false, cancel * fy.signum());
+            }
+            c
+        };
+        let push_c = |out: &mut Vec<CarState>, mut st: CarState| {
+            st.phys.ang_vel = clamp_omega(st.phys.ang_vel);
+            out.push(st);
+        };
+        let nbj = (steps, can_b, true);
+        if let Some(mut fast) = FreeAirGuard::try_new(&scar, self.cfg, Some(&nd.2[sidx]), nbj)
+            && (!held || fast.step::<false>(rel_ctl(res as u64)))
+        {
+            let mut after = Vec::with_capacity((hor - dt + 1) as usize);
+            if (dt..=hor).all(|t| {
+                fast.step::<false>(post_ctl(t, fast.car.state.flip_rel_torque.y)) && {
+                    push_c(&mut after, fast.car.state);
+                    true
+                }
+            }) {
+                return after;
+            }
+        }
+        seed_arena(sc, Some(nd.2[sidx]), scar, nd.1[sidx]);
+        if held {
+            step_arena::<false>(sc, rel_ctl(res as u64));
+        }
+        if sc.get_car_state(0).is_on_ground() {
+            return Vec::new();
+        }
+        let mut after = Vec::with_capacity((hor - dt + 1) as usize);
+        for t in dt..=hor {
+            step_arena::<false>(sc, post_ctl(t, sc.get_car_state(0).flip_rel_torque.y));
+            push_c(&mut after, *sc.get_car_state(0));
+        }
+        after
+    }
+
+    fn first_err(
+        &self,
+        pre: &[CarState],
+        after: Option<&[CarState]>,
+        dt: u64,
+        lo: u64,
+        hi: u64,
+    ) -> Option<(u64, f32)> {
+        let mut best: Option<(u64, f32)> = None;
+        for tb in lo..=hi {
+            let st = match after {
+                Some(a) if tb >= dt => &a[(tb - dt) as usize],
+                _ => &pre[tb as usize],
+            };
+            let err = pos_vel_err(st, self.fresh[0].1, self.fresh[0].2);
+            if best.is_none_or(|(_, e)| err < e - 1e-4) {
+                best = Some((tb, err));
+            }
+        }
+        best
+    }
+
+    fn eval_at(&self, si: usize, nd: &NoDodge, after: Option<&[CarState]>, dt: u64) -> f32 {
+        let sec = self.fresh[si];
+        let end = after.map_or(&nd.0[sec.0 as usize], |a| a.last().unwrap());
+        let mut err = pos_vel_err(end, sec.1, sec.2);
+        if let Some((lo, hi)) = self.win(si, sec.0) {
+            err += self
+                .first_err(&nd.0, after, dt, lo, hi)
+                .map_or(0.0, |(_, x)| x);
+        }
+        err
+    }
+
+    fn search_profile(
+        &self,
+        sc: &mut Arena,
+        prof: Option<&[bool]>,
+    ) -> Option<(usize, u64, f32, bool, NoDodge, Option<NoDodge>)> {
+        let full = self.roll_nd(sc, None, (self.max_h, true), prof);
+        let rel_opt = self
+            .base
+            .jump
+            .then(|| self.roll_nd(sc, None, (self.max_h, false), prof));
+        let mut chosen = None;
+        for si in 1..self.fresh.len() {
+            let hor = self.fresh[si].0;
+            let eval_nd = |nd: &NoDodge| self.eval_at(si, nd, None, hor + 1);
+            let nd_err = rel_opt
+                .as_ref()
+                .map_or_else(|| eval_nd(&full), |r| eval_nd(&full).min(eval_nd(r)));
+            let s0 = if si == 1 {
+                1
+            } else {
+                self.fresh[si - 1].0.saturating_sub(2).max(1)
+            };
+            let mut search_nd = |nd: &NoDodge| -> Option<(u64, f32)> {
+                let mut best: Option<(u64, f32)> = None;
+                for dt in s0..=hor {
+                    let after = self.run_with(sc, nd, prof, (dt, hor, 0.0));
+                    if after.is_empty() {
+                        continue;
+                    }
+                    let err = self.eval_at(si, nd, Some(&after), dt);
+                    if err.is_finite() && best.is_none_or(|(_, e)| err < e - 1e-4) {
+                        best = Some((dt, err));
+                    }
+                }
+                best
+            };
+            let best = search_nd(&full);
+            let fbeats = best.is_some_and(|(_, e)| e < nd_err - 1.0);
+            let rbest = rel_opt
+                .as_ref()
+                .filter(|_| !fbeats || best.is_some_and(|(_, e)| e > 5.0))
+                .and_then(&mut search_nd);
+            if let Some((rdt, rerr)) = rbest
+                && rerr < nd_err - 1.0
+                && ((!fbeats && rerr < 12.0)
+                    || best.is_some_and(|(_, ferr)| rerr < ferr * 0.50 && rerr < ferr - 3.0))
+            {
+                chosen = Some((si, rdt, rerr, true));
+                break;
+            }
+            if let Some((dt, berr)) = best
+                && berr < nd_err - 1.0
+            {
+                chosen = Some((si, dt, berr, false));
+                break;
+            }
+        }
+        chosen.map(|(si, dt, err, ur)| (si, dt, err, ur, full, rel_opt))
+    }
+
+    fn pick_hold(
+        &self,
+        sc: &mut Arena,
+        (si, dt, used_rel): (usize, u64, bool),
+        ab: Option<&[bool]>,
+        full: NoDodge,
+        rel_opt: Option<NoDodge>,
+    ) -> (NoDodge, Option<u64>) {
+        let Some(rel_nd) = rel_opt else {
+            return (full, None);
+        };
+        let jt = u64::from(self.st.jump_ticks);
+        let (min_o, max_h) = (
+            3u64.saturating_sub(jt),
+            dt.saturating_sub(2).min(24u64.saturating_sub(jt)),
+        );
+        if used_rel {
+            return (rel_nd, None);
+        }
+        if dt < 2 || max_h <= min_o {
+            return (full, None);
+        }
+        let sec = self.fresh[si];
+        let win = self.win(si, sec.0);
+        let score_pre = |sc: &mut Arena, pre: &NoDodge| -> Option<f32> {
+            let after = self.run_with(sc, pre, ab, (dt, sec.0, 0.0));
+            let mut err = pos_vel_err(after.last()?, sec.1, sec.2);
+            if let Some((lo, hi)) = win {
+                let f0 = self.fresh[0];
+                let bf = (lo..=hi).fold(f32::INFINITY, |m, tb| {
+                    let st = if tb < dt {
+                        &pre.0[tb as usize]
+                    } else {
+                        &after[(tb - dt) as usize]
+                    };
+                    m.min(pos_vel_err(st, f0.1, f0.2))
+                });
+                if bf.is_finite() {
+                    err += bf;
+                }
+            } else {
+                for u in &self.fresh[1..si] {
+                    if u.0 < dt {
+                        err += pos_vel_err(&pre.0[u.0 as usize], u.1, u.2);
+                    }
+                }
+            }
+            err.is_finite().then_some(err)
+        };
+        let e0 = score_pre(sc, &rel_nd);
+        let mut best_h: Option<(u64, f32)> = None;
+        for h in (min_o + 1)..=max_h {
+            let pfx = Some((&full, (h as usize).min(dt as usize)));
+            let pre_h = self.roll_nd(sc, pfx, (dt, false), ab);
+            if let Some(e) = score_pre(sc, &pre_h)
+                && best_h.is_none_or(|(_, b)| e < b - 1e-4)
+            {
+                best_h = Some((h, e));
+            }
+        }
+        let pick = match (e0, best_h) {
+            (None, Some(_)) => true,
+            (Some(x), Some((_, eh))) => eh < x - 0.5 && eh < x * 0.85,
+            _ => false,
+        };
+        if pick && let Some((h, _)) = best_h {
+            let pfx = Some((&full, (h as usize).min(self.max_h as usize)));
+            (self.roll_nd(sc, pfx, (self.max_h, false), ab), Some(h))
+        } else {
+            (full, None)
+        }
+    }
+}
+
+/// Fits an airborne dodge start tick and pitch cancel against the next two updates.
 pub(in crate::infer) fn fit_dodge_start(
     ctx: FitContext,
-    query: &FitQuery,
+    q: &FitQuery,
     scratch: &mut Arena,
     car_shift: Option<i64>,
 ) -> Option<DodgePlan> {
-    let FitQuery {
-        index,
-        car,
-        state,
-        controls: base_controls,
-        ticks_before,
-        now: now_tick,
-        ..
-    } = *query;
-    let ball = &query.ball;
     let frames = ctx.frames;
-    let ang0 = car.body.angular_velocity_raw.as_ref()?;
-    if ang0.frame.get() != index || (state.is_on_ground() && !state.is_jumping) {
+    if q.car.body.angular_velocity_raw.as_ref()?.frame.get() != q.index
+        || (q.state.is_on_ground() && !q.state.is_jumping)
+        || raw_u8(&q.car.inputs.dodge_active_raw).is_some_and(|v| v % 2 == 1)
+    {
         return None;
     }
-    // A car that has not dodged yet has no dodge counter (it gets one at its first dodge).
-    let counter = car.inputs.dodge_active_raw.as_ref().map_or(0, |d| d.value);
-    if counter % 2 == 1 {
-        return None;
-    }
-    let same_car = same_car(car);
-    let t_index = ctx.timeline(index);
-    // The activation: the first frame with an odd dodge counter of its own and a torque.
-    let mut activation = None;
-    for g in index + 1..frames.len() {
-        if ctx.timeline(g) - t_index > 60 {
-            break;
-        }
-        if !ctx.in_play(g) || ctx.withheld(g) {
-            return None;
-        }
-        let other = frames[g].cars.iter().find(&same_car)?;
-        if let Some(dodge) = other
-            .inputs
-            .dodge_active_raw
-            .as_ref()
-            .filter(|d| d.frame.get() == g)
-            && dodge.value % 2 == 1
-            && let Some(torque) = crate::simulate::dodge_torque(frames, g, other)
-        {
-            activation = Some((g, torque));
-            break;
-        }
-    }
-    let (activation_frame, torque) = activation?;
-    // Plan only from the last update before the activation: a nearer update would reset the state under a
-    // plan that ignores it.
-    for g in index + 1..activation_frame {
-        let other = frames[g].cars.iter().find(&same_car)?;
+    let same = same_car(q.car);
+    let (act_frame, torque) =
+        ctx.find_dodge_activation(q.index, q.car, ctx.timeline(q.index), |_| true)?;
+    for g in q.index + 1..act_frame {
+        let other = frames[g].cars.iter().find(&same)?;
         if other
             .body
             .position
@@ -80,64 +339,39 @@ pub(in crate::infer) fn fit_dodge_start(
             return None;
         }
     }
-    // The next updates at or after the activation frame. The first is the next reset of the state, at
-    // its own tick (chained or not); later ones need a chained tick. Normally the second is the fit target,
-    // but on a leading car whose counter leads the dodge by 10-25 ticks, the dodge may not appear until the
-    // third or fourth update within 45 ticks.
-    let ticks = ctx.ticks?;
-    let origin_tick = ctx.timeline(index) - ticks_before as i64;
-    let mut fresh: Vec<(u64, Vec3A, Vec3A, Vec3A)> = Vec::new();
-    let mut fresh_frames: Vec<usize> = Vec::new();
-    for g in activation_frame..frames.len() {
-        if ctx.timeline(g) - origin_tick > 64 {
+    let origin = ctx.timeline(q.index) - q.ticks_before as i64;
+    let (mut fresh, mut fframes): (Vec<FreshItem>, Vec<usize>) = (Vec::new(), Vec::new());
+    for g in act_frame..frames.len() {
+        if ctx.timeline(g) - origin > 64 {
             break;
         }
-        if !ctx.in_play(g) || ctx.withheld(g) {
-            break;
-        }
-        let Some(other) = frames[g].cars.iter().find(&same_car) else {
+        let Some(other) = ctx.car_at(g, &same) else {
             break;
         };
-        let at = |f: FrameIndex| f.get() == g;
-        let b = &other.body;
-        let (Some(p), Some(v), Some(w)) = (
-            b.position.as_ref().filter(|x| at(x.frame)),
-            b.linear_velocity.as_ref().filter(|x| at(x.frame)),
-            b.angular_velocity_raw.as_ref().filter(|x| at(x.frame)),
-        ) else {
+        let Some((pos, vel, ang)) = fresh_pvw(other, g) else {
             continue;
         };
-        let chain = ticks
-            .cars
-            .get(&(car.life, FrameIndex(g as u32)))
-            .map(|&t| t as f32);
+        let (chain, med, gap) = ctx.before_raw(q.car.life, g)?;
         let before = if fresh.is_empty() {
-            chain
-                .or(ticks.car_median[g].map(|t| t as f32))
-                .unwrap_or((ctx.timeline(g) - ctx.timeline(g - 1)).max(0) as f32 / 2.0)
+            chain.or(med).map_or(gap as f32 / 2.0, |t| t as f32)
         } else {
-            let Some(before) = chain else {
+            let Some(b) = chain else {
                 continue;
             };
-            before
+            b as f32
         };
-        let tick = (ctx.timeline(g) - before.round().max(0.0) as i64) - origin_tick;
+        let tick = (ctx.timeline(g) - before.round().max(0.0) as i64) - origin;
         if !(1..=45).contains(&tick) {
             break;
         }
         if fresh
             .last()
-            .is_some_and(|&(prev, _, _, _)| (tick as u64) <= prev)
+            .is_some_and(|&(prev, ..)| (tick as u64) <= prev)
         {
             continue;
         }
-        fresh.push((
-            tick as u64,
-            vec3(p.value),
-            vec3(v.value),
-            vec3(w.value) * 0.01,
-        ));
-        fresh_frames.push(g);
+        fresh.push((tick as u64, pos, vel, ang));
+        fframes.push(g);
         if fresh.len() == 4 {
             break;
         }
@@ -145,379 +379,52 @@ pub(in crate::infer) fn fit_dodge_start(
     if fresh.len() < 2 {
         return None;
     }
-    let tick_b = fresh[0].0;
-    let first_frame = fresh_frames[0];
-    let first_fresh_state = (fresh[0].1, fresh[0].2);
-    let max_horizon = fresh.iter().map(|&(t, _, _, _)| t).max().unwrap();
-    let [tx, ty, _] = torque;
-    let (pitch, yaw) = ((-ty / 2.24).clamp(-1.0, 1.0), (-tx / 2.60).clamp(-1.0, 1.0));
-    if (pitch * pitch + yaw * yaw).sqrt() <= 0.01 {
-        return None;
-    }
-    let mut start = *state;
-    // If RocketSim thinks the flip is used/expired (a flip reset the simulation missed, which
-    // `infer_flip_resets` will grant at the press), clear the used flags so the scratch arena actually flips.
+    let (tick_b, first_frame) = (fresh[0].0, fframes[0]);
+    let max_h = fresh.iter().map(|&(t, ..)| t).max().unwrap();
+    let (pitch, yaw) = dodge_pitch_yaw(torque)?;
+    let mut start = *q.state;
     if !start.has_flip_or_jump() {
-        start.has_flipped = false;
-        start.has_double_jumped = false;
-        start.air_time_since_jump = 0.05;
+        (
+            start.has_flipped,
+            start.has_double_jumped,
+            start.air_time_since_jump,
+        ) = (false, false, 0.05);
     }
     start.has_jumped = true;
-    if !state.is_jumping {
-        start.is_jumping = false;
-        start.air_time_since_jump = start.air_time_since_jump.max(0.05);
+    if !q.state.is_jumping {
+        (start.is_jumping, start.air_time_since_jump) =
+            (false, start.air_time_since_jump.max(0.05));
     }
-    let mut base = *base_controls;
-    base.jump = state.is_jumping && base_controls.jump;
-    let frame_tick = ctx.timeline(first_frame) - origin_tick;
+    let mut base = *q.controls;
+    base.jump = q.state.is_jumping && q.controls.jump;
+    let ftick = ctx.timeline(first_frame) - origin;
     let gap = (ctx.timeline(first_frame) - ctx.timeline(first_frame.saturating_sub(1))).max(4);
-    let boost_at = |profile: Option<&[bool]>, tick: u64| -> bool {
-        profile.map_or(base.boost, |p| p[tick as usize - 1])
+    let env = DodgeEnv {
+        ctx,
+        st: start,
+        ball: q.ball,
+        base,
+        now: q.now,
+        pitch,
+        yaw,
+        cfg: q.hitbox.config(),
+        fresh: &fresh,
+        max_h,
+        ftick,
+        gap,
     };
-    type NoDodge = (Vec<CarState>, Vec<u64>, Vec<BallState>);
-    let build_no_dodge =
-        |scratch: &mut Arena, profile: Option<&[bool]>| -> (NoDodge, Option<NoDodge>) {
-            let mut path = vec![start];
-            let mut path_ticks = vec![now_tick];
-            let mut path_ball = vec![*ball];
-            scratch.set_ball_state(*ball);
-            seed_car(scratch, start, now_tick);
-            for step in 1..=max_horizon {
-                let mut ctl = base;
-                ctl.boost = boost_at(profile, step);
-                scratch.set_car_controls(0, ctl);
-                scratch.step_tick();
-                path.push(*scratch.get_car_state(0));
-                path_ticks.push(scratch.tick_count());
-                path_ball.push(*scratch.get_ball_state());
-            }
-            // When jump is held at the start, also compute the immediate-release path (`hold = 0`) so both
-            // `no_dodge_err` and the dodge search can distinguish a released tap jump from a continued hold.
-            let path_rel = if base.jump {
-                let mut rel_path = vec![start];
-                let mut rel_ticks = vec![now_tick];
-                let mut rel_ball = vec![*ball];
-                scratch.set_ball_state(*ball);
-                seed_car(scratch, start, now_tick);
-                for step in 1..=max_horizon {
-                    let mut rel = base;
-                    rel.boost = boost_at(profile, step);
-                    rel.jump = false;
-                    scratch.set_car_controls(0, rel);
-                    scratch.step_tick();
-                    rel_path.push(*scratch.get_car_state(0));
-                    rel_ticks.push(scratch.tick_count());
-                    rel_ball.push(*scratch.get_ball_state());
-                }
-                Some((rel_path, rel_ticks, rel_ball))
-            } else {
-                None
-            };
-            ((path, path_ticks, path_ball), path_rel)
-        };
-    let build_pre_hold = |scratch: &mut Arena,
-                          full: &NoDodge,
-                          profile: Option<&[bool]>,
-                          hold_len: u64,
-                          limit: u64|
-     -> NoDodge {
-        let h = (hold_len as usize).min(limit as usize);
-        let mut pre_car = full.0[..=h].to_vec();
-        let mut pre_ticks = full.1[..=h].to_vec();
-        let mut pre_ball = full.2[..=h].to_vec();
-        if (h as u64) < limit {
-            scratch.set_ball_state(pre_ball[h]);
-            seed_car(scratch, pre_car[h], pre_ticks[h]);
-            for step in (h as u64 + 1)..=limit {
-                let mut rel = base;
-                rel.boost = boost_at(profile, step);
-                rel.jump = false;
-                scratch.set_car_controls(0, rel);
-                scratch.step_tick();
-                pre_car.push(*scratch.get_car_state(0));
-                pre_ticks.push(scratch.tick_count());
-                pre_ball.push(*scratch.get_ball_state());
-            }
-        }
-        (pre_car, pre_ticks, pre_ball)
-    };
-    let hitbox_config = query.hitbox.config();
-    let run_with = |scratch: &mut Arena,
-                    no_dodge: (&[CarState], &[u64], &[BallState]),
-                    profile: Option<&[bool]>,
-                    dodge_tick: u64,
-                    horizon: u64,
-                    cancel: f32|
-     -> Vec<CarState> {
-        let (path, path_ticks, path_ball) = no_dodge;
-        let resume = dodge_tick as usize - 1;
-        let held_before = path[resume].prev_controls().jump;
-        if held_before && resume == 0 {
-            return Vec::new();
-        }
-        let start_idx = if held_before { resume - 1 } else { resume };
-        let start_car = path[start_idx];
-        let start_ball = &path_ball[start_idx];
-        let total_steps = (horizon - dodge_tick + 1) as usize + usize::from(held_before);
-        let can_boost = base.boost || profile.is_some_and(|p| p.iter().any(|&b| b));
-        if FreeAirCar::can_start(&start_car)
-            && in_free_air_oriented(start_car.phys.pos, start_car.phys.rot_mat, &hitbox_config)
-        {
-            let ball_r_sq =
-                if !ball_can_touch_tight(&start_car, start_ball, total_steps, can_boost, true) {
-                    -1.0
-                } else {
-                    ball_sweep_radius_sq(start_ball, total_steps)
-                };
-            let bp = start_ball.phys.pos;
-            if ball_r_sq < 0.0 || (start_car.phys.pos - bp).length_squared() > ball_r_sq {
-                let mut fast = FreeAirCar::new(start_car, hitbox_config);
-                let mut ok = true;
-                if held_before {
-                    let mut rel = base;
-                    rel.boost = boost_at(profile, resume as u64);
-                    rel.jump = false;
-                    fast.step_tick(rel);
-                    if !in_free_air_oriented(
-                        fast.state.phys.pos,
-                        fast.state.phys.rot_mat,
-                        &hitbox_config,
-                    ) || (ball_r_sq >= 0.0
-                        && (fast.state.phys.pos - bp).length_squared() <= ball_r_sq)
-                    {
-                        ok = false;
-                    }
-                }
-                if ok {
-                    let mut after = Vec::with_capacity((horizon - dodge_tick + 1) as usize);
-                    for tick in dodge_tick..=horizon {
-                        let mut controls = base;
-                        controls.boost = boost_at(profile, tick);
-                        controls.jump = false;
-                        if tick == dodge_tick {
-                            controls.jump = true;
-                            controls.pitch = pitch;
-                            controls.yaw = yaw;
-                            controls.roll = 0.0;
-                        } else {
-                            let sign = fast.state.flip_rel_torque.y.signum();
-                            controls.pitch = cancel * sign;
-                        }
-                        fast.step_tick(controls);
-                        if !in_free_air_oriented(
-                            fast.state.phys.pos,
-                            fast.state.phys.rot_mat,
-                            &hitbox_config,
-                        ) || (ball_r_sq >= 0.0
-                            && (fast.state.phys.pos - bp).length_squared() <= ball_r_sq)
-                        {
-                            ok = false;
-                            break;
-                        }
-                        let mut end = fast.state;
-                        let speed = end.phys.ang_vel.length();
-                        if speed > 5.5 {
-                            end.phys.ang_vel *= 5.5 / speed;
-                        }
-                        after.push(end);
-                    }
-                    if ok {
-                        return after;
-                    }
-                }
-            }
-        }
-        if held_before {
-            scratch.set_ball_state(path_ball[resume - 1]);
-            seed_car(scratch, path[resume - 1], path_ticks[resume - 1]);
-            let mut rel = base;
-            rel.boost = boost_at(profile, resume as u64);
-            rel.jump = false;
-            scratch.set_car_controls(0, rel);
-            scratch.step_tick();
-        } else {
-            scratch.set_ball_state(path_ball[resume]);
-            seed_car(scratch, path[resume], path_ticks[resume]);
-        }
-        if scratch.get_car_state(0).is_on_ground() {
-            return Vec::new();
-        }
-        let mut after = Vec::with_capacity((horizon - dodge_tick + 1) as usize);
-        for tick in dodge_tick..=horizon {
-            let mut controls = base;
-            controls.boost = boost_at(profile, tick);
-            controls.jump = false;
-            if tick == dodge_tick {
-                controls.jump = true;
-                controls.pitch = pitch;
-                controls.yaw = yaw;
-                controls.roll = 0.0;
-            } else {
-                let sign = scratch.get_car_state(0).flip_rel_torque.y.signum();
-                controls.pitch = cancel * sign;
-            }
-            scratch.set_car_controls(0, controls);
-            scratch.step_tick();
-            let mut end = *scratch.get_car_state(0);
-            let speed = end.phys.ang_vel.length();
-            if speed > 5.5 {
-                end.phys.ang_vel *= 5.5 / speed;
-            }
-            after.push(end);
-        }
-        after
-    };
-    let search_profile = |scratch: &mut Arena, profile: Option<&[bool]>| {
-        let (full, rel_opt) = build_no_dodge(scratch, profile);
-        let (ref path, ref path_ticks, ref path_ball) = full;
-        let mut chosen: Option<(usize, u64, f32, bool)> = None;
-        for second_idx in 1..fresh.len() {
-            let second = fresh[second_idx];
-            let horizon = second.0;
-            let (lo, hi) = (
-                (frame_tick - gap).max(1),
-                frame_tick.min(second.0 as i64 - 1),
-            );
-            let first_err_on = |pre: &[CarState],
-                                after: Option<&[CarState]>,
-                                dodge_tick: u64|
-             -> Option<(u64, f32)> {
-                let target = &first_fresh_state;
-                let mut best_tick: Option<(u64, f32)> = None;
-                for tb in lo.max(1) as u64..=hi.max(0) as u64 {
-                    let st = if tb < dodge_tick {
-                        &pre[tb as usize]
-                    } else if let Some(after) = after {
-                        &after[(tb - dodge_tick) as usize]
-                    } else {
-                        &pre[tb as usize]
-                    };
-                    let error =
-                        (st.phys.pos - target.0).length() + 0.1 * (st.phys.vel - target.1).length();
-                    if best_tick.is_none_or(|(_, e)| error < e - 1e-4) {
-                        best_tick = Some((tb, error));
-                    }
-                }
-                best_tick
-            };
-            let both = second_idx == 1
-                && ctx.fit_on_next_update
-                && ctx.dodge_first_update_tick
-                && lo <= hi;
-            let no_dodge_end = &path[horizon as usize];
-            let mut no_dodge_err = (no_dodge_end.phys.pos - second.1).length()
-                + 0.1 * (no_dodge_end.phys.vel - second.2).length();
-            if both {
-                no_dodge_err += first_err_on(path, None, horizon + 1).map_or(0.0, |(_, e)| e);
-            }
-            if let Some((ref rel_path, _, _)) = rel_opt {
-                let rel_end = &rel_path[horizon as usize];
-                let mut rel_err = (rel_end.phys.pos - second.1).length()
-                    + 0.1 * (rel_end.phys.vel - second.2).length();
-                if both {
-                    rel_err += first_err_on(rel_path, None, horizon + 1).map_or(0.0, |(_, e)| e);
-                }
-                no_dodge_err = no_dodge_err.min(rel_err);
-            }
-            let mut best: Option<(u64, f32)> = None;
-            let start_search = if second_idx == 1 {
-                1
-            } else {
-                // Earlier target matched no-dodge, so start from the prior target (minus a small margin).
-                fresh[second_idx - 1].0.saturating_sub(2).max(1)
-            };
-            for dodge_tick in start_search..=horizon {
-                let after = run_with(
-                    scratch,
-                    (path, path_ticks, path_ball),
-                    profile,
-                    dodge_tick,
-                    horizon,
-                    0.0,
-                );
-                let Some(end) = after.last() else {
-                    continue;
-                };
-                let mut error =
-                    (end.phys.pos - second.1).length() + 0.1 * (end.phys.vel - second.2).length();
-                if both {
-                    error += first_err_on(path, Some(&after), dodge_tick).map_or(0.0, |(_, e)| e);
-                }
-                if error.is_finite() && best.is_none_or(|(_, e)| error < e - 1e-4) {
-                    best = Some((dodge_tick, error));
-                }
-            }
-            let full_beats = best.is_some_and(|(_, e)| e < no_dodge_err - 1.0);
-            // When `full` (holding jump through `dodge_tick - 2`) either misses the dodge or leaves a large
-            // residual (>5 UU) on a short-tap flip, also search on `rel_opt` (immediate release, matching
-            // `hold_offset = None`) so short-tap flips are not skipped or mis-timed.
-            let mut rel_best: Option<(u64, f32)> = None;
-            if let Some((ref rel_path, ref rel_ticks, ref rel_ball)) = rel_opt
-                && (!full_beats || best.is_some_and(|(_, e)| e > 5.0))
-            {
-                for dodge_tick in start_search..=horizon {
-                    let after = run_with(
-                        scratch,
-                        (rel_path, rel_ticks, rel_ball),
-                        profile,
-                        dodge_tick,
-                        horizon,
-                        0.0,
-                    );
-                    let Some(end) = after.last() else {
-                        continue;
-                    };
-                    let mut error = (end.phys.pos - second.1).length()
-                        + 0.1 * (end.phys.vel - second.2).length();
-                    if both {
-                        error += first_err_on(rel_path, Some(&after), dodge_tick)
-                            .map_or(0.0, |(_, e)| e);
-                    }
-                    if error.is_finite() && rel_best.is_none_or(|(_, e)| error < e - 1e-4) {
-                        rel_best = Some((dodge_tick, error));
-                    }
-                }
-            }
-            if let Some((rdt, rerr)) = rel_best
-                && rerr < no_dodge_err - 1.0
-                && ((!full_beats && rerr < 12.0)
-                    || best.is_some_and(|(_, ferr)| rerr < ferr * 0.50 && rerr < ferr - 3.0))
-            {
-                chosen = Some((second_idx, rdt, rerr, true));
-                break;
-            }
-            let Some((dodge_tick, best_err)) = best else {
-                continue;
-            };
-            // If dodging improves meaningfully over no-dodge, this update holds the dodge.
-            if best_err < no_dodge_err - 1.0 {
-                chosen = Some((second_idx, dodge_tick, best_err, false));
-                break;
-            }
-        }
-        chosen.map(|(si, dt, err, used_rel)| (si, dt, err, used_rel, full, rel_opt))
-    };
-    let base_fit = search_profile(scratch, None);
-    // For leading cars (`wide.is_some()`) with available boost, check whether a post-origin shifted
-    // boost switch (`origin_tick <= e.1 + base_shift < tau`, matching `Simulator::switches`) explains
-    // the flip trajectory substantially better than holding `base.boost` constant.
-    let shifted_boost = car_shift
-        .filter(|&s| s >= WIDE_MIN_SHIFT && state.boost > 0.0)
-        .and_then(|base_shift| {
-            let last_fresh_frame = *fresh_frames.last().unwrap();
-            let entries = control_entries_wide(
-                ctx,
-                index,
-                last_fresh_frame,
-                car,
-                false,
-                Some((origin_tick, (base_shift + 18).min(44))),
-            );
-            let prof: Vec<bool> = (1..=max_horizon)
+
+    let base_fit = env.search_profile(scratch, None);
+    let sh_boost = car_shift
+        .filter(|&s| s >= WIDE_MIN_SHIFT && q.state.boost > 0.0)
+        .and_then(|bs| {
+            let wb = Some((origin, (bs + 18).min(44)));
+            let entries =
+                control_entries_wide(ctx, q.index, *fframes.last().unwrap(), q.car, false, wb);
+            let prof: Vec<bool> = (1..=max_h)
                 .map(|step| {
-                    let tau = origin_tick + step as i64;
-                    let j = entries.partition_point(|e| e.1 + base_shift < tau);
-                    if j > 0 && entries[j - 1].1 + base_shift >= origin_tick {
+                    let j = entries.partition_point(|e| e.1 + bs < origin + step as i64);
+                    if j > 0 && entries[j - 1].1 + bs >= origin {
                         entries[j - 1].5
                     } else {
                         base.boost
@@ -526,264 +433,114 @@ pub(in crate::infer) fn fit_dodge_start(
                 .collect();
             prof.iter().any(|&b| b != base.boost).then_some(prof)
         });
-    let mut use_shifted = false;
-    let (second_idx, mut dodge_tick, used_rel, full_no_dodge, rel_no_dodge) =
-        if let Some(ref prof) = shifted_boost {
-            let sh_fit = search_profile(scratch, Some(prof));
-            let adopt = match (&base_fit, &sh_fit) {
-                (None, Some((_, _, sh_err, _, _, _))) => *sh_err < 15.0,
-                (Some((bi, _, b_err, _, _, _)), Some((si, _, s_err, _, _, _))) => {
-                    if si == bi {
-                        *s_err < *b_err - 1.0 && *s_err < *b_err * 0.85
-                    } else {
-                        *s_err < *b_err - 5.0 && *s_err < *b_err * 0.50
-                    }
-                }
-                _ => false,
-            };
-            if adopt {
-                use_shifted = true;
-                let (si, dt, _, ur, full, rel) = sh_fit.unwrap();
-                (si, dt, ur, full, rel)
-            } else {
-                let (si, dt, _, ur, full, rel) = base_fit?;
-                (si, dt, ur, full, rel)
-            }
-        } else {
-            let (si, dt, _, ur, full, rel) = base_fit?;
-            (si, dt, ur, full, rel)
-        };
-    let active_boost: Option<&[bool]> = if use_shifted {
-        shifted_boost.as_deref()
-    } else {
-        None
-    };
-    let second = fresh[second_idx];
-    let horizon = second.0;
-    let (lo, hi) = (
-        (frame_tick - gap).max(1),
-        frame_tick.min(second.0 as i64 - 1),
-    );
-    let both = second_idx == 1 && ctx.fit_on_next_update && ctx.dodge_first_update_tick && lo <= hi;
-    // When jump is already held at `index`, fit exact `hold_offset` at the chosen `dodge_tick` so
-    // `PendingDodge::hold_until` matches the replay's jump release instead of dropping immediately or
-    // over-holding into a short-tap flip. When immediate release (`h = 0`) wins on a clean `full` fit,
-    // leave `dodge_tick` and the baseline pre-dodge path untouched so `first_update` / `align_contacts`
-    // never drift; when the high-residual `rel` fallback rescued a short-tap flip, keep `rel_nd`.
-    let mut hold_offset: Option<u64> = None;
-    let (path, path_ticks, path_ball) = if let Some(rel_nd) = rel_no_dodge {
-        if used_rel {
-            rel_nd
-        } else {
-            let min_owed = 3u64.saturating_sub(u64::from(state.jump_ticks));
-            let max_left = 24u64.saturating_sub(u64::from(state.jump_ticks));
-            let max_h = dodge_tick.saturating_sub(2).min(max_left);
-            if dodge_tick >= 2 && max_h > min_owed {
-                let score_pre = |scratch: &mut Arena, pre: &NoDodge| -> Option<f32> {
-                    let after = run_with(
-                        scratch,
-                        (&pre.0, &pre.1, &pre.2),
-                        active_boost,
-                        dodge_tick,
-                        horizon,
-                        0.0,
-                    );
-                    let end = after.last()?;
-                    let mut err = (end.phys.pos - second.1).length()
-                        + 0.1 * (end.phys.vel - second.2).length();
-                    if both {
-                        let mut best_first = f32::INFINITY;
-                        for tb in lo.max(1) as u64..=hi.max(0) as u64 {
-                            let st = if tb < dodge_tick {
-                                &pre.0[tb as usize]
-                            } else {
-                                &after[(tb - dodge_tick) as usize]
-                            };
-                            let e = (st.phys.pos - first_fresh_state.0).length()
-                                + 0.1 * (st.phys.vel - first_fresh_state.1).length();
-                            if e < best_first {
-                                best_first = e;
-                            }
-                        }
-                        if best_first.is_finite() {
-                            err += best_first;
-                        }
-                    } else {
-                        for u in &fresh[1..second_idx] {
-                            if u.0 < dodge_tick {
-                                let st = &pre.0[u.0 as usize];
-                                err += (st.phys.pos - u.1).length()
-                                    + 0.1 * (st.phys.vel - u.2).length();
-                            }
-                        }
-                    }
-                    err.is_finite().then_some(err)
-                };
-                let err_zero = score_pre(scratch, &rel_nd);
-                let mut best_held: Option<(u64, f32)> = None;
-                for h in (min_owed + 1)..=max_h {
-                    let pre_h =
-                        build_pre_hold(scratch, &full_no_dodge, active_boost, h, dodge_tick);
-                    if let Some(e) = score_pre(scratch, &pre_h)
-                        && best_held.is_none_or(|(_, b)| e < b - 1e-4)
-                    {
-                        best_held = Some((h, e));
-                    }
-                }
-                let pick_held = match (err_zero, best_held) {
-                    (None, Some(_)) => true,
-                    (Some(e0), Some((_, eh))) => eh < e0 - 0.5 && eh < e0 * 0.85,
-                    _ => false,
-                };
-                if pick_held && let Some((h, _)) = best_held {
-                    hold_offset = Some(h);
-                    build_pre_hold(scratch, &full_no_dodge, active_boost, h, max_horizon)
+    let mut use_sh = false;
+    let (si, mut dt, _, ur, full_nd, rel_nd) = if let Some(ref prof) = sh_boost {
+        let sh_fit = env.search_profile(scratch, Some(prof));
+        let adopt = match (&base_fit, &sh_fit) {
+            (None, Some((_, _, se, ..))) => *se < 15.0,
+            (Some((bi, _, be, ..)), Some((si, _, se, ..))) => {
+                if si == bi {
+                    *se < *be - 1.0 && *se < *be * 0.85
                 } else {
-                    full_no_dodge
+                    *se < *be - 5.0 && *se < *be * 0.50
                 }
-            } else {
-                full_no_dodge
             }
+            _ => false,
+        };
+        if adopt {
+            use_sh = true;
+            sh_fit?
+        } else {
+            base_fit?
         }
     } else {
-        full_no_dodge
+        base_fit?
     };
-    let run_all =
-        |scratch: &mut Arena, dodge_tick: u64, horizon: u64, cancel: f32| -> Vec<CarState> {
-            run_with(
-                scratch,
-                (&path, &path_ticks, &path_ball),
-                active_boost,
-                dodge_tick,
-                horizon,
-                cancel,
-            )
-        };
-    let first_error = |after: &[CarState], dodge_tick: u64| -> Option<(u64, f32)> {
-        let target = &first_fresh_state;
-        let mut best_tick: Option<(u64, f32)> = None;
-        for tb in lo.max(1) as u64..=hi.max(0) as u64 {
-            let st = if tb < dodge_tick {
-                &path[tb as usize]
-            } else {
-                &after[(tb - dodge_tick) as usize]
-            };
-            let error = (st.phys.pos - target.0).length() + 0.1 * (st.phys.vel - target.1).length();
-            if best_tick.is_none_or(|(_, e)| error < e - 1e-4) {
-                best_tick = Some((tb, error));
-            }
-        }
-        best_tick
-    };
-    // When not boosting (so orientation/flip-cancel does not confound translation) and a clean 3rd update
-    // lies within `max_horizon`, use its Z-damping (`flip_time >= 0.15 s`) and continued trajectory to break
-    // `+-1..2` tick ambiguities on `dodge_tick` without degrading `second`, crossing `tick_b`, or shifting
-    // `first_update`'s tick.
-    let any_boost = base.boost || active_boost.is_some_and(|p| p.iter().any(|&b| b));
-    if !any_boost
-        && let Some(&third) = fresh.get(second_idx + 1)
-        && third.0 > horizon
+    let ab = use_sh.then_some(sh_boost.as_deref()).flatten();
+    let sec = fresh[si];
+    let (hor, win) = (sec.0, env.win(si, sec.0));
+    let (nd, hold_offset) = env.pick_hold(scratch, (si, dt, ur), ab, full_nd, rel_nd);
+
+    let any_b = base.boost || ab.is_some_and(|p| p.iter().any(|&b| b));
+    if !any_b
+        && let Some(&third) = fresh.get(si + 1)
+        && third.0 > hor
     {
-        let score_2 = |after: &[CarState], dt: u64| -> Option<f32> {
-            let idx2 = (horizon.checked_sub(dt)?) as usize;
-            let end = after.get(idx2)?;
-            let e = (end.phys.pos - second.1).length() + 0.1 * (end.phys.vel - second.2).length();
-            e.is_finite().then_some(e)
+        let sc2 = |a: &[CarState], d: u64| {
+            a.get(hor.checked_sub(d)? as usize)
+                .map(|e| pos_vel_err(e, sec.1, sec.2))
+                .filter(|e| e.is_finite())
         };
-        let base_after3 = run_all(scratch, dodge_tick, third.0, 0.0);
-        if let Some(end3) = base_after3.last()
+        let ba3 = env.run_with(scratch, &nd, ab, (dt, third.0, 0.0));
+        let fe = |a: &[_], d| {
+            win.and_then(|(lo, hi)| env.first_err(&nd.0, Some(a), d, lo, hi).map(|x| x.0))
+        };
+        if let Some(end3) = ba3.last()
             && !end3.is_on_ground()
             && !end3.wheels_with_contact().iter().any(Option::is_some)
-            && let Some(base_e2) = score_2(&base_after3, dodge_tick)
+            && let Some(be2) = sc2(&ba3, dt)
         {
-            let base_tb = both
-                .then(|| first_error(&base_after3, dodge_tick).map(|(tb, _)| tb))
-                .flatten();
-            let base_def = dodge_tick > tick_b;
-            let base_e3 =
-                (end3.phys.pos - third.1).length() + 0.1 * (end3.phys.vel - third.2).length();
-            let base_xy3 = (end3.phys.pos - third.1).truncate().length();
-            if base_e3.is_finite() && base_e3 < 40.0 && base_xy3 < 25.0 && base_e3 > 1.5 {
+            let btb = fe(&ba3, dt);
+            let (bdef, be3, bxy3) = (
+                dt > tick_b,
+                pos_vel_err(end3, third.1, third.2),
+                (end3.phys.pos - third.1).truncate().length(),
+            );
+            if be3.is_finite() && be3 < 40.0 && bxy3 < 25.0 && be3 > 1.5 {
                 let min_dt = hold_offset.map_or(1, |h| h + 2);
-                let dt_lo = dodge_tick.saturating_sub(2).max(min_dt);
-                let dt_hi = (dodge_tick + 2).min(horizon);
-                let mut best_dt = dodge_tick;
-                let mut best_e3 = base_e3;
-                for dt in dt_lo..=dt_hi {
-                    if dt == dodge_tick || (dt > tick_b) != base_def {
+                let (mut bdt, mut best_e3) = (dt, be3);
+                for cdt in dt.saturating_sub(2).max(min_dt)..=(dt + 2).min(hor) {
+                    if cdt == dt || (cdt > tick_b) != bdef {
                         continue;
                     }
-                    let after3 = run_all(scratch, dt, third.0, 0.0);
-                    let Some(c_end3) = after3.last() else {
-                        continue;
-                    };
-                    if c_end3.is_on_ground()
-                        || c_end3.wheels_with_contact().iter().any(Option::is_some)
-                    {
+                    let a3 = env.run_with(scratch, &nd, ab, (cdt, third.0, 0.0));
+                    let Some(ce3) = a3.last() else { continue };
+                    if ce3.is_on_ground() || ce3.wheels_with_contact().iter().any(Option::is_some) {
                         continue;
                     }
-                    let Some(c_e2) = score_2(&after3, dt) else {
-                        continue;
-                    };
-                    if c_e2 > base_e2 + 0.8 {
+                    let Some(ce2) = sc2(&a3, cdt) else { continue };
+                    if ce2 > be2 + 0.8 || btb.is_some_and(|b| fe(&a3, cdt) != Some(b)) {
                         continue;
                     }
-                    if let Some(btb) = base_tb
-                        && first_error(&after3, dt).map(|(tb, _)| tb) != Some(btb)
-                    {
-                        continue;
-                    }
-                    let c_e3 = (c_end3.phys.pos - third.1).length()
-                        + 0.1 * (c_end3.phys.vel - third.2).length();
-                    if c_e3.is_finite()
-                        && c_e3 < base_e3 - 1.5
-                        && c_e3 < base_e3 * 0.75
-                        && c_e3 < best_e3 - 1e-4
-                    {
-                        best_dt = dt;
-                        best_e3 = c_e3;
+                    let e3 = pos_vel_err(ce3, third.1, third.2);
+                    if e3.is_finite() && e3 < be3 - 1.5 && e3 < be3 * 0.75 && e3 < best_e3 - 1e-4 {
+                        (bdt, best_e3) = (cdt, e3);
                     }
                 }
-                dodge_tick = best_dt;
+                dt = bdt;
             }
         }
     }
-    // A start after the next update is not driven here (that update resets the state); the trigger at the
-    // activation frame applies instead.
-    let mut deferred = dodge_tick > tick_b;
-    let cancel = refine_cancel(|cancel| {
-        let after = run_all(scratch, dodge_tick, horizon, cancel);
-        let Some(end) = after.last() else {
-            return f32::INFINITY;
-        };
-        (end.phys.ang_vel - second.3).length()
+
+    let mut deferred = dt > tick_b;
+    let cancel = refine_cancel(|c| {
+        env.run_with(scratch, &nd, ab, (dt, hor, c))
+            .last()
+            .map_or(f32::INFINITY, |e| (e.phys.ang_vel - sec.3).length())
     })?;
-    // The first update after the activation has no chained tick (a dodge breaks the motion the chains rely
-    // on), so its tick is only known to lie within the frame gap before its frame: with the start and cancel
-    // fitted on the second update, the tick in that range at which the fitted path reproduces this update
-    // (position and velocity) is its tick. Only override when the dodge actually precedes the first update.
-    let mut first_update = None;
-    if ctx.dodge_first_update_tick && lo <= hi && dodge_tick <= hi as u64 {
-        let after = run_all(scratch, dodge_tick, horizon, cancel);
+    let mut first_upd = None;
+    let (lo, hi) = ((ftick - gap).max(1), ftick.min(hor as i64 - 1));
+    if ctx.dodge_first_update_tick && lo <= hi && dt <= hi as u64 {
+        let after = env.run_with(scratch, &nd, ab, (dt, hor, cancel));
         if !after.is_empty()
-            && let Some((tb, _)) = first_error(&after, dodge_tick)
+            && let Some((tb, _)) = env.first_err(&nd.0, Some(&after), dt, lo as u64, hi as u64)
         {
-            first_update = Some((first_frame, (frame_tick - tb as i64).max(0) as u64, tb));
-            deferred = dodge_tick > tb;
+            first_upd = Some((first_frame, (ftick - tb as i64).max(0) as u64, tb));
+            deferred = dt > tb;
         }
     }
     Some(DodgePlan {
-        activation_frame,
-        start_offset: dodge_tick,
-        duration: match first_update {
+        activation_frame: act_frame,
+        start_offset: dt,
+        duration: match first_upd {
             Some((_, _, tb)) if !deferred => tb,
-            _ if deferred => second.0,
+            _ if deferred => sec.0,
             _ => tick_b,
         },
         pitch,
         yaw,
         cancel,
-        first_update: first_update.map(|(frame, before, _)| (frame, before)),
+        first_update: first_upd.map(|(f, b, _)| (f, b)),
         hold_offset,
     })
 }

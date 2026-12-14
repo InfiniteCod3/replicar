@@ -5,17 +5,10 @@ use crate::shared::Aabb;
 pub enum CollisionFilterGroups {
     Default = 1,
     Static = (1 << 1),
-    HoopsNet = (1 << 2),
-    DropshotTile = (1 << 3),
-    DropshotFloor = (1 << 4),
 }
 
 impl CollisionFilterGroups {
-    pub const ALL: u8 = Self::Default as u8
-        | Self::Static as u8
-        | Self::HoopsNet as u8
-        | Self::DropshotTile as u8
-        | Self::DropshotFloor as u8;
+    pub const ALL: u8 = Self::Default as u8 | Self::Static as u8;
 }
 
 impl BitOrAssign<CollisionFilterGroups> for u8 {

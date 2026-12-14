@@ -29,18 +29,14 @@ fn has_neg_zero(v: Vec3A) -> bool {
 /// `car_up` must be finite and nonzero. Normalize its contribution when
 /// constructing the quaternion. The caller supplies the chassis basis.
 #[inline]
-pub(super) fn steered_right_column(car_up: Vec3A, car_right: Vec3A, steer_angle: f32) -> Vec3A {
+pub fn steered_right_column(car_up: Vec3A, car_right: Vec3A, steer_angle: f32) -> Vec3A {
     steered_right_column_exact::<false>(car_up, car_right, steer_angle)
 }
 
 /// Inline exact steered right column without a `#[target_feature]` boundary.
 /// Callers on `x86_64` must execute inside `#[target_feature(enable = "fma")]`.
 #[inline(always)]
-pub(super) fn steered_right_column_inline(
-    car_up: Vec3A,
-    car_right: Vec3A,
-    steer_angle: f32,
-) -> Vec3A {
+pub fn steered_right_column_inline(car_up: Vec3A, car_right: Vec3A, steer_angle: f32) -> Vec3A {
     steered_right_column_exact::<true>(car_up, car_right, steer_angle)
 }
 
@@ -87,11 +83,7 @@ fn steered_right_column_exact<const INLINE_FMA: bool>(
 
 /// Fast Taylor steered right column for `step_tick_probe` (`QUANTIZE == false`).
 #[inline(always)]
-pub(super) fn steered_right_column_fast(
-    car_up: Vec3A,
-    car_right: Vec3A,
-    steer_angle: f32,
-) -> Vec3A {
+pub fn steered_right_column_fast(car_up: Vec3A, car_right: Vec3A, steer_angle: f32) -> Vec3A {
     let half_angle = steer_angle * 0.5;
     if half_angle == 0.0 {
         return car_right;

@@ -158,22 +158,12 @@ impl BoostPadGeometry {
         }
     }
 
-    /// Return the shared default geometry for `game_mode`.
-    ///
-    /// Soccar, Heatseeker, and Snowday use the Soccar positions. Hoops has its
-    /// own positions. These two layouts are the only process-wide entries.
+    /// Return the shared default geometry for Soccar.
     pub fn default_for(game_mode: GameMode) -> Arc<Self> {
         static SOCCAR: OnceLock<Arc<BoostPadGeometry>> = OnceLock::new();
-        static HOOPS: OnceLock<Arc<BoostPadGeometry>> = OnceLock::new();
-
-        let cell = if game_mode == GameMode::Hoops {
-            &HOOPS
-        } else {
-            &SOCCAR
-        };
 
         Arc::clone(
-            cell.get_or_init(|| Arc::new(Self::from_configs(&default_pad_configs(game_mode)))),
+            SOCCAR.get_or_init(|| Arc::new(Self::from_configs(&default_pad_configs(game_mode)))),
         )
     }
 

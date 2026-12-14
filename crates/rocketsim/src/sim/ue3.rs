@@ -21,7 +21,7 @@ use std::f32::consts::PI;
 
 use glam::{Mat3A, Quat, Vec3A};
 use quaternion::quat_to_rotator;
-pub(crate) use quaternion::{axes as quat_axes, rotate as quat_rotate};
+pub use quaternion::{axes as quat_axes, rotate as quat_rotate};
 
 use crate::{bullet::linear_math::basis_columns_from_quat, shared::round_ties_even};
 
@@ -45,7 +45,7 @@ pub(crate) struct Rotator {
 /// Evaluate its sine in `f64`, then convert the result to `f32`.
 #[inline]
 #[must_use]
-pub(crate) fn sin_tab(j: i32) -> f32 {
+pub fn sin_tab(j: i32) -> f32 {
     let j = j as f32;
     let angle = ((j + j) * PI) * (1.0 / 16384.0);
     f64::from(angle).sin() as f32
@@ -54,7 +54,7 @@ pub(crate) fn sin_tab(j: i32) -> f32 {
 /// Sine-table value for an angle in 65536 units per turn.
 #[inline]
 #[must_use]
-pub(crate) fn rotator_sin(angle: i32) -> f32 {
+pub fn rotator_sin(angle: i32) -> f32 {
     sin_tab((angle >> 2) & 0x3FFF)
 }
 
@@ -65,7 +65,7 @@ pub(crate) fn rotator_sin(angle: i32) -> f32 {
 /// Both inputs must be finite.
 #[inline]
 #[must_use]
-pub(crate) fn rotator_units(y: f32, x: f32) -> i32 {
+pub fn rotator_units(y: f32, x: f32) -> i32 {
     let units = (y.atan2(x) * 32768.0) / PI;
     (round_ties_even(units + units + 0.5) as i32) >> 1
 }
@@ -77,7 +77,7 @@ pub(crate) fn rotator_units(y: f32, x: f32) -> i32 {
 /// does not double and offset the result before rounding.
 #[inline]
 #[must_use]
-pub(crate) fn dodge_yaw_units(y: f32, x: f32) -> i32 {
+pub fn dodge_yaw_units(y: f32, x: f32) -> i32 {
     let units = y.atan2(x) * (32768.0 / PI);
     round_ties_even(units) as i32
 }
@@ -151,7 +151,7 @@ pub(crate) fn spawn_basis(yaw: f32, orange: bool) -> Mat3A {
 /// table. Preserve the single-precision angle conversions.
 #[inline]
 #[must_use]
-pub(crate) fn rotator_forward(forward: Vec3A) -> Vec3A {
+pub fn rotator_forward(forward: Vec3A) -> Vec3A {
     let yaw = rotator_units(forward.y, forward.x);
     let xy = f64::from(forward.y * forward.y + forward.x * forward.x).sqrt() as f32;
     let pitch = rotator_units(forward.z, xy);
@@ -168,7 +168,7 @@ pub(crate) fn rotator_forward(forward: Vec3A) -> Vec3A {
 /// Convert the quaternion to a rotator. Then evaluate the rotator up axis.
 #[inline]
 #[must_use]
-pub(crate) fn auto_flip_up(q: Quat) -> Vec3A {
+pub fn auto_flip_up(q: Quat) -> Vec3A {
     rotator_up_axis(quat_to_rotator(q))
 }
 
@@ -179,7 +179,7 @@ pub(crate) fn auto_flip_up(q: Quat) -> Vec3A {
 /// the quarter-turn offset.
 #[inline]
 #[must_use]
-pub(crate) fn dodge_direction(forward: Vec3A) -> Vec3A {
+pub fn dodge_direction(forward: Vec3A) -> Vec3A {
     let yaw = dodge_yaw_units(forward.y, forward.x);
     Vec3A::new(rotator_sin(yaw + QUARTER_TURN), rotator_sin(yaw), 0.0)
 }

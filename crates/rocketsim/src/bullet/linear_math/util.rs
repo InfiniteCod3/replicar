@@ -1,12 +1,12 @@
 use std::f32::consts::FRAC_1_SQRT_2;
 
-use glam::{Mat3A, Vec3A, Vec3Swizzles, Vec4};
+use glam::{Mat3A, Vec3A, Vec3Swizzles};
 
 /// Cross product with a separate round for each product.
 ///
 /// `Vec3A::cross` can fuse one product with the subtraction on some targets.
 #[inline]
-pub(crate) fn cross_unfused(a: Vec3A, b: Vec3A) -> Vec3A {
+pub fn cross_unfused(a: Vec3A, b: Vec3A) -> Vec3A {
     a.yzx() * b.zxy() - a.zxy() * b.yzx()
 }
 
@@ -15,7 +15,7 @@ pub(crate) fn cross_unfused(a: Vec3A, b: Vec3A) -> Vec3A {
 /// Scale the rows before the final product. Scaling the columns first yields
 /// the transpose in exact arithmetic but can give different `f32` bits.
 #[inline]
-pub(crate) fn world_inverse_inertia(basis: Mat3A, local: Vec3A) -> Mat3A {
+pub fn world_inverse_inertia(basis: Mat3A, local: Vec3A) -> Mat3A {
     let mut scaled_rows = basis.transpose();
     scaled_rows.x_axis *= local;
     scaled_rows.y_axis *= local;
@@ -40,33 +40,4 @@ pub fn plane_space_1(n: Vec3A) -> Vec3A {
         let k = a.sqrt().recip();
         Vec3A::new(-n.y * k, n.x * k, 0.)
     }
-}
-
-pub fn max_dot(simd_points: &[[Vec4; 3]], points: &[Vec3A], direction: Vec3A) -> Vec3A {
-    let mut max_dot = f32::NEG_INFINITY;
-    let mut support_vertex = Vec3A::ZERO;
-
-    let dir_x = Vec4::splat(direction.x);
-    let dir_y = Vec4::splat(direction.y);
-    let dir_z = Vec4::splat(direction.z);
-
-    for (i, pts) in simd_points.iter().enumerate() {
-        let dots = pts[0] * dir_x + pts[1] * dir_y + pts[2] * dir_z;
-
-        let this_max_dot = dots.max_element();
-        if this_max_dot > max_dot {
-            max_dot = this_max_dot;
-            support_vertex = points[i * 4 + dots.max_position()];
-        }
-    }
-
-    for &point in &points[simd_points.len() * 4..] {
-        let dot = direction.dot(point);
-        if dot > max_dot {
-            support_vertex = point;
-            max_dot = dot;
-        }
-    }
-
-    support_vertex
 }

@@ -3,14 +3,15 @@
 
 use std::path::Path;
 
+use arrow_array::types::UInt8Type;
 use arrow_array::{
-    Array, BooleanArray, Float32Array, Int16Array, Int32Array, RecordBatch, UInt32Array,
-    UInt64Array,
+    Array, ArrayRef, BooleanArray, DictionaryArray, Float32Array, Int16Array, Int32Array,
+    RecordBatch, StringArray, UInt32Array, UInt64Array,
 };
 use arrow_schema::DataType;
 
 use crate::header::Header;
-use crate::read::{ReadError, read};
+use crate::read::{ReadError, col, missing, read};
 use crate::record::{Ball, Body, Car, CarInternals, Controls, State};
 use crate::{AirControlSource, CarStatus, FrameIndex, GroundControlSource};
 
@@ -22,301 +23,164 @@ pub struct StateRow {
     pub state: State,
 }
 
-fn missing(name: &str) -> ReadError {
-    ReadError::MissingColumn(name.to_owned())
+pub(crate) type ColRes<T> = Result<Vec<Option<T>>, ReadError>;
+
+fn get<'a, A: Array + 'static>(b: &'a RecordBatch, n: &str) -> Result<&'a A, ReadError> {
+    col(b.column_by_name(n), n)
 }
 
-/// A float column, decoding integers with the field's `scale`.
-fn floats(batch: &RecordBatch, name: &str) -> Result<Vec<Option<f32>>, ReadError> {
-    let schema = batch.schema();
-    let field = schema.field_with_name(name).map_err(|_| missing(name))?;
-    let column = batch.column_by_name(name).ok_or_else(|| missing(name))?;
-    let scale = field
-        .metadata()
-        .get("scale")
-        .and_then(|s| s.parse::<f64>().ok());
-    let values = match (field.data_type(), scale) {
-        (DataType::Float32, _) => {
-            let a = column
-                .as_any()
-                .downcast_ref::<Float32Array>()
-                .ok_or_else(|| missing(name))?;
-            a.iter().collect()
+fn sc(it: impl Iterator<Item = Option<f64>>, k: f64) -> Vec<Option<f32>> {
+    it.map(|v| v.map(|v| (v * k) as f32)).collect()
+}
+
+fn floats(b: &RecordBatch, n: &str) -> ColRes<f32> {
+    let s = b.schema();
+    let f = s.field_with_name(n).map_err(|_| missing(n))?;
+    let k: Option<f64> = f.metadata().get("scale").and_then(|v| v.parse().ok());
+    Ok(match (f.data_type(), k) {
+        (DataType::Float32, _) => get::<Float32Array>(b, n)?.iter().collect(),
+        (DataType::Int32, Some(k)) => {
+            sc(get::<Int32Array>(b, n)?.iter().map(|v| v.map(f64::from)), k)
         }
-        (DataType::Int32, Some(scale)) => {
-            let a = column
-                .as_any()
-                .downcast_ref::<Int32Array>()
-                .ok_or_else(|| missing(name))?;
-            a.iter()
-                .map(|v| v.map(|v| (f64::from(v) * scale) as f32))
-                .collect()
+        (DataType::Int16, Some(k)) => {
+            sc(get::<Int16Array>(b, n)?.iter().map(|v| v.map(f64::from)), k)
         }
-        (DataType::Int16, Some(scale)) => {
-            let a = column
-                .as_any()
-                .downcast_ref::<Int16Array>()
-                .ok_or_else(|| missing(name))?;
-            a.iter()
-                .map(|v| v.map(|v| (f64::from(v) * scale) as f32))
-                .collect()
-        }
-        _ => return Err(missing(name)),
+        _ => return Err(missing(n)),
+    })
+}
+
+fn bools(b: &RecordBatch, n: &str) -> ColRes<bool> {
+    Ok(get::<BooleanArray>(b, n)?.iter().collect())
+}
+
+macro_rules! cols {
+    ($b:expr, $p:expr, $f:ident => [$($k:expr),* $(,)?]) => { [$($f($b, &format!("{}_{}", $p, $k))?),*] };
+}
+
+macro_rules! map_rows {
+    ($n:expr, |$r:ident| $t:ident => $($k:ident : $v:expr),* $(,)?) => {
+        (0..$n).map(|$r| Some($t { $($k: $v),* })).collect()
     };
-    Ok(values)
 }
 
-fn typed<'a, A: Array + 'static>(batch: &'a RecordBatch, name: &str) -> Result<&'a A, ReadError> {
-    batch
-        .column_by_name(name)
-        .and_then(|c| c.as_any().downcast_ref::<A>())
-        .ok_or_else(|| missing(name))
+fn bodies(b: &RecordBatch, p: &str) -> Result<Vec<Option<Body>>, ReadError> {
+    let [px, py, pz, vx, vy, vz, wx, wy, wz, qx, qy, qz, qw] = cols!(b, p, floats => [
+        "position_x", "position_y", "position_z", "velocity_x", "velocity_y", "velocity_z",
+        "angular_velocity_x", "angular_velocity_y", "angular_velocity_z",
+        "rotation_x", "rotation_y", "rotation_z", "rotation_w"
+    ]);
+    Ok(map_rows! { b.num_rows(), |r| Body =>
+        position: [px[r]?, py[r]?, pz[r]?], velocity: [vx[r]?, vy[r]?, vz[r]?],
+        angular_velocity: [wx[r]?, wy[r]?, wz[r]?], rotation: [qx[r]?, qy[r]?, qz[r]?, qw[r]?],
+    })
 }
 
-fn bools(batch: &RecordBatch, name: &str) -> Result<Vec<Option<bool>>, ReadError> {
-    Ok(typed::<BooleanArray>(batch, name)?.iter().collect())
+fn controls(b: &RecordBatch, p: &str) -> Result<Vec<Option<Controls>>, ReadError> {
+    let [th, st, pi, ya, ro] = cols!(b, p, floats => ["throttle", "steer", "pitch", "yaw", "roll"]);
+    let [jp, bs, hb] = cols!(b, p, bools => ["jump", "boost", "handbrake"]);
+    Ok(map_rows! { b.num_rows(), |r| Controls =>
+        throttle: th[r]?, steer: st[r]?, pitch: pi[r]?, yaw: ya[r]?, roll: ro[r]?,
+        jump: jp[r]?, boost: bs[r]?, handbrake: hb[r]?,
+    })
 }
 
-/// The columns of one body, by row.
-fn bodies(batch: &RecordBatch, prefix: &str) -> Result<Vec<Option<Body>>, ReadError> {
-    let get = |quantity: &str, components: &[&str]| -> Result<Vec<Vec<Option<f32>>>, ReadError> {
-        components
-            .iter()
-            .map(|c| floats(batch, &format!("{prefix}_{quantity}_{c}")))
-            .collect()
-    };
-    let position = get("position", &["x", "y", "z"])?;
-    let velocity = get("velocity", &["x", "y", "z"])?;
-    let angular = get("angular_velocity", &["x", "y", "z"])?;
-    let rotation = get("rotation", &["x", "y", "z", "w"])?;
-    Ok((0..batch.num_rows())
-        .map(|r| {
-            let three = |v: &Vec<Vec<Option<f32>>>| -> Option<[f32; 3]> {
-                Some([v[0][r]?, v[1][r]?, v[2][r]?])
-            };
-            Some(Body {
-                position: three(&position)?,
-                velocity: three(&velocity)?,
-                angular_velocity: three(&angular)?,
-                rotation: [
-                    rotation[0][r]?,
-                    rotation[1][r]?,
-                    rotation[2][r]?,
-                    rotation[3][r]?,
-                ],
-            })
-        })
-        .collect())
-}
-
-fn controls(batch: &RecordBatch, prefix: &str) -> Result<Vec<Option<Controls>>, ReadError> {
-    let axes = ["throttle", "steer", "pitch", "yaw", "roll"]
-        .iter()
-        .map(|n| floats(batch, &format!("{prefix}_{n}")))
-        .collect::<Result<Vec<_>, _>>()?;
-    let buttons = ["jump", "boost", "handbrake"]
-        .iter()
-        .map(|n| bools(batch, &format!("{prefix}_{n}")))
-        .collect::<Result<Vec<_>, _>>()?;
-    Ok((0..batch.num_rows())
-        .map(|r| {
-            Some(Controls {
-                throttle: axes[0][r]?,
-                steer: axes[1][r]?,
-                pitch: axes[2][r]?,
-                yaw: axes[3][r]?,
-                roll: axes[4][r]?,
-                jump: buttons[0][r]?,
-                boost: buttons[1][r]?,
-                handbrake: buttons[2][r]?,
-            })
-        })
-        .collect())
-}
-
-/// Player `p`'s cars, by row (`None` where the player has no car).
-fn cars(batch: &RecordBatch, p: usize) -> Result<Vec<Option<Car>>, ReadError> {
-    let prefix = format!("car_{p}");
-    let name = |field: &str| format!("{prefix}_{field}");
-    let body = bodies(batch, &prefix)?;
-    let boost = floats(batch, &name("boost"))?;
-    let control = controls(batch, &name("controls"))?;
-    let previous = controls(batch, &name("previous_controls"))?;
-    let flag = |f: &str| bools(batch, &name(f));
-    let timer = |f: &str| floats(batch, &name(f));
-    let flags = [
-        "is_on_ground",
-        "has_jumped",
-        "has_double_jumped",
-        "has_flipped",
-        "is_flipping",
-        "is_jumping",
-        "is_boosting",
-        "is_supersonic",
-        "is_auto_flipping",
-        "is_demoed",
-    ]
-    .map(flag);
-    let flags = flags.into_iter().collect::<Result<Vec<_>, _>>()?;
-    let wheels = (0..4)
-        .map(|w| flag(&format!("wheel_{w}_contact")))
-        .collect::<Result<Vec<_>, _>>()?;
-    let timers = [
-        "flip_time",
-        "air_time",
-        "air_time_since_jump",
-        "time_since_boosted",
-        "boosting_time",
-        "supersonic_grace_timer",
-        "handbrake_value",
-        "auto_flip_timer",
-        "auto_flip_torque_scale",
-        "bump_cooldown_timer",
-        "demo_respawn_timer",
-    ]
-    .map(timer);
-    let timers = timers.into_iter().collect::<Result<Vec<_>, _>>()?;
-    let torque = ["x", "y", "z"]
-        .iter()
-        .map(|a| timer(&format!("flip_relative_torque_{a}")))
-        .collect::<Result<Vec<_>, _>>()?;
-    let normal = ["x", "y", "z"]
-        .iter()
-        .map(|a| timer(&format!("world_contact_normal_{a}")))
-        .collect::<Result<Vec<_>, _>>()?;
-    let jump_ticks = typed::<UInt32Array>(batch, &name("jump_ticks"))?;
-    let last_hit = typed::<UInt64Array>(batch, &name("last_extra_hit_tick"))?;
-    Ok((0..batch.num_rows())
-        .map(|r| {
-            let f = |i: usize| flags[i][r];
-            let t = |i: usize| timers[i][r];
-            Some(Car {
-                body: body[r]?,
-                boost: boost[r]?,
-                controls: control[r]?,
-                previous_controls: previous[r]?,
+fn cars(b: &RecordBatch, p: usize) -> Result<Vec<Option<Car>>, ReadError> {
+    let pfx = format!("car_{p}");
+    let name = |f: &str| format!("{pfx}_{f}");
+    let body = bodies(b, &pfx)?;
+    let boost = floats(b, &name("boost"))?;
+    let c0 = controls(b, &name("controls"))?;
+    let c1 = controls(b, &name("previous_controls"))?;
+    let [w0, w1, w2, w3] = cols!(b, &pfx, bools => ["wheel_0_contact", "wheel_1_contact", "wheel_2_contact", "wheel_3_contact"]);
+    let [tx, ty, tz, nx, ny, nz] = cols!(b, &pfx, floats => [
+        "flip_relative_torque_x", "flip_relative_torque_y", "flip_relative_torque_z",
+        "world_contact_normal_x", "world_contact_normal_y", "world_contact_normal_z"
+    ]);
+    let jt: &UInt32Array = get(b, &name("jump_ticks"))?;
+    let lh: &UInt64Array = get(b, &name("last_extra_hit_tick"))?;
+    macro_rules! read_internals {
+        (bools: [$($k:ident),*], floats: [$($f:ident),*]) => {{
+            $(let $k = bools(b, &name(stringify!($k)))?;)*
+            $(let $f = floats(b, &name(stringify!($f)))?;)*
+            map_rows!(b.num_rows(), |r| Car =>
+                body: body[r]?, boost: boost[r]?, controls: c0[r]?, previous_controls: c1[r]?,
                 internals: CarInternals {
-                    is_on_ground: f(0)?,
-                    wheels_with_contact: [
-                        wheels[0][r]?,
-                        wheels[1][r]?,
-                        wheels[2][r]?,
-                        wheels[3][r]?,
-                    ],
-                    has_jumped: f(1)?,
-                    has_double_jumped: f(2)?,
-                    has_flipped: f(3)?,
-                    flip_relative_torque: [torque[0][r]?, torque[1][r]?, torque[2][r]?],
-                    jump_ticks: jump_ticks.is_valid(r).then(|| jump_ticks.value(r))?,
-                    flip_time: t(0)?,
-                    is_flipping: f(4)?,
-                    is_jumping: f(5)?,
-                    air_time: t(1)?,
-                    air_time_since_jump: t(2)?,
-                    time_since_boosted: t(3)?,
-                    is_boosting: f(6)?,
-                    boosting_time: t(4)?,
-                    is_supersonic: f(7)?,
-                    supersonic_grace_timer: t(5)?,
-                    handbrake_value: t(6)?,
-                    is_auto_flipping: f(8)?,
-                    auto_flip_timer: t(7)?,
-                    auto_flip_torque_scale: t(8)?,
-                    bump_cooldown_timer: t(9)?,
-                    last_extra_hit_tick: last_hit.is_valid(r).then(|| last_hit.value(r)),
-                    world_contact_normal: (|| Some([normal[0][r]?, normal[1][r]?, normal[2][r]?]))(
-                    ),
-                    is_demoed: f(9)?,
-                    demo_respawn_timer: t(10)?,
+                    $($k: $k[r]?,)* $($f: $f[r]?,)*
+                    wheels_with_contact: [w0[r]?, w1[r]?, w2[r]?, w3[r]?],
+                    flip_relative_torque: [tx[r]?, ty[r]?, tz[r]?],
+                    jump_ticks: jt.is_valid(r).then(|| jt.value(r))?,
+                    last_extra_hit_tick: lh.is_valid(r).then(|| lh.value(r)),
+                    world_contact_normal: nx[r].zip(ny[r]).zip(nz[r]).map(|((x, y), z)| [x, y, z]),
                 },
-            })
-        })
-        .collect())
+            )
+        }};
+    }
+    Ok(read_internals! {
+        bools: [is_on_ground, has_jumped, has_double_jumped, has_flipped, is_flipping, is_jumping, is_boosting, is_supersonic, is_auto_flipping, is_demoed],
+        floats: [flip_time, air_time, air_time_since_jump, time_since_boosted, boosting_time, supersonic_grace_timer, handbrake_value, auto_flip_timer, auto_flip_torque_scale, bump_cooldown_timer, demo_respawn_timer]
+    })
+}
+
+fn opt<T>(b: &RecordBatch, p: usize, k: &str, f: fn(&str) -> Option<T>) -> ColRes<T> {
+    let c = b.column_by_name(&format!("car_{p}_{k}"));
+    c.map_or_else(
+        || Ok((0..b.num_rows()).map(|_| None).collect()),
+        |a| dict_names(Some(a), f),
+    )
 }
 
 /// Every row's state from a file with the `state` group.
 pub fn read_states(path: &Path) -> Result<(Header, Vec<StateRow>), ReadError> {
-    let (header, batch) = read(path, None)?;
-    let rows = batch.num_rows();
-    let frame = typed::<UInt32Array>(&batch, "frame")?;
-    let sim_tick = typed::<UInt64Array>(&batch, "sim_tick")?;
-    let ball = bodies(&batch, "ball")?;
-    let since_kickoff = typed::<UInt64Array>(&batch, "ball_ticks_since_kickoff")?;
-    let players = header.players.len();
-    let mut cars_by_player = Vec::with_capacity(players);
-    let mut status_by_player = Vec::with_capacity(players);
-    let mut air_by_player = Vec::with_capacity(players);
-    let mut ground_by_player = Vec::with_capacity(players);
-    let mut inferred_by_player = Vec::with_capacity(players);
-    for p in 0..players {
-        cars_by_player.push(cars(&batch, p)?);
-        let status = batch
-            .column_by_name(&format!("car_{p}_status"))
-            .ok_or_else(|| missing("car status"))?;
-        let status = arrow_cast_names(status.as_ref(), CarStatus::from_name)?;
-        status_by_player.push(status);
-        // Files written before the controls sources have none.
-        let sources = |suffix: &str| batch.column_by_name(&format!("car_{p}_{suffix}"));
-        air_by_player.push(match sources("air_controls_source") {
-            Some(c) => arrow_cast_names(c.as_ref(), AirControlSource::from_name)?,
-            None => vec![None; rows],
-        });
-        ground_by_player.push(match sources("ground_controls_source") {
-            Some(c) => arrow_cast_names(c.as_ref(), GroundControlSource::from_name)?,
-            None => vec![None; rows],
-        });
-        inferred_by_player.push(bools(&batch, &format!("car_{p}_status_inferred"))?);
+    let (hdr, b) = read(path, None)?;
+    let frame: &UInt32Array = get(&b, "frame")?;
+    let sim_tick: &UInt64Array = get(&b, "sim_tick")?;
+    let ball = bodies(&b, "ball")?;
+    let since_ko: &UInt64Array = get(&b, "ball_ticks_since_kickoff")?;
+    let mut out: Vec<_> = (0..b.num_rows())
+        .map(|r| {
+            let bl = mk! { Ball => body: ball[r].unwrap_or_default(), ticks_since_kickoff: since_ko.value(r) };
+            mk! { StateRow => frame: FrameIndex(frame.value(r)), sim_tick: sim_tick.value(r), state: mk! { def State => ball: bl } }
+        })
+        .collect();
+    for p in 0..hdr.players.len() {
+        let cs = dict_names(
+            b.column_by_name(&format!("car_{p}_status")),
+            CarStatus::from_name,
+        )?;
+        let inf = bools(&b, &format!("car_{p}_status_inferred"))?;
+        let car = cars(&b, p)?;
+        let (af, gf) = (AirControlSource::from_name, GroundControlSource::from_name);
+        let (air, gnd) = (
+            opt(&b, p, "air_controls_source", af)?,
+            opt(&b, p, "ground_controls_source", gf)?,
+        );
+        for (r, row) in out.iter_mut().enumerate() {
+            let s = &mut row.state;
+            s.car_status.push(cs[r].unwrap_or(CarStatus::Absent));
+            s.car_status_inferred.push(inf[r].unwrap_or(false));
+            s.cars.push(car[r]);
+            s.air_controls_source.push(air[r]);
+            s.ground_controls_source.push(gnd[r]);
+        }
     }
-    let pads = (0..header.pads.len())
-        .map(|k| floats(&batch, &format!("pad_{k}_cooldown")))
-        .collect::<Result<Vec<_>, _>>()?;
-    let mut out = Vec::with_capacity(rows);
-    for r in 0..rows {
-        let ball = ball[r].ok_or_else(|| missing("ball"))?;
-        out.push(StateRow {
-            frame: FrameIndex(frame.value(r)),
-            sim_tick: sim_tick.value(r),
-            state: State {
-                ball: Ball {
-                    body: ball,
-                    ticks_since_kickoff: since_kickoff.value(r),
-                },
-                car_status: status_by_player
-                    .iter()
-                    .map(|s| s[r].unwrap_or(CarStatus::Absent))
-                    .collect(),
-                car_status_inferred: inferred_by_player
-                    .iter()
-                    .map(|s| s[r].unwrap_or(false))
-                    .collect(),
-                cars: cars_by_player.iter().map(|c| c[r]).collect(),
-                air_controls_source: air_by_player.iter().map(|s| s[r]).collect(),
-                ground_controls_source: ground_by_player.iter().map(|s| s[r]).collect(),
-                pad_cooldowns: pads.iter().map(|p| p[r].unwrap_or(0.0)).collect(),
-            },
-        });
+    for k in 0..hdr.pads.len() {
+        let col = floats(&b, &format!("pad_{k}_cooldown"))?;
+        for (row, v) in out.iter_mut().zip(col) {
+            row.state.pad_cooldowns.push(v.unwrap_or(0.0));
+        }
     }
-    Ok((header, out))
+    if ball.iter().any(Option::is_none) {
+        return Err(missing("ball"));
+    }
+    Ok((hdr, out))
 }
 
-/// The values of a name column.
-fn arrow_cast_names<T>(
-    column: &dyn Array,
-    parse: impl Fn(&str) -> Option<T>,
-) -> Result<Vec<Option<T>>, ReadError> {
-    use arrow_array::types::UInt8Type;
-    let dictionary = column
-        .as_any()
-        .downcast_ref::<arrow_array::DictionaryArray<UInt8Type>>()
-        .ok_or_else(|| missing("car status"))?;
-    let values = dictionary
-        .values()
-        .as_any()
-        .downcast_ref::<arrow_array::StringArray>()
-        .ok_or_else(|| missing("car status"))?;
-    Ok(dictionary
-        .keys()
+fn dict_names<T>(a: Option<&ArrayRef>, parse: fn(&str) -> Option<T>) -> ColRes<T> {
+    let m = || missing("car status");
+    let d: &DictionaryArray<UInt8Type> = a.and_then(|c| c.as_any().downcast_ref()).ok_or_else(m)?;
+    let v: &StringArray = d.values().as_any().downcast_ref().ok_or_else(m)?;
+    Ok(d.keys()
         .iter()
-        .map(|k| k.and_then(|k| parse(values.value(usize::from(k)))))
+        .map(|k| k.and_then(|k| parse(v.value(usize::from(k)))))
         .collect())
 }

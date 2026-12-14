@@ -10,7 +10,6 @@ use crate::{BoostPadConfig, GameMode, MutatorConfig};
 /// The 3v3 values are 1,076 KiB, 102 KiB, and 65 KiB. These values are not
 /// upper bounds. See the crate README for the measurement method.
 #[derive(Clone, Copy, Debug, Default, Hash, PartialEq, Eq)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum ArenaMemWeightMode {
     /// Small ray-query cells with eight dynamic handles reserved per cell.
     /// Uses more memory. This mode does not guarantee higher simulation speed.
@@ -27,7 +26,6 @@ pub enum ArenaMemWeightMode {
 
 /// How the arena simulates the sphere ball's rotation.
 #[derive(Clone, Copy, Debug, Default, Hash, PartialEq, Eq)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum BallRotationMode {
     /// Integrate rotation from angular velocity. This is the default.
     #[default]
@@ -44,7 +42,6 @@ pub enum BallRotationMode {
 /// Start with [`ArenaConfig::new`] (or [`ArenaConfig::DEFAULT` for Soccar)
 /// and chain `with_*` builders. All positions are in Unreal units (uu).
 #[derive(Clone, Debug)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct ArenaConfig {
     /// Game mode (arena meshes, goals, ball behavior).
     pub game_mode: GameMode,
@@ -65,7 +62,6 @@ pub struct ArenaConfig {
     /// Ball rotation simulation mode.
     ///
     /// [`ArenaConfig::no_ball_rot`] takes precedence when it is true.
-    #[cfg_attr(feature = "serde", serde(default))]
     pub ball_rotation: BallRotationMode,
     /// Use this boost-pad list instead of the mode's default layout.
     /// Pads are re-sorted to RLBot/RLGym order (Y, then X). Their XY

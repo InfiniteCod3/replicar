@@ -11,7 +11,7 @@ use crate::{
             narrowphase::persistent_manifold::{CONTACT_BREAKING_THRESHOLD, ContactAddedCallback},
             shapes::collision_shape::CollisionShapes,
         },
-        dynamics::rigid_body::{ActivationState, CollisionFlags, RigidBody, RigidBodyUpdateInfo},
+        dynamics::rigid_body::{ActivationState, CollisionFlags, RigidBody},
         linear_math::AffineExt,
     },
     shared::QuadRayInfo,
@@ -63,30 +63,6 @@ impl CollisionWorld {
         collision_objs.push(obj);
 
         idx
-    }
-
-    pub(crate) fn update_body_properties(
-        &mut self,
-        body_idx: usize,
-        properties: RigidBodyUpdateInfo,
-        dynamic_body_idcs: &[usize],
-    ) {
-        debug_assert!(
-            !self.collision_objs[body_idx].is_static_obj(),
-            "cannot update properties of static collision object {body_idx}: its broadphase AABB is final"
-        );
-
-        let invalidate_contacts = properties.invalidate_contacts;
-        self.collision_objs[body_idx].update_physical_properties(properties);
-        self.broadphase_pair_cache
-            .note_dynamic_wheel_shape(&self.collision_objs[body_idx]);
-
-        if invalidate_contacts {
-            self.dispatcher1.clear_persistent_manifolds();
-            self.broadphase_pair_cache.invalidate_plane_pairs();
-        }
-
-        self.update_aabbs(dynamic_body_idcs);
     }
 
     /// Update the proxy AABB for each body in `dynamic_body_idcs`.

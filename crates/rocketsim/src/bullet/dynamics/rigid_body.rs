@@ -31,16 +31,6 @@ pub struct RigidBodyConstructionInfo {
     pub angular_sleeping_threshold: f32,
 }
 
-pub(crate) struct RigidBodyUpdateInfo {
-    pub shape: CollisionShapes,
-    pub mass: f32,
-    pub local_inertia: Vec3A,
-    pub friction: f32,
-    pub restitution: f32,
-    pub linear_damping: f32,
-    pub invalidate_contacts: bool,
-}
-
 impl RigidBodyConstructionInfo {
     pub const fn new(mass: f32, collision_shape: CollisionShapes) -> Self {
         Self {
@@ -59,7 +49,6 @@ impl RigidBodyConstructionInfo {
 
 /// Controls whether a body participates in motion integration.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum ActivationState {
     /// The body is active. This is the default state.
     #[default]
@@ -78,14 +67,11 @@ pub enum CollisionFlags {
     CanSleep = (1 << 2),
     NoContactResponse = (1 << 3),
     NoWorldGravity = (1 << 4),
-    /// Keep the world matrix and quaternion at identity. Keep angular velocity.
-    /// Transform setters ignore supplied rotations when this bit is set.
+    /// Keep world matrix and quaternion at identity while keeping angular velocity.
     NoAngularMotion = (1 << 5),
-    /// The world matrix is identity and its translation is zero.
-    /// Transform setters maintain this bit. Signed zeros compare equal.
+    /// World matrix is identity and translation is zero.
     IdentityTransform = (1 << 6),
-    /// Do not integrate rotation from angular velocity. Keep the current
-    /// world matrix and angular velocity. Transform setters accept rotations.
+    /// Do not integrate rotation from angular velocity.
     LockRotation = (1 << 7),
 }
 
@@ -149,23 +135,18 @@ impl Not for CollisionFlags {
 
 #[derive(Debug, Copy, Clone, PartialEq)]
 pub enum Impulse {
-    /// (lin_impulse)
     Linear(Vec3A),
-    /// (lin_impulse, rel_pos_offset)
     #[allow(dead_code)]
     LinearRelPos(Vec3A, Vec3A),
-    /// (ang_impulse)
     Angular(Vec3A),
 }
 
-/// Return `true` when every component is positive zero (`+0.0`, bits `0`).
 #[inline]
 #[must_use]
 pub(crate) fn is_pos_zero_vec3(v: Vec3A) -> bool {
     (v.x.to_bits() | v.y.to_bits() | v.z.to_bits()) == 0
 }
 
-/// Compare vector components by raw IEEE-754 bits (distinguishes `-0.0` from `+0.0`).
 #[inline]
 #[must_use]
 pub(crate) fn same_vec3_bits(a: Vec3A, b: Vec3A) -> bool {
@@ -174,7 +155,6 @@ pub(crate) fn same_vec3_bits(a: Vec3A, b: Vec3A) -> bool {
         && a.z.to_bits() == b.z.to_bits()
 }
 
-/// Compare 3x3 matrix columns by raw IEEE-754 bits.
 #[inline]
 #[must_use]
 pub(crate) fn same_mat3_bits(a: &Mat3A, b: &Mat3A) -> bool {
@@ -183,7 +163,6 @@ pub(crate) fn same_mat3_bits(a: &Mat3A, b: &Mat3A) -> bool {
         && same_vec3_bits(a.z_axis, b.z_axis)
 }
 
-/// Compare quaternion components by raw IEEE-754 bits.
 #[inline]
 #[must_use]
 pub(crate) fn same_quat_bits(a: Quat, b: Quat) -> bool {
@@ -193,17 +172,12 @@ pub(crate) fn same_quat_bits(a: Quat, b: Quat) -> bool {
         && a.w.to_bits() == b.w.to_bits()
 }
 
-/// Compare affine transforms by raw IEEE-754 bits.
 #[inline]
 #[must_use]
 pub(crate) fn same_affine_bits(a: &Affine3A, b: &Affine3A) -> bool {
     same_vec3_bits(a.translation, b.translation) && same_mat3_bits(&a.matrix3, &b.matrix3)
 }
 
-/// Allocation-free snapshot of every mutable field on a dynamic [`RigidBody`].
-///
-/// Omits the immutable `CollisionShapes` payload (avoiding `Box` clones for
-/// Snowday convex hulls) and verifies body identity and shape threshold on restore.
 #[derive(Clone, Copy)]
 pub(crate) struct DynamicBodySnapshot {
     world_trans: Affine3A,
@@ -397,8 +371,6 @@ impl DynamicBodySnapshot {
 pub struct RigidBody {
     world_trans: Affine3A,
     world_quat: Quat,
-    /// Input quaternion for rotation integration. The solver can reuse it
-    /// while the basis stays unchanged, even if the angular velocity changes.
     rotation_source: Quat,
     rotation_source_valid: bool,
     shape: CollisionShapes,
@@ -407,14 +379,9 @@ pub struct RigidBody {
 
     pub interp_world_trans: Affine3A,
     pub contact_processing_threshold: f32,
-    /// Cached shape breaking threshold (`angular_disc * 0.02`).
-    /// Refresh this value when physical properties replace the shape.
-    /// Read it via [`get_contact_breaking_threshold`](Self::get_contact_breaking_threshold).
     contact_breaking_threshold: f32,
 
-    /// Preserve `IdentityTransform` when changing collision settings.
-    /// Enable `NoAngularMotion` only with an identity matrix and quaternion.
-    /// Transform setters maintain `IdentityTransform`.
+    /// Collision flags (`IdentityTransform` / `NoAngularMotion` / `LockRotation`).
     pub collision_flags: u8,
     pub companion_id: Option<usize>,
     /// The index of this object in `CollisionWorld`
@@ -426,20 +393,9 @@ pub struct RigidBody {
     pub user_idx: UserInfoType,
 
     pub inv_inertia_tensor_world: Mat3A,
-    /// Body basis used to build `inv_inertia_tensor_world`.
-    ///
-    /// Quantizing the transform does not refresh the inertia tensor, so this
-    /// keeps the pre-quantize tick-start basis for row-form reuse.
     inertia_basis: Mat3A,
-    /// Padded car hitbox bounds for wheel-ray rejection.
-    ///
-    /// [`cache_wheel_ray_bounds`](Self::cache_wheel_ray_bounds) fills this
-    /// after tick-start quantization. Every transform or shape change clears
-    /// it. An invalid value makes the wheel cast compute the bounds.
     wheel_ray_bounds: Aabb,
     wheel_ray_bounds_valid: bool,
-    /// Cached raw world AABB from the last `update_aabbs_impl` while sleeping
-    /// with `world_trans == interp_world_trans` (by raw bits).
     sleeping_raw_aabb: Aabb,
     sleeping_aabb_valid: bool,
     pub lin_vel: Vec3A,
@@ -452,7 +408,6 @@ pub struct RigidBody {
     pub accum_ang_vel: Vec3A,
 
     pub linear_damping: f32,
-    /// Cached `(1 - linear_damping)^time_step` for the repeated fixed tick.
     cached_linear_damping: f32,
     cached_damping_time_step: f32,
     cached_linear_damping_value: f32,
@@ -492,7 +447,6 @@ impl RigidBody {
         let inv_inertia_tensor_world =
             world_inverse_inertia(info.start_world_trans.matrix3, inv_inertia_local);
 
-        // Cache the angular-disc threshold for manifold creation.
         let contact_breaking_threshold = info
             .collision_shape
             .get_contact_breaking_threshold(CONTACT_BREAKING_THRESHOLD);
@@ -543,18 +497,12 @@ impl RigidBody {
         }
     }
 
-    /// Cached breaking threshold for this body's current shape (see field docs).
+    /// Cached breaking threshold for this body's current shape.
     #[inline]
     pub const fn get_contact_breaking_threshold(&self) -> f32 {
         self.contact_breaking_threshold
     }
 
-    /// Assert that an inserted static body does not change transform.
-    ///
-    /// A static proxy AABB is final after `CollisionWorld::add_collision_obj`
-    /// assigns a broadphase handle. The `bullet` module is private, and the
-    /// public `Arena` API exposes no mutable static body. Internal setup code
-    /// must set `start_world_trans` before insertion.
     #[inline]
     fn assert_static_transform_unchanged(&self, world_trans: &Affine3A) {
         assert!(
@@ -566,13 +514,7 @@ impl RigidBody {
         );
     }
 
-    /// Set the world transform.
-    /// Ignore rotation when `NoAngularMotion` is set. Keep angular velocity.
-    ///
-    /// # Panics
-    ///
-    /// Panics when this is a static body with a broadphase handle and the new
-    /// transform differs from the cached transform.
+    /// Sets the world transform (panics if an inserted static body changes transform).
     pub fn set_world_trans(&mut self, mut world_trans: Affine3A) {
         let world_quat = if self.collision_flags & CollisionFlags::NoAngularMotion != 0 {
             world_trans.matrix3 = Mat3A::IDENTITY;
@@ -617,15 +559,6 @@ impl RigidBody {
         self.world_quat
     }
 
-    /// Set the world transform and its matching cached quaternion.
-    ///
-    /// The caller must supply a quaternion that describes the matrix.
-    /// This avoids a matrix conversion when the quaternion is already known.
-    /// Ignore both rotations when `NoAngularMotion` is set.
-    ///
-    /// # Panics
-    ///
-    /// Panics when an inserted static body changes its transform.
     #[inline]
     pub(crate) fn set_world_trans_and_rot(&mut self, mut world_trans: Affine3A, mut quat: Quat) {
         if self.collision_flags & CollisionFlags::NoAngularMotion != 0 {
@@ -644,11 +577,6 @@ impl RigidBody {
         &self.shape
     }
 
-    /// Cache the padded car hitbox bounds for wheel-ray rejection.
-    ///
-    /// Bounds are in physics units. Call this after tick-start quantization.
-    /// A transform or shape change clears the cache. Leave it invalid for
-    /// other shapes.
     pub(crate) fn cache_wheel_ray_bounds(&mut self) {
         let CollisionShapes::Compound(compound) = &self.shape else {
             self.clear_wheel_ray_bounds();
@@ -659,10 +587,6 @@ impl RigidBody {
         self.wheel_ray_bounds_valid = true;
     }
 
-    /// Padded car hitbox bounds from the last cache call, in physics units.
-    ///
-    /// Returns `None` when no valid cache exists. A transform or shape change
-    /// clears the cache.
     #[inline]
     #[must_use]
     pub(crate) fn get_wheel_ray_bounds(&self) -> Option<&Aabb> {
@@ -676,8 +600,6 @@ impl RigidBody {
         self.sleeping_aabb_valid = false;
     }
 
-    /// Return the cached raw AABB when the body's `world_trans` and shape have
-    /// not changed and `interp_world_trans` matches `world_trans` bit-for-bit.
     #[inline]
     #[must_use]
     pub(crate) fn cached_sleeping_raw_aabb(&self) -> Option<Aabb> {
@@ -685,7 +607,6 @@ impl RigidBody {
             .then_some(self.sleeping_raw_aabb)
     }
 
-    /// Record the raw AABB after updating the broadphase for a sleeping body.
     #[inline]
     pub(crate) fn cache_sleeping_raw_aabb(&mut self, raw_aabb: Aabb) {
         if same_affine_bits(&self.world_trans, &self.interp_world_trans) {
@@ -696,7 +617,6 @@ impl RigidBody {
         }
     }
 
-    /// Drop any cached sleeping AABB.
     #[inline]
     pub(crate) fn clear_sleeping_aabb_cache(&mut self) {
         if self.sleeping_aabb_valid {
@@ -723,34 +643,6 @@ impl RigidBody {
         if self.activation != ActivationState::DisableSimulation {
             self.activation = new_state;
         }
-    }
-
-    pub(crate) fn update_physical_properties(&mut self, properties: RigidBodyUpdateInfo) {
-        self.shape = properties.shape;
-        self.mass = properties.mass;
-        self.inv_mass = if properties.mass == 0.0 {
-            0.0
-        } else {
-            1.0 / properties.mass
-        };
-        self.inv_mass_splat = Vec3A::splat(self.inv_mass);
-        self.inv_inertia_local = Vec3A::select(
-            properties.local_inertia.cmpeq(Vec3A::ZERO),
-            Vec3A::ZERO,
-            1.0 / properties.local_inertia,
-        );
-        self.update_inertia_tensor();
-        self.contact_breaking_threshold = self
-            .shape
-            .get_contact_breaking_threshold(CONTACT_BREAKING_THRESHOLD);
-        self.friction = properties.friction;
-        self.restitution = properties.restitution;
-        self.linear_damping = properties.linear_damping.clamp(0.0, 1.0);
-        self.cached_damping_time_step = 0.0;
-        self.cached_linear_damping_value = self.linear_damping;
-        self.clear_accum_vels();
-        self.clear_wheel_ray_bounds();
-        self.force_activate();
     }
 
     pub const fn force_activate(&mut self) {
@@ -789,23 +681,16 @@ impl RigidBody {
         self.inertia_basis
     }
 
-    /// Rebuild the tensor from the basis used at the last inertia update.
-    /// This excludes any separate tensor override supplied with a body state.
     pub(crate) fn world_inverse_inertia_from_basis(&self) -> Mat3A {
         world_inverse_inertia(self.inertia_basis, self.inv_inertia_local)
     }
 
-    /// Apply the world inverse inertia in row order.
     #[inline]
     pub(crate) fn apply_inverse_inertia_world_bt(&self, torque_world_bt: Vec3A) -> Vec3A {
         self.inv_inertia_tensor_world
             .transpose_mul_vec3a(torque_world_bt)
     }
 
-    /// Return true when a split-impulse turn can change this body's basis.
-    ///
-    /// Apply split turn to cars and to the round ball. Keep the original puck
-    /// behavior: the hull applies split turn unless angular motion is disabled.
     #[inline]
     pub(crate) fn applies_split_turn(&self) -> bool {
         if self.user_idx != UserInfoType::Ball {
@@ -822,13 +707,8 @@ impl RigidBody {
         inv.x != inv.y || inv.y != inv.z
     }
 
-    /// Add an impulse of a given type
-    ///
-    /// `massed`: Scale down by `self.inv_mass`
-    ///
-    /// `accum`: Accumulate this impulse to be applied while
-    /// stepping the simulation (instead of immediately)
-    #[inline(always)] // Should assure const evaluation
+    /// Adds a linear or angular impulse (optionally scaled by inverse mass or accumulated).
+    #[inline(always)]
     pub fn add_impulse(&mut self, impulse: Impulse, massed: bool, accum: bool) {
         let mut lin_impulse = Vec3A::ZERO;
         let mut ang_impulse = Vec3A::ZERO;
@@ -842,7 +722,7 @@ impl RigidBody {
                 lin_impulse = v * massed_scaler;
                 ang_impulse = self.inv_inertia_tensor_world * rel_pos.cross(v);
                 if !massed {
-                    ang_impulse *= self.mass; // Have to undo the effects of inv inertia tensor
+                    ang_impulse *= self.mass;
                 }
             }
             Impulse::Angular(av) => {
@@ -878,16 +758,11 @@ impl RigidBody {
         self.collision_flags & (CollisionFlags::NoAngularMotion | CollisionFlags::LockRotation) == 0
     }
 
-    /// True when the body still has the basis used by rotation prediction.
     #[inline]
     pub(crate) fn rotation_source_is_cached(&self) -> bool {
         self.rotation_source_valid
     }
 
-    /// Integrate motion without replacing the current transform.
-    ///
-    /// `time_step` is in seconds. Keep the result matrix and quaternion
-    /// together. Converting back from the matrix can discard low bits.
     #[inline]
     pub(crate) fn integrate_motion(
         &mut self,
@@ -962,10 +837,6 @@ impl RigidBody {
         )
     }
 
-    /// Set the center-of-mass transform and its matching orientation.
-    ///
-    /// Use this form when the caller already has the exact integrated
-    /// quaternion. It keeps the quaternion and the matrix coherent.
     #[inline]
     pub(crate) fn set_center_of_mass_trans_and_rot(&mut self, xform: Affine3A, quat: Quat) {
         self.set_world_trans_and_rot(xform, quat);
@@ -1008,10 +879,6 @@ impl RigidBody {
         self.activation
     }
 
-    /// Set the activation state without the `DisableSimulation` guard.
-    ///
-    /// Use this to restore an exact captured state. It does not change the
-    /// velocity or the deactivation timer.
     pub(crate) fn restore_activation_state(&mut self, state: ActivationState) {
         self.activation = state;
     }
@@ -1037,9 +904,6 @@ impl RigidBody {
 
     pub fn compute_impulse_denominator_at_offset(&self, offset: Vec3A, normal: Vec3A) -> f32 {
         let torque_axis = offset.cross(normal);
-        // The tensor stores the inverse inertia with the local scale on the
-        // right-hand matrix. Use its columns without transposing them. The
-        // two products need not agree in the low bits.
         let vec = (self.inv_inertia_tensor_world * torque_axis).cross(offset);
 
         self.inv_mass + normal.dot(vec)
@@ -1053,12 +917,7 @@ impl RigidBody {
         self.get_world_trans().translation
     }
 
-    /// Set the world translation.
-    ///
-    /// # Panics
-    ///
-    /// Panics when this is a static body with a broadphase handle and the new
-    /// position differs from the cached position.
+    /// Sets the world translation (panics if an inserted static body changes position).
     pub fn set_world_pos(&mut self, pos: Vec3A) {
         let mut world_trans = self.world_trans;
         world_trans.translation = pos;

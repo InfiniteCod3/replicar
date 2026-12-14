@@ -3,9 +3,10 @@
 use std::fs::File;
 use std::path::Path;
 
-use arrow_array::RecordBatch;
+use arrow_array::{Array, ArrayRef, RecordBatch};
 use parquet::arrow::ProjectionMask;
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+use parquet::errors::ParquetError;
 
 use crate::header::{FORMAT_VERSION, HEADER_KEY, Header};
 
@@ -30,64 +31,59 @@ pub enum ReadError {
     MissingColumn(String),
 }
 
+pub(crate) fn missing(name: &str) -> ReadError {
+    ReadError::MissingColumn(name.to_owned())
+}
+
+pub(crate) fn col<'a, A: Array + 'static>(
+    a: Option<&'a ArrayRef>,
+    n: &str,
+) -> Result<&'a A, ReadError> {
+    a.and_then(|c| c.as_any().downcast_ref())
+        .ok_or_else(|| missing(n))
+}
+
 /// The header and the columns named in `columns` (every column when `None`), all rows in one batch.
 pub fn read(path: &Path, columns: Option<&[&str]>) -> Result<(Header, RecordBatch), ReadError> {
-    let builder = ParquetRecordBatchReaderBuilder::try_new(File::open(path)?)?;
-    let header = builder
-        .metadata()
-        .file_metadata()
-        .key_value_metadata()
-        .and_then(|kv| kv.iter().find(|kv| kv.key == HEADER_KEY))
-        .and_then(|kv| kv.value.as_deref())
+    let mut builder = ParquetRecordBatchReaderBuilder::try_new(File::open(path)?)?;
+    let kv = builder.metadata().file_metadata().key_value_metadata();
+    let raw = kv
+        .and_then(|v| v.iter().find(|k| k.key == HEADER_KEY))
+        .and_then(|k| k.value.as_deref())
         .ok_or(ReadError::NoHeader)?;
-    let header: Header = serde_json::from_str(header)?;
+    let header: Header = serde_json::from_str(raw)?;
     if header.format_version > FORMAT_VERSION {
         return Err(ReadError::Version(header.format_version));
     }
-    let builder = match columns {
-        Some(names) => {
-            let schema = builder.schema().clone();
-            let mut indices = Vec::with_capacity(names.len());
-            for name in names {
-                indices.push(
-                    schema
-                        .index_of(name)
-                        .map_err(|_| ReadError::MissingColumn((*name).to_owned()))?,
-                );
-            }
-            let mask = ProjectionMask::roots(builder.parquet_schema(), indices);
-            builder.with_projection(mask)
-        }
-        None => builder,
-    };
-    let schema = builder.schema().clone();
-    let reader = builder.with_batch_size(1 << 20).build()?;
-    let batches = reader.collect::<Result<Vec<_>, _>>()?;
-    let batch = match columns {
-        Some(names) => {
-            let batch = arrow_select_concat(&schema, &batches)?;
-            batch.project(
-                &names
-                    .iter()
-                    .map(|n| batch.schema().index_of(n))
-                    .collect::<Result<Vec<_>, _>>()?,
-            )?
-        }
-        None => arrow_select_concat(&schema, &batches)?,
-    };
-    Ok((header, batch))
-}
-
-/// The batches as one (a file is written as one row group, so there is usually one).
-fn arrow_select_concat(
-    schema: &arrow_schema::SchemaRef,
-    batches: &[RecordBatch],
-) -> Result<RecordBatch, ReadError> {
-    match batches {
-        [one] => Ok(one.clone()),
-        [] => Ok(RecordBatch::new_empty(schema.clone())),
-        _ => Err(ReadError::Parquet(parquet::errors::ParquetError::General(
-            "a replicar file has one row group".to_owned(),
-        ))),
+    if let Some(names) = columns {
+        let s = builder.schema().clone();
+        let idx: Vec<_> = names
+            .iter()
+            .map(|n| s.index_of(n).map_err(|_| missing(n)))
+            .collect::<Result<_, _>>()?;
+        let ps = builder.parquet_schema().clone();
+        builder = builder.with_projection(ProjectionMask::roots(&ps, idx));
     }
+    let schema = builder.schema().clone();
+    let batches: Vec<_> = builder
+        .with_batch_size(1 << 20)
+        .build()?
+        .collect::<Result<_, _>>()?;
+    let batch = match batches.as_slice() {
+        [one] => one.clone(),
+        [] => RecordBatch::new_empty(schema),
+        _ => {
+            return Err(ReadError::Parquet(ParquetError::General(
+                "a replicar file has one row group".into(),
+            )));
+        }
+    };
+    let Some(names) = columns else {
+        return Ok((header, batch));
+    };
+    let idx: Vec<_> = names
+        .iter()
+        .map(|n| batch.schema().index_of(n))
+        .collect::<Result<_, _>>()?;
+    Ok((header, batch.project(&idx)?))
 }

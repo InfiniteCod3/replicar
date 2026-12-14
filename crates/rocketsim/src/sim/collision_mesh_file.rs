@@ -13,8 +13,6 @@ use crate::bullet::collision::shapes::triangle_mesh::TriangleMesh;
 
 mod goal_frames;
 
-/// Default folder searched by [`crate::init_from_default`] (`./collision_meshes/`).
-pub const COLLISION_MESH_BASE_PATH: &str = "./collision_meshes/";
 /// Mesh file extension (`.cmf`) scanned by [`crate::init`].
 pub const COLLISION_MESH_FILE_EXTENSION: &str = "cmf";
 
@@ -22,17 +20,9 @@ pub const COLLISION_MESH_FILE_EXTENSION: &str = "cmf";
 /// Known goal meshes use their exact local frames instead.
 pub const GOAL_COMPONENT_TRANSLATION_BT: f32 = 102.4;
 
-/// Exact component-local mesh data supplied to
-/// [`crate::init_from_mem_with_local_frames`].
-///
-/// `vertices` must be in the same order as the mesh vertices. `translation`
-/// must be used with these vertices. World vertices and the mesh hash do not
-/// change.
 #[derive(Debug, Clone)]
 pub struct CollisionMeshLocalFrame {
-    /// Rigid-body translation that must be used with these vertices.
     pub translation: Vec3A,
-    /// Component-local vertices in mesh vertex order.
     pub vertices: Vec<Vec3A>,
 }
 
@@ -53,10 +43,6 @@ impl FromCursor for Vec3A {
 }
 
 /// One parsed `.cmf` arena component (triangles + vertices in Bullet units).
-///
-/// Obtain via [`crate::get_arena_collision_mesh_files`] after [`crate::init`].
-/// The world vertices and triangle indices stay as stored in the file.
-/// Physics can use a component-local frame instead.
 #[derive(Debug, Clone)]
 pub struct CollisionMeshFile {
     indices: Vec<usize>,
@@ -190,33 +176,6 @@ impl CollisionMeshFile {
         })
     }
 
-    /// Attach an exact component-local frame. World vertices stay unchanged.
-    ///
-    /// # Errors
-    ///
-    /// Returns `InvalidData` when the vertex count does not match or a value
-    /// is not finite.
-    pub(crate) fn set_local_frame(&mut self, frame: CollisionMeshLocalFrame) -> IoResult<()> {
-        if frame.vertices.len() != self.vertices.len() {
-            return Err(IoError::new(
-                ErrorKind::InvalidData,
-                "local frame vertex count does not match the mesh",
-            ));
-        }
-        if !frame.translation.is_finite() || frame.vertices.iter().any(|v| !v.is_finite()) {
-            return Err(IoError::new(
-                ErrorKind::InvalidData,
-                "local frame has a non-finite value",
-            ));
-        }
-        self.local_frame = Some(Arc::new(frame));
-        Ok(())
-    }
-
-    /// Borrow the exact local frame for this component, if available.
-    ///
-    /// Returns the supplied frame or the built-in frame for a known mesh.
-    /// Returns `None` when local vertices are calculated from world vertices.
     pub fn local_frame(&self) -> Option<&CollisionMeshLocalFrame> {
         self.local_frame.as_deref()
     }

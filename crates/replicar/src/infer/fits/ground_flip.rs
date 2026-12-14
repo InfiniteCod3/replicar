@@ -2,1156 +2,622 @@
 
 use glam::Vec3A;
 use replicar_format::FrameIndex;
-use rocketsim::{Arena, BallState, CarBodyConfig, CarControls, CarState};
+use rocketsim::{Arena, CarControls, CarState};
 
-use super::ground_timing::{
-    ExactBallCache, FastCar, MAX_FAST_BALL_STEPS, is_soccar_fast_arena, soccar_world_for,
-};
-use super::jump_timing::{SHIFTS, WIDE_MIN_SHIFT, control_entries_wide, controls_with};
+use super::FastRoll;
+use super::jump_timing::{JumpEntry, SHIFTS, control_entries_wide, controls_with, has_jump_entry};
 use super::{
-    DodgePlan, FitContext, GroundFlip, GroundSchedule, network_controls, prepare_ball_mode,
-    refine_cancel, same_car, seed_car, vec3,
+    DodgePlan, FitContext, FreeAirGuard, GroundFlip, PathBufs, ReleaseCfg, SchedOut, SimBall,
+    all_counters, clamp_omega, ctl4, dodge_pitch_yaw, fresh_pvw, network_controls, pos_vel_err,
+    raw_u8, refine_cancel, same_car, seed_arena, step_arena, wide_shift_bounds,
 };
-use crate::decode::{NetworkCar, NetworkValue};
-use crate::fast_air::{
-    FreeAirCar, ball_can_touch_any_surface, ball_can_touch_tight, ball_sweep_radius_sq,
-    in_free_air_oriented,
-};
-use crate::fast_mesh::SoccarStaticWorld;
-use crate::fast_plane::FastPlaneConfig;
+use crate::decode::NetworkCar;
+use crate::fast_roll::{FastSurfaceCar as FastCar, MAX_FAST_BALL_STEPS};
 use crate::infer::FitQuery;
 
-/// Maximum span (ticks) fitted by [`fit_ground_flip`].
-const MAX_FLIP_HORIZON: usize = 45;
-const MAX_FLIP_STATES: usize = MAX_FLIP_HORIZON + 1;
-/// Maximum number of candidate shifts (`-8..=44` -> 53 <= 64).
-const MAX_SHIFTS: usize = 64;
-/// Early-exit cost (`|pos_err| + 0.1 * |vel_err|` in UU) for the per-shift `press` local window.
-const PRESS_EARLY_EXIT_COST: f32 = 1.5;
-/// Early-exit cost for the outer `shift` sweep once `best_shift ± 1` are checked and dodge beats
-/// `best_no_dodge` by at least `5.0 UU`.
-const SHIFT_EARLY_EXIT_COST: f32 = 0.8;
+const MAX_H: usize = 45;
+const MAX_ST: usize = MAX_H + 1;
+const MAX_SH: usize = 64;
+const PRESS_EE: f32 = 1.5;
+const SHIFT_EE: f32 = 0.8;
+
+type Ctl4 = (f32, f32, bool, bool);
+type FreshEntry = (usize, i64, Vec3A, Vec3A, Vec3A);
+type Top2<K> = [Option<(K, f32, usize)>; 2];
 
 #[inline]
-fn err_at_b(st: &CarState, pos_b: Vec3A, vel_b: Vec3A) -> f32 {
-    (st.phys.pos - pos_b).length() + 0.1 * (st.phys.vel - vel_b).length()
-}
-
-#[inline]
-fn jump_bit(mask: u64, idx: usize) -> bool {
+fn jbit(mask: u64, idx: usize) -> bool {
     (mask & (1u64 << idx)) != 0
 }
 
-#[derive(Clone, Copy)]
-struct FirstErrSpec {
-    score_first: bool,
-    fit_first_tick: bool,
-    lo_u: usize,
-    hi_u: usize,
-    tb_u: usize,
-    pos_b: Vec3A,
-    vel_b: Vec3A,
+fn ins_top2<K: PartialEq + Copy>(top: &mut Top2<K>, seq: &mut usize, k: K, c: f32) {
+    let s = *seq;
+    *seq += 1;
+    let cand = (k, c, s);
+    match top[0] {
+        None => top[0] = Some(cand),
+        Some(t0) if c < t0.1 - 1e-4 => {
+            if t0.0 != k {
+                top[1] = Some(t0);
+            }
+            top[0] = Some(cand);
+        }
+        Some(t0) if t0.0 != k && top[1].is_none_or(|t1| c < t1.1 - 1e-4) => top[1] = Some(cand),
+        _ => {}
+    }
 }
 
+fn ord_top2<K: Copy>(mut top: Top2<K>) -> [Option<K>; 2] {
+    if let (Some(a), Some(b)) = (top[0], top[1])
+        && b.2 < a.2
+    {
+        top.swap(0, 1);
+    }
+    [top[0].map(|x| x.0), top[1].map(|x| x.0)]
+}
+
+#[derive(Clone, Copy)]
+// (score_first, fit_first_tick, lo_u, hi_u, tb_u, pos_b, vel_b)
+struct FirstErrSpec(bool, bool, usize, usize, usize, Vec3A, Vec3A);
+
 impl FirstErrSpec {
-    #[inline]
-    fn fill_prefix(&self, states: &[CarState], out: &mut [f32; MAX_FLIP_STATES]) {
-        if !self.score_first {
+    fn fill_prefix(self, states: &[CarState], out: &mut [f32; MAX_ST]) {
+        if !self.0 {
             return;
         }
-        if self.fit_first_tick {
-            let mut best_e = f32::INFINITY;
+        if self.1 {
+            let mut best = f32::INFINITY;
             for (s, st) in states.iter().enumerate() {
-                if s >= self.lo_u && s <= self.hi_u {
-                    let e = err_at_b(st, self.pos_b, self.vel_b);
-                    if e < best_e {
-                        best_e = e;
-                    }
+                if s >= self.2 && s <= self.3 {
+                    best = best.min(pos_vel_err(st, self.5, self.6));
                 }
-                out[s] = best_e;
+                out[s] = best;
             }
-        } else if self.tb_u < states.len() {
-            out[self.tb_u] = err_at_b(&states[self.tb_u], self.pos_b, self.vel_b);
+        } else if self.4 < states.len() {
+            out[self.4] = pos_vel_err(&states[self.4], self.5, self.6);
         }
     }
-
-    #[inline]
-    fn init_after(&self, prefix: &[f32; MAX_FLIP_STATES], start_idx: usize) -> f32 {
-        if !self.score_first {
+    fn init_after(self, pfx: &[f32; MAX_ST], sidx: usize) -> f32 {
+        if !self.0 {
             0.0
-        } else if self.fit_first_tick {
-            prefix[start_idx]
-        } else if self.tb_u <= start_idx {
-            prefix[self.tb_u]
+        } else if self.1 || self.4 <= sidx {
+            pfx[if self.1 { sidx } else { self.4 }]
         } else {
             f32::INFINITY
         }
     }
-
-    #[inline]
-    fn init_full(&self) -> f32 {
-        if self.score_first { f32::INFINITY } else { 0.0 }
-    }
-
-    #[inline]
-    fn record(&self, step: usize, st: &CarState, acc: &mut f32) {
-        if !self.score_first {
-            return;
-        }
-        if self.fit_first_tick {
-            if step >= self.lo_u && step <= self.hi_u {
-                let e = err_at_b(st, self.pos_b, self.vel_b);
-                if e < *acc {
-                    *acc = e;
-                }
-            }
-        } else if step == self.tb_u {
-            *acc = err_at_b(st, self.pos_b, self.vel_b);
+    fn record(self, step: usize, st: &CarState, acc: &mut f32) {
+        if self.0 && self.1 && step >= self.2 && step <= self.3 {
+            *acc = (*acc).min(pos_vel_err(st, self.5, self.6));
+        } else if self.0 && !self.1 && step == self.4 {
+            *acc = pos_vel_err(st, self.5, self.6);
         }
     }
-}
-
-/// Lazily extended pure-Rust pre-jump (`jump = false`) trajectory reused across shifts and
-/// local `(j_start, hold_len, press)` refinement paths within a single [`fit_ground_flip`] call.
-///
-/// The `PROBE` const generic enforces strict compile-time isolation between unquantized
-/// `step_tick_probe` (`PROBE = true`) screening caches and bit-exact `step_tick` (`PROBE = false`)
-/// verification/final caches.
-struct NoJumpCache<const PROBE: bool> {
-    car: Vec<CarState>,
-    fast: Vec<FastCar>,
-    cap: usize,
-    pos: [Vec3A; MAX_FAST_BALL_STEPS + 1],
-    using_exact: bool,
-    valid: bool,
-    failed: bool,
-}
-
-impl<const PROBE: bool> NoJumpCache<PROBE> {
-    fn new(max_horizon: usize, has_fast: bool) -> Self {
-        Self {
-            car: Vec::new(),
-            fast: Vec::new(),
-            cap: max_horizon + 1,
-            pos: [Vec3A::ZERO; MAX_FAST_BALL_STEPS + 1],
-            using_exact: false,
-            valid: has_fast,
-            failed: false,
-        }
-    }
-
-    #[inline]
-    fn reset_unverified(&mut self) {
-        self.car.clear();
-        self.fast.clear();
-        self.using_exact = false;
-        self.failed = false;
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn ensure(
-        &mut self,
-        need_steps: usize,
-        state: &CarState,
-        fast_init: Option<FastCar>,
-        fast_cfg: &FastPlaneConfig,
-        world: Option<&SoccarStaticWorld>,
-        base_ctls: &[(f32, f32, bool, bool)],
-        scratch: &mut Arena,
-        ball_parked: &mut bool,
-        ball_cache: &mut ExactBallCache,
-    ) -> bool {
-        if !self.valid {
-            return false;
-        }
-        if self.fast.is_empty() {
-            if self.failed {
-                return false;
-            }
-            let Some(init) = fast_init else {
-                self.valid = false;
-                return false;
-            };
-            self.pos[0] = init.state().phys.pos;
-            self.using_exact = false;
-            if !ball_cache.check_step(scratch, ball_parked, &self.pos, 0, &mut self.using_exact) {
-                self.valid = false;
-                return false;
-            }
-            if self.car.capacity() < self.cap {
-                self.car.reserve(self.cap - self.car.len());
-                self.fast.reserve(self.cap - self.fast.len());
-            }
-            self.car.push(*state);
-            self.fast.push(init);
-        }
-        if self.fast.len() > need_steps {
-            return true;
-        }
-        if self.failed {
-            return false;
-        }
-        while self.fast.len() <= need_steps {
-            let step = self.fast.len();
-            let mut fast = self.fast[step - 1];
-            let c = base_ctls[step - 1];
-            if !fast.step_tick_mode::<PROBE>(
-                fast_cfg,
-                world,
-                CarControls {
-                    throttle: c.0,
-                    steer: c.1,
-                    handbrake: c.2,
-                    boost: c.3,
-                    jump: false,
-                    ..CarControls::default()
-                },
-            ) {
-                self.failed = true;
-                return false;
-            }
-            self.pos[step] = fast.state().phys.pos;
-            let was_exact = self.using_exact;
-            if !ball_cache.check_step(scratch, ball_parked, &self.pos, step, &mut self.using_exact)
-            {
-                if !was_exact {
-                    self.reset_unverified();
-                } else {
-                    self.failed = true;
-                }
-                return false;
-            }
-            self.car.push(*fast.state());
-            self.fast.push(fast);
-        }
-        true
-    }
-}
-
-struct FlipPathBufs {
-    car: Vec<CarState>,
-    ticks: Vec<u64>,
-    ball: Vec<BallState>,
-    fast: Vec<FastCar>,
-    prefix_first_err: [f32; MAX_FLIP_STATES],
 }
 
 #[derive(Clone, Copy)]
-struct PathMeta<const PROBE: bool> {
-    pos: [Vec3A; MAX_FAST_BALL_STEPS + 1],
-    using_exact: bool,
-    used_fast: bool,
+struct FlipTgt(usize, Vec3A, Vec3A, FirstErrSpec);
+
+#[derive(Clone, Copy)]
+enum StepKind {
+    Mask(u64),
+    Held(usize),
+    Press(u64, usize, f32, f32),
 }
 
-struct FlipEnv<'a> {
-    state: &'a CarState,
-    ball: &'a BallState,
-    near_ball: bool,
-    now_tick: u64,
-    horizon: usize,
-    base_ctls: &'a [(f32, f32, bool, bool)],
-    base_ctls_all: &'a [(f32, f32, bool, bool)],
-    hitbox_cfg: CarBodyConfig,
-    fast_cfg: &'a FastPlaneConfig,
-    world: Option<&'a SoccarStaticWorld>,
-    fast_init: Option<FastCar>,
-    can_boost: bool,
+impl StepKind {
+    fn pre_steps(self, end_step: usize) -> usize {
+        match self {
+            Self::Mask(m) => (m.trailing_zeros() as usize).min(end_step),
+            Self::Held(js) => js - 1,
+            Self::Press(m, p, ..) => (m.trailing_zeros() as usize).min(p.saturating_sub(1)),
+        }
+    }
+    fn ctrl(self, base: Ctl4, step: usize) -> CarControls {
+        match self {
+            Self::Mask(m) => ctl4(base, jbit(m, step - 1)),
+            Self::Held(js) => ctl4(base, step >= js && step < js + 24),
+            Self::Press(m, p, pitch, yaw) => {
+                let mut c = ctl4(base, step + 1 != p && jbit(m, step - 1));
+                if step == p {
+                    (c.jump, c.pitch, c.yaw) = (true, pitch, yaw);
+                }
+                c
+            }
+        }
+    }
+    fn valid_before(self, s: usize, st: &CarState) -> bool {
+        !matches!(self, Self::Held(js) if s == js && (!st.is_on_ground() || st.has_jumped))
+    }
+    fn valid_after(self, s: usize, st: &CarState) -> bool {
+        !matches!(self, Self::Held(js) if s == js && !st.is_jumping)
+    }
+}
+
+struct FlipSim<'a> {
+    sb: SimBall<'a>,
+    rc: ReleaseCfg,
+    nj_p: PathBufs,
+    nj_e: PathBufs,
+    bufs: PathBufs,
+    pfx_fe: [f32; MAX_ST],
+    ctls: &'a [Ctl4],
     pitch: f32,
     yaw: f32,
-    target_pos: Vec3A,
-    target_vel: Vec3A,
-    err_spec: FirstErrSpec,
 }
 
-impl FlipEnv<'_> {
-    fn build_no_dodge_path<const PROBE: bool>(
-        &self,
-        scratch: &mut Arena,
-        ball_parked: &mut bool,
-        ball_cache: &mut ExactBallCache,
-        no_jump: &mut NoJumpCache<PROBE>,
-        bufs: &mut FlipPathBufs,
-        jump_mask: u64,
-    ) -> (PathMeta<PROBE>, f32) {
-        bufs.car.clear();
-        bufs.fast.clear();
-        let mut path_pos = [Vec3A::ZERO; MAX_FAST_BALL_STEPS + 1];
-        let mut path_using_exact = false;
-        let first_jump_idx = (jump_mask.trailing_zeros() as usize).min(self.horizon);
-        if no_jump.ensure(
-            first_jump_idx,
-            self.state,
-            self.fast_init,
-            self.fast_cfg,
-            self.world,
-            self.base_ctls_all,
-            scratch,
-            ball_parked,
-            ball_cache,
-        ) {
-            bufs.car.extend_from_slice(&no_jump.car[..=first_jump_idx]);
-            bufs.fast
-                .extend_from_slice(&no_jump.fast[..=first_jump_idx]);
-            path_pos[..=first_jump_idx].copy_from_slice(&no_jump.pos[..=first_jump_idx]);
-            path_using_exact = no_jump.using_exact;
-            let mut fast = no_jump.fast[first_jump_idx];
+impl<'a> FlipSim<'a> {
+    fn build_path<const P: bool>(
+        &mut self,
+        kind: StepKind,
+        end_s: usize,
+        err: Option<FirstErrSpec>,
+    ) -> bool {
+        if matches!(kind, StepKind::Held(1)) && self.rc.st.prev_controls().jump {
+            return false;
+        }
+        let pre = kind.pre_steps(end_s);
+        let (b, rc) = (&mut self.bufs, &self.rc);
+        b.clear_all();
+        let nj = if P { &mut self.nj_p } else { &mut self.nj_e };
+        if nj.ensure_nj::<P>(pre, &rc.st, self.ctls, &rc.fe, &mut self.sb) {
+            b.car.extend_from_slice(&nj.car[..=pre]);
+            b.fast.extend_from_slice(&nj.fast[..=pre]);
+            let mut r = FastRoll::from_prefix(nj.fast[pre], &nj.pos[..=pre], nj.using_exact);
             let mut fp_ok = true;
-            if first_jump_idx == self.horizon {
-                if !path_using_exact
-                    && !ball_cache.check_step(
-                        scratch,
-                        ball_parked,
-                        &path_pos,
-                        self.horizon,
-                        &mut path_using_exact,
-                    )
-                {
-                    no_jump.reset_unverified();
+            if pre == end_s {
+                if !r.using_exact && !self.sb.check(&r.pos, end_s, &mut r.using_exact) {
+                    nj.clear_all();
                     fp_ok = false;
                 }
             } else {
-                for step in (first_jump_idx + 1)..=self.horizon {
-                    let c = self.base_ctls[step - 1];
-                    if !fast.step_tick_mode::<PROBE>(
-                        self.fast_cfg,
-                        self.world,
-                        CarControls {
-                            throttle: c.0,
-                            steer: c.1,
-                            handbrake: c.2,
-                            boost: c.3,
-                            jump: jump_bit(jump_mask, step - 1),
-                            ..CarControls::default()
-                        },
-                    ) {
-                        fp_ok = false;
-                        break;
+                for step in (pre + 1)..=end_s {
+                    if !kind.valid_before(step, r.car.state()) {
+                        return false;
                     }
-                    path_pos[step] = fast.state().phys.pos;
-                    let was_exact = path_using_exact;
-                    if !ball_cache.check_step(
-                        scratch,
-                        ball_parked,
-                        &path_pos,
-                        step,
-                        &mut path_using_exact,
-                    ) {
-                        if !was_exact {
-                            no_jump.reset_unverified();
+                    let (we, ctl) = (r.using_exact, kind.ctrl(self.ctls[step - 1], step));
+                    if let Err(bf) = r.step::<P>(&rc.fe, &mut self.sb, step, ctl) {
+                        if bf && !we {
+                            nj.clear_all();
                         }
                         fp_ok = false;
                         break;
                     }
-                    bufs.car.push(*fast.state());
-                    bufs.fast.push(fast);
-                }
-            }
-            if !fp_ok {
-                bufs.car.clear();
-                bufs.fast.clear();
-            }
-        }
-        if bufs.car.is_empty() {
-            bufs.ticks.clear();
-            bufs.ball.clear();
-            bufs.car.push(*self.state);
-            bufs.ticks.push(self.now_tick);
-            if self.near_ball {
-                bufs.ball.push(*self.ball);
-                scratch.set_ball_state(*self.ball);
-            }
-            seed_car(scratch, *self.state, self.now_tick);
-            for step in 1..=self.horizon {
-                let c = self.base_ctls[step - 1];
-                scratch.set_car_controls(
-                    0,
-                    CarControls {
-                        throttle: c.0,
-                        steer: c.1,
-                        handbrake: c.2,
-                        boost: c.3,
-                        jump: jump_bit(jump_mask, step - 1),
-                        ..CarControls::default()
-                    },
-                );
-                if PROBE {
-                    scratch.step_tick_probe();
-                } else {
-                    scratch.step_tick();
-                }
-                bufs.car.push(*scratch.get_car_state(0));
-                bufs.ticks.push(scratch.tick_count());
-                if self.near_ball {
-                    bufs.ball.push(*scratch.get_ball_state());
-                }
-            }
-        }
-        let used_fast = !bufs.fast.is_empty();
-        self.err_spec
-            .fill_prefix(&bufs.car, &mut bufs.prefix_first_err);
-        let end_nd = &bufs.car[self.horizon];
-        let nd_cost = (end_nd.phys.pos - self.target_pos).length()
-            + 0.1 * (end_nd.phys.vel - self.target_vel).length()
-            + self
-                .err_spec
-                .init_after(&bufs.prefix_first_err, self.horizon);
-        (
-            PathMeta {
-                pos: path_pos,
-                using_exact: path_using_exact,
-                used_fast,
-            },
-            nd_cost,
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn eval_press<const PROBE: bool>(
-        &self,
-        scratch: &mut Arena,
-        ball_parked: &mut bool,
-        ball_cache: &mut ExactBallCache,
-        bufs: &FlipPathBufs,
-        meta: &PathMeta<PROBE>,
-        jump_mask: u64,
-        press: usize,
-    ) -> f32 {
-        if !bufs.car[press - 1].has_jumped {
-            return f32::INFINITY;
-        }
-        // Match `Simulator::release_before_presses`: if jump was held on tick `press - 1`, release
-        // it on tick `press - 1` so RocketSim sees a rising edge on tick `press`.
-        let held_before = bufs.car[press - 1].prev_controls().jump;
-        if held_before && !bufs.car[press - 2].has_jumped {
-            return f32::INFINITY;
-        }
-        let start_idx = if held_before { press - 2 } else { press - 1 };
-        let start_c = bufs.car[start_idx];
-        let start_tick = if meta.used_fast {
-            self.now_tick + start_idx as u64
-        } else {
-            bufs.ticks[start_idx]
-        };
-        let rem_steps = self.horizon - start_idx;
-        let mut fast_ok = false;
-        let mut grounded_before_press = false;
-        let mut end_car = start_c;
-        let mut first_acc = self.err_spec.init_after(&bufs.prefix_first_err, start_idx);
-
-        if meta.used_fast {
-            let mut fast = bufs.fast[start_idx];
-            let mut tail_pos = [Vec3A::ZERO; MAX_FAST_BALL_STEPS + 1];
-            tail_pos[..=start_idx].copy_from_slice(&meta.pos[..=start_idx]);
-            let mut using_exact = meta.using_exact;
-            let mut acc = first_acc;
-            let mut ok = true;
-            if held_before {
-                let c_prev = self.base_ctls[press - 2];
-                if !fast.step_tick_mode::<PROBE>(
-                    self.fast_cfg,
-                    self.world,
-                    CarControls {
-                        throttle: c_prev.0,
-                        steer: c_prev.1,
-                        handbrake: c_prev.2,
-                        boost: c_prev.3,
-                        jump: false,
-                        ..CarControls::default()
-                    },
-                ) {
-                    ok = false;
-                } else {
-                    let st = fast.state();
-                    tail_pos[press - 1] = st.phys.pos;
-                    if !ball_cache.check_step(
-                        scratch,
-                        ball_parked,
-                        &tail_pos,
-                        press - 1,
-                        &mut using_exact,
-                    ) {
-                        ok = false;
-                    } else {
-                        self.err_spec.record(press - 1, st, &mut acc);
+                    if !kind.valid_after(step, r.car.state()) {
+                        return false;
                     }
+                    b.car.push(*r.car.state());
+                    b.fast.push(r.car);
                 }
-            }
-            if ok {
-                if fast.state().is_on_ground() {
-                    grounded_before_press = true;
-                } else {
-                    for (offset, &c) in self.base_ctls[press - 1..self.horizon].iter().enumerate() {
-                        let step = press + offset;
-                        let mut controls = CarControls {
-                            throttle: c.0,
-                            steer: c.1,
-                            handbrake: c.2,
-                            boost: c.3,
-                            ..CarControls::default()
-                        };
-                        if step == press {
-                            controls.jump = true;
-                            controls.pitch = self.pitch;
-                            controls.yaw = self.yaw;
-                        }
-                        if !fast.step_tick_mode::<PROBE>(self.fast_cfg, self.world, controls) {
-                            ok = false;
-                            break;
-                        }
-                        let st = fast.state();
-                        tail_pos[step] = st.phys.pos;
-                        if !ball_cache.check_step(
-                            scratch,
-                            ball_parked,
-                            &tail_pos,
-                            step,
-                            &mut using_exact,
-                        ) {
-                            ok = false;
-                            break;
-                        }
-                        self.err_spec.record(step, st, &mut acc);
-                    }
-                    if ok {
-                        end_car = fast.into_state();
-                        first_acc = acc;
-                    }
-                }
-            }
-            fast_ok = ok;
-        }
-
-        // When `path` used `FastCar` with `near_ball` and the exact ball cache is already
-        // populated + clear on `0..=start_idx`, resume directly at `start_idx` without
-        // replaying `1..=start_idx` through Bullet.
-        let start_ball = if fast_ok || !self.near_ball {
-            None
-        } else if !meta.used_fast {
-            Some(bufs.ball[start_idx])
-        } else if meta.using_exact {
-            ball_cache.state_at(start_idx).copied()
-        } else if ball_cache.state_at(start_idx).is_some() {
-            let mut pfx_exact = false;
-            ball_cache
-                .check_step(scratch, ball_parked, &meta.pos, start_idx, &mut pfx_exact)
-                .then(|| ball_cache.state_at(start_idx).copied())
-                .flatten()
-        } else {
-            None
-        };
-
-        if !fast_ok
-            && (!self.near_ball || start_ball.is_some())
-            && FreeAirCar::can_start(&start_c)
-            && in_free_air_oriented(start_c.phys.pos, start_c.phys.rot_mat, &self.hitbox_cfg)
-        {
-            let (b_pos, b_r_sq) = if let Some(pb) = start_ball.as_ref() {
-                if !ball_can_touch_tight(&start_c, pb, rem_steps, self.can_boost, true) {
-                    (pb.phys.pos, -1.0)
-                } else {
-                    (pb.phys.pos, ball_sweep_radius_sq(pb, rem_steps))
-                }
-            } else {
-                (Vec3A::ZERO, -1.0)
-            };
-            if b_r_sq < 0.0 || (start_c.phys.pos - b_pos).length_squared() > b_r_sq {
-                let mut fast = FreeAirCar::new(start_c, self.hitbox_cfg);
-                let mut acc = self.err_spec.init_after(&bufs.prefix_first_err, start_idx);
-                let mut ok = true;
-                if held_before {
-                    let c_prev = self.base_ctls[press - 2];
-                    let ctrl = CarControls {
-                        throttle: c_prev.0,
-                        steer: c_prev.1,
-                        handbrake: c_prev.2,
-                        boost: c_prev.3,
-                        jump: false,
-                        ..CarControls::default()
-                    };
-                    if PROBE {
-                        fast.step_tick_probe(ctrl);
-                    } else {
-                        fast.step_tick(ctrl);
-                    }
-                    if !in_free_air_oriented(
-                        fast.state.phys.pos,
-                        fast.state.phys.rot_mat,
-                        &self.hitbox_cfg,
-                    ) || (b_r_sq >= 0.0
-                        && (fast.state.phys.pos - b_pos).length_squared() <= b_r_sq)
-                    {
-                        ok = false;
-                    } else {
-                        self.err_spec.record(press - 1, &fast.state, &mut acc);
-                    }
-                }
-                if ok {
-                    for (offset, &c) in self.base_ctls[press - 1..self.horizon].iter().enumerate() {
-                        let step = press + offset;
-                        let mut controls = CarControls {
-                            throttle: c.0,
-                            steer: c.1,
-                            handbrake: c.2,
-                            boost: c.3,
-                            ..CarControls::default()
-                        };
-                        if step == press {
-                            controls.jump = true;
-                            controls.pitch = self.pitch;
-                            controls.yaw = self.yaw;
-                        }
-                        if PROBE {
-                            fast.step_tick_probe(controls);
-                        } else {
-                            fast.step_tick(controls);
-                        }
-                        if !in_free_air_oriented(
-                            fast.state.phys.pos,
-                            fast.state.phys.rot_mat,
-                            &self.hitbox_cfg,
-                        ) || (b_r_sq >= 0.0
-                            && (fast.state.phys.pos - b_pos).length_squared() <= b_r_sq)
-                        {
-                            ok = false;
-                            break;
-                        }
-                        self.err_spec.record(step, &fast.state, &mut acc);
-                    }
-                    if ok {
-                        end_car = fast.state;
-                        first_acc = acc;
-                    }
-                }
-                fast_ok = ok;
-            }
-        }
-        if !fast_ok {
-            if self.near_ball && start_ball.is_none() {
-                first_acc = self.err_spec.init_full();
-                scratch.set_ball_state(*self.ball);
-                seed_car(scratch, *self.state, self.now_tick);
-                for step in 1..=start_idx {
-                    let c = self.base_ctls[step - 1];
-                    scratch.set_car_controls(
-                        0,
-                        CarControls {
-                            throttle: c.0,
-                            steer: c.1,
-                            handbrake: c.2,
-                            boost: c.3,
-                            jump: jump_bit(jump_mask, step - 1),
-                            ..CarControls::default()
-                        },
-                    );
-                    if PROBE {
-                        scratch.step_tick_probe();
-                    } else {
-                        scratch.step_tick();
-                    }
-                    self.err_spec
-                        .record(step, scratch.get_car_state(0), &mut first_acc);
-                }
-            } else {
-                first_acc = self.err_spec.init_after(&bufs.prefix_first_err, start_idx);
-                if let Some(sb) = start_ball {
-                    scratch.set_ball_state(sb);
-                }
-                seed_car(scratch, start_c, start_tick);
-            }
-            if held_before {
-                let c_prev = self.base_ctls[press - 2];
-                scratch.set_car_controls(
-                    0,
-                    CarControls {
-                        throttle: c_prev.0,
-                        steer: c_prev.1,
-                        handbrake: c_prev.2,
-                        boost: c_prev.3,
-                        jump: false,
-                        ..CarControls::default()
-                    },
-                );
-                if PROBE {
-                    scratch.step_tick_probe();
-                } else {
-                    scratch.step_tick();
-                }
-                self.err_spec
-                    .record(press - 1, scratch.get_car_state(0), &mut first_acc);
-            }
-            if scratch.get_car_state(0).is_on_ground() {
-                grounded_before_press = true;
-            } else {
-                for (offset, &c) in self.base_ctls[press - 1..self.horizon].iter().enumerate() {
-                    let step = press + offset;
-                    let mut controls = CarControls {
-                        throttle: c.0,
-                        steer: c.1,
-                        handbrake: c.2,
-                        boost: c.3,
-                        ..CarControls::default()
-                    };
-                    if step == press {
-                        controls.jump = true;
-                        controls.pitch = self.pitch;
-                        controls.yaw = self.yaw;
-                    }
-                    scratch.set_car_controls(0, controls);
-                    if PROBE {
-                        scratch.step_tick_probe();
-                    } else {
-                        scratch.step_tick();
-                    }
-                    self.err_spec
-                        .record(step, scratch.get_car_state(0), &mut first_acc);
-                }
-                end_car = *scratch.get_car_state(0);
-            }
-        }
-        if grounded_before_press {
-            return f32::INFINITY;
-        }
-        (end_car.phys.pos - self.target_pos).length()
-            + 0.1 * (end_car.phys.vel - self.target_vel).length()
-            + first_acc
-    }
-
-    fn fill_held<const PROBE: bool>(
-        &self,
-        scratch: &mut Arena,
-        ball_parked: &mut bool,
-        ball_cache: &mut ExactBallCache,
-        no_jump: &mut NoJumpCache<PROBE>,
-        bufs: &mut FlipPathBufs,
-        j_start: usize,
-    ) -> Option<PathMeta<PROBE>> {
-        if j_start == 1 && self.state.prev_controls().jump {
-            return None;
-        }
-        bufs.car.clear();
-        bufs.fast.clear();
-        let pre_steps = j_start - 1;
-        if no_jump.ensure(
-            pre_steps,
-            self.state,
-            self.fast_init,
-            self.fast_cfg,
-            self.world,
-            self.base_ctls_all,
-            scratch,
-            ball_parked,
-            ball_cache,
-        ) {
-            let mut h_pos = [Vec3A::ZERO; MAX_FAST_BALL_STEPS + 1];
-            bufs.car.extend_from_slice(&no_jump.car[..=pre_steps]);
-            bufs.fast.extend_from_slice(&no_jump.fast[..=pre_steps]);
-            h_pos[..=pre_steps].copy_from_slice(&no_jump.pos[..=pre_steps]);
-            let mut h_using_exact = no_jump.using_exact;
-            let mut fast = no_jump.fast[pre_steps];
-            let mut fp_ok = true;
-            for step in j_start..=self.horizon {
-                if step == j_start && (!fast.state().is_on_ground() || fast.state().has_jumped) {
-                    return None;
-                }
-                let c = self.base_ctls[step - 1];
-                let j = step < j_start + 24;
-                if !fast.step_tick_mode::<PROBE>(
-                    self.fast_cfg,
-                    self.world,
-                    CarControls {
-                        throttle: c.0,
-                        steer: c.1,
-                        handbrake: c.2,
-                        boost: c.3,
-                        jump: j,
-                        ..CarControls::default()
-                    },
-                ) {
-                    fp_ok = false;
-                    break;
-                }
-                h_pos[step] = fast.state().phys.pos;
-                let was_exact = h_using_exact;
-                if !ball_cache.check_step(scratch, ball_parked, &h_pos, step, &mut h_using_exact) {
-                    if !was_exact {
-                        no_jump.reset_unverified();
-                    }
-                    fp_ok = false;
-                    break;
-                }
-                if step == j_start && !fast.state().is_jumping {
-                    return None;
-                }
-                bufs.car.push(*fast.state());
-                bufs.fast.push(fast);
             }
             if fp_ok {
-                self.err_spec
-                    .fill_prefix(&bufs.car, &mut bufs.prefix_first_err);
-                return Some(PathMeta {
-                    pos: h_pos,
-                    using_exact: h_using_exact,
-                    used_fast: true,
-                });
-            }
-            bufs.car.clear();
-            bufs.fast.clear();
-        }
-        bufs.ticks.clear();
-        bufs.ball.clear();
-        if self.near_ball {
-            scratch.set_ball_state(*self.ball);
-            bufs.ball.push(*self.ball);
-        }
-        seed_car(scratch, *self.state, self.now_tick);
-        bufs.car.push(*self.state);
-        bufs.ticks.push(self.now_tick);
-        for (idx, &c) in self.base_ctls.iter().enumerate() {
-            let step = idx + 1;
-            if step == j_start {
-                let cur = scratch.get_car_state(0);
-                if !cur.is_on_ground() || cur.has_jumped {
-                    return None;
+                (b.pos, b.using_exact, b.used_fast) = (r.pos, r.using_exact, true);
+                if let Some(es) = err {
+                    es.fill_prefix(&b.car, &mut self.pfx_fe);
                 }
+                return true;
             }
-            let j = step >= j_start && step < j_start + 24;
-            scratch.set_car_controls(
-                0,
-                CarControls {
-                    throttle: c.0,
-                    steer: c.1,
-                    handbrake: c.2,
-                    boost: c.3,
-                    jump: j,
-                    ..CarControls::default()
-                },
-            );
-            if PROBE {
-                scratch.step_tick_probe();
-            } else {
-                scratch.step_tick();
+            b.clear_all();
+        }
+        b.car.push(rc.st);
+        b.tick.push(rc.tick);
+        if rc.nb {
+            b.ball.push(rc.ball);
+        }
+        let sc = &mut *self.sb.scratch;
+        seed_arena(sc, rc.nb.then_some(rc.ball), rc.st, rc.tick);
+        for (idx, &c) in self.ctls[..end_s].iter().enumerate() {
+            let s = idx + 1;
+            if !kind.valid_before(s, sc.get_car_state(0)) {
+                return false;
             }
-            let next = *scratch.get_car_state(0);
-            if step == j_start && !next.is_jumping {
-                return None;
+            step_arena::<P>(sc, kind.ctrl(c, s));
+            let next = *sc.get_car_state(0);
+            if !kind.valid_after(s, &next) {
+                return false;
             }
-            bufs.car.push(next);
-            bufs.ticks.push(scratch.tick_count());
-            if self.near_ball {
-                bufs.ball.push(*scratch.get_ball_state());
+            b.car.push(next);
+            b.tick.push(sc.tick_count());
+            if rc.nb {
+                b.ball.push(*sc.get_ball_state());
             }
         }
-        self.err_spec
-            .fill_prefix(&bufs.car, &mut bufs.prefix_first_err);
-        Some(PathMeta {
-            pos: [Vec3A::ZERO; MAX_FAST_BALL_STEPS + 1],
-            using_exact: false,
-            used_fast: false,
-        })
+        if let Some(es) = err {
+            es.fill_prefix(&b.car, &mut self.pfx_fe);
+        }
+        true
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn eval_triple<const PROBE: bool>(
-        &self,
-        scratch: &mut Arena,
-        ball_parked: &mut bool,
-        ball_cache: &mut ExactBallCache,
-        bufs: &FlipPathBufs,
-        meta: &PathMeta<PROBE>,
-        j_start: usize,
-        hold_len: usize,
-        press_c: usize,
+    fn build_no_dodge<const P: bool>(&mut self, tgt: FlipTgt, mask: u64) -> f32 {
+        assert!(self.build_path::<P>(StepKind::Mask(mask), tgt.0, Some(tgt.3)));
+        pos_vel_err(&self.bufs.car[tgt.0], tgt.1, tgt.2) + tgt.3.init_after(&self.pfx_fe, tgt.0)
+    }
+
+    fn eval_release<const P: bool>(
+        &mut self,
+        tgt: FlipTgt,
+        pre_m: u64,
+        (rel, press): (usize, usize),
     ) -> Option<f32> {
-        if press_c <= j_start + 1 || press_c > self.horizon {
-            return None;
-        }
-        let rel_step = (j_start + hold_len).min(press_c - 1);
-        if rel_step <= j_start || !bufs.car[rel_step - 1].has_jumped {
-            return None;
-        }
-        let start_idx = rel_step - 1;
-        let start_c = bufs.car[start_idx];
-        let start_tick = if meta.used_fast {
-            self.now_tick + start_idx as u64
-        } else {
-            bufs.ticks[start_idx]
-        };
-        let rem_steps = self.horizon + 1 - rel_step;
-        let mut fast_ok = false;
-        let mut end_car = start_c;
-        let mut first_acc = self.err_spec.init_after(&bufs.prefix_first_err, start_idx);
-
-        if meta.used_fast {
-            let mut fast = bufs.fast[start_idx];
-            let mut tail_pos = [Vec3A::ZERO; MAX_FAST_BALL_STEPS + 1];
-            tail_pos[..rel_step].copy_from_slice(&meta.pos[..rel_step]);
-            let mut using_exact = meta.using_exact;
-            let mut acc = first_acc;
-            let mut ok = true;
-            for step in rel_step..press_c {
-                let c = self.base_ctls[step - 1];
-                if !fast.step_tick_mode::<PROBE>(
-                    self.fast_cfg,
-                    self.world,
-                    CarControls {
-                        throttle: c.0,
-                        steer: c.1,
-                        handbrake: c.2,
-                        boost: c.3,
-                        jump: false,
-                        ..CarControls::default()
-                    },
-                ) {
-                    ok = false;
-                    break;
-                }
-                let st = fast.state();
-                tail_pos[step] = st.phys.pos;
-                if !ball_cache.check_step(scratch, ball_parked, &tail_pos, step, &mut using_exact) {
-                    ok = false;
-                    break;
-                }
-                self.err_spec.record(step, st, &mut acc);
-            }
-            if ok {
-                if fast.state().is_on_ground() {
-                    return None;
-                }
-                for (offset, &c) in self.base_ctls[press_c - 1..self.horizon].iter().enumerate() {
-                    let step = press_c + offset;
-                    let mut controls = CarControls {
-                        throttle: c.0,
-                        steer: c.1,
-                        handbrake: c.2,
-                        boost: c.3,
-                        ..CarControls::default()
-                    };
-                    if step == press_c {
-                        controls.jump = true;
-                        controls.pitch = self.pitch;
-                        controls.yaw = self.yaw;
-                    }
-                    if !fast.step_tick_mode::<PROBE>(self.fast_cfg, self.world, controls) {
-                        ok = false;
-                        break;
-                    }
-                    let st = fast.state();
-                    tail_pos[step] = st.phys.pos;
-                    if !ball_cache.check_step(
-                        scratch,
-                        ball_parked,
-                        &tail_pos,
-                        step,
-                        &mut using_exact,
-                    ) {
-                        ok = false;
-                        break;
-                    }
-                    self.err_spec.record(step, st, &mut acc);
-                }
-                if ok {
-                    end_car = fast.into_state();
-                    first_acc = acc;
-                }
-            }
-            fast_ok = ok;
-        }
-
-        let start_ball = if fast_ok || !self.near_ball {
-            None
-        } else if !meta.used_fast {
-            Some(bufs.ball[start_idx])
-        } else if meta.using_exact {
-            ball_cache.state_at(start_idx).copied()
-        } else if ball_cache.state_at(start_idx).is_some() {
-            let mut pfx_exact = false;
-            ball_cache
-                .check_step(scratch, ball_parked, &meta.pos, start_idx, &mut pfx_exact)
-                .then(|| ball_cache.state_at(start_idx).copied())
-                .flatten()
-        } else {
-            None
-        };
-
-        if !fast_ok
-            && (!self.near_ball || start_ball.is_some())
-            && FreeAirCar::can_start(&start_c)
-            && in_free_air_oriented(start_c.phys.pos, start_c.phys.rot_mat, &self.hitbox_cfg)
-        {
-            let (b_pos, b_r_sq) = if let Some(hb) = start_ball.as_ref() {
-                if !ball_can_touch_tight(&start_c, hb, rem_steps, self.can_boost, true) {
-                    (hb.phys.pos, -1.0)
-                } else {
-                    (hb.phys.pos, ball_sweep_radius_sq(hb, rem_steps))
-                }
-            } else {
-                (Vec3A::ZERO, -1.0)
-            };
-            if b_r_sq < 0.0 || (start_c.phys.pos - b_pos).length_squared() > b_r_sq {
-                let mut fast = FreeAirCar::new(start_c, self.hitbox_cfg);
-                let mut acc = self.err_spec.init_after(&bufs.prefix_first_err, start_idx);
-                let mut ok = true;
-                for step in rel_step..press_c {
-                    let c = self.base_ctls[step - 1];
-                    let ctrl = CarControls {
-                        throttle: c.0,
-                        steer: c.1,
-                        handbrake: c.2,
-                        boost: c.3,
-                        jump: false,
-                        ..CarControls::default()
-                    };
-                    if PROBE {
-                        fast.step_tick_probe(ctrl);
-                    } else {
-                        fast.step_tick(ctrl);
-                    }
-                    if !in_free_air_oriented(
-                        fast.state.phys.pos,
-                        fast.state.phys.rot_mat,
-                        &self.hitbox_cfg,
-                    ) || (b_r_sq >= 0.0
-                        && (fast.state.phys.pos - b_pos).length_squared() <= b_r_sq)
-                    {
-                        ok = false;
-                        break;
-                    }
-                    self.err_spec.record(step, &fast.state, &mut acc);
-                }
-                if ok {
-                    for (offset, &c) in self.base_ctls[press_c - 1..self.horizon].iter().enumerate()
-                    {
-                        let step = press_c + offset;
-                        let mut controls = CarControls {
-                            throttle: c.0,
-                            steer: c.1,
-                            handbrake: c.2,
-                            boost: c.3,
-                            ..CarControls::default()
-                        };
-                        if step == press_c {
-                            controls.jump = true;
-                            controls.pitch = self.pitch;
-                            controls.yaw = self.yaw;
-                        }
-                        if PROBE {
-                            fast.step_tick_probe(controls);
-                        } else {
-                            fast.step_tick(controls);
-                        }
-                        if !in_free_air_oriented(
-                            fast.state.phys.pos,
-                            fast.state.phys.rot_mat,
-                            &self.hitbox_cfg,
-                        ) || (b_r_sq >= 0.0
-                            && (fast.state.phys.pos - b_pos).length_squared() <= b_r_sq)
-                        {
-                            ok = false;
-                            break;
-                        }
-                        self.err_spec.record(step, &fast.state, &mut acc);
-                    }
-                    if ok {
-                        end_car = fast.state;
-                        first_acc = acc;
-                    }
-                }
-                fast_ok = ok;
-            }
-        }
-        if !fast_ok {
-            if self.near_ball && start_ball.is_none() {
-                first_acc = self.err_spec.init_full();
-                scratch.set_ball_state(*self.ball);
-                seed_car(scratch, *self.state, self.now_tick);
-                for step in 1..rel_step {
-                    let c = self.base_ctls[step - 1];
-                    let j = step >= j_start && step < j_start + 24;
-                    scratch.set_car_controls(
-                        0,
-                        CarControls {
-                            throttle: c.0,
-                            steer: c.1,
-                            handbrake: c.2,
-                            boost: c.3,
-                            jump: j,
-                            ..CarControls::default()
-                        },
-                    );
-                    if PROBE {
-                        scratch.step_tick_probe();
-                    } else {
-                        scratch.step_tick();
-                    }
-                    self.err_spec
-                        .record(step, scratch.get_car_state(0), &mut first_acc);
-                }
-            } else {
-                first_acc = self.err_spec.init_after(&bufs.prefix_first_err, start_idx);
-                if let Some(sb) = start_ball {
-                    scratch.set_ball_state(sb);
-                }
-                seed_car(scratch, start_c, start_tick);
-            }
-            for step in rel_step..press_c {
-                let c = self.base_ctls[step - 1];
-                scratch.set_car_controls(
-                    0,
-                    CarControls {
-                        throttle: c.0,
-                        steer: c.1,
-                        handbrake: c.2,
-                        boost: c.3,
-                        jump: false,
-                        ..CarControls::default()
-                    },
-                );
-                if PROBE {
-                    scratch.step_tick_probe();
-                } else {
-                    scratch.step_tick();
-                }
-                self.err_spec
-                    .record(step, scratch.get_car_state(0), &mut first_acc);
-            }
-            if scratch.get_car_state(0).is_on_ground() {
-                return None;
-            }
-            for (offset, &c) in self.base_ctls[press_c - 1..self.horizon].iter().enumerate() {
-                let step = press_c + offset;
-                let mut controls = CarControls {
-                    throttle: c.0,
-                    steer: c.1,
-                    handbrake: c.2,
-                    boost: c.3,
-                    ..CarControls::default()
-                };
-                if step == press_c {
-                    controls.jump = true;
-                    controls.pitch = self.pitch;
-                    controls.yaw = self.yaw;
-                }
-                scratch.set_car_controls(0, controls);
-                if PROBE {
-                    scratch.step_tick_probe();
-                } else {
-                    scratch.step_tick();
-                }
-                self.err_spec
-                    .record(step, scratch.get_car_state(0), &mut first_acc);
-            }
-            end_car = *scratch.get_car_state(0);
-        }
-        let cost = (end_car.phys.pos - self.target_pos).length()
-            + 0.1 * (end_car.phys.vel - self.target_vel).length()
-            + first_acc;
+        let s0 = tgt.3.init_after(&self.pfx_fe, rel - 1);
+        let sfull = if tgt.3.0 { f32::INFINITY } else { 0.0 };
+        let args = (
+            rel,
+            tgt.0,
+            pre_m,
+            Some((press, self.pitch, self.yaw)),
+            s0,
+            sfull,
+        );
+        let ctl = |s: usize| self.ctls[s - 1];
+        let rec = |a: &mut f32, s, c: &CarState| tgt.3.record(s, c, a);
+        let (end, acc) = self
+            .bufs
+            .roll_release::<P, _>(&mut self.sb, &self.rc, args, ctl, rec)?;
+        let cost = pos_vel_err(&end, tgt.1, tgt.2) + acc;
         cost.is_finite().then_some(cost)
+    }
+
+    fn eval_press<const P: bool>(&mut self, tgt: FlipTgt, mask: u64, press: usize) -> f32 {
+        if !self.bufs.car[press - 1].has_jumped {
+            return f32::INFINITY;
+        }
+        let hb = self.bufs.car[press - 1].prev_controls().jump;
+        if hb && !self.bufs.car[press - 2].has_jumped {
+            return f32::INFINITY;
+        }
+        self.eval_release::<P>(tgt, mask, (if hb { press - 1 } else { press }, press))
+            .unwrap_or(f32::INFINITY)
+    }
+
+    fn eval_triple<const P: bool>(
+        &mut self,
+        tgt: FlipTgt,
+        (js, hl, pc): (usize, usize, usize),
+    ) -> Option<f32> {
+        if pc <= js + 1 || pc > tgt.0 {
+            return None;
+        }
+        let rel = (js + hl).min(pc - 1);
+        if rel <= js || !self.bufs.car[rel - 1].has_jumped {
+            return None;
+        }
+        self.eval_release::<P>(tgt, ((1u64 << 24) - 1) << (js - 1), (rel, pc))
+    }
+
+    fn probe_shift_press(
+        &mut self,
+        tgt: FlipTgt,
+        mask: u64,
+        shift: i64,
+        (plo, phi, ppref): (usize, usize, usize),
+        (top_d, seq_c): (&mut Top2<(i64, i64)>, &mut usize),
+    ) {
+        let mut ep = |sim: &mut Self, p: usize| -> f32 {
+            let c = sim.eval_press::<true>(tgt, mask, p);
+            if c.is_finite() {
+                ins_top2(top_d, seq_c, (shift, p as i64), c);
+            }
+            c
+        };
+        if phi - plo < 6 {
+            for p in plo..=phi {
+                let _ = ep(self, p);
+            }
+            return;
+        }
+        let (mut pd, mut pc) = ([false; MAX_ST], [f32::INFINITY; MAX_ST]);
+        let cp = ep(self, ppref);
+        (pc[ppref], pd[ppref]) = (cp, true);
+        let mut sb = if cp.is_finite() { cp } else { f32::INFINITY };
+        let in_r = |x: isize| x >= plo as isize && x <= phi as isize;
+        for d in 1isize..=2 {
+            for x in [ppref as isize - d, ppref as isize + d] {
+                if in_r(x) && !pd[x as usize] {
+                    let p = x as usize;
+                    let c = ep(self, p);
+                    (pc[p], pd[p]) = (c, true);
+                    if c.is_finite() && c < sb {
+                        sb = c;
+                    }
+                }
+            }
+        }
+        if sb >= PRESS_EE {
+            sweep_stride2_usize(plo, phi, ppref, &mut pd, &mut pc, |p| ep(self, p));
+            return;
+        }
+        for dir in [-1isize, 1] {
+            let (e, ex) = (ppref as isize + 2 * dir, ppref as isize + 3 * dir);
+            if in_r(e) && in_r(ex) {
+                let (e, ex, prev) = (e as usize, ex as usize, (e - dir) as usize);
+                if !pd[ex] && pc[e].is_finite() && pc[e] <= sb + 1e-4 && pc[e] < pc[prev] - 1e-4 {
+                    let c = ep(self, ex);
+                    if c.is_finite() && c < sb {
+                        sb = c;
+                    }
+                }
+            }
+        }
+    }
+
+    fn search_press(
+        &mut self,
+        tgt: FlipTgt,
+        entries: &[JumpEntry],
+        shift_order: &[i64],
+        (t_a, act_start, min_s, max_s): (i64, i64, i64, i64),
+    ) -> Option<(i64, i64, f32)> {
+        let horizon = tgt.0;
+        let (plo, phi) = (
+            (act_start + min_s - t_a).max(2),
+            (act_start + max_s - t_a).min(horizon as i64),
+        );
+        if plo > phi {
+            return None;
+        }
+        let (plo_u, phi_u) = (plo as usize, phi as usize);
+        let can_exit = |top0: Option<((i64, i64), f32, usize)>, bnd: f32, done: &[bool; MAX_SH]| {
+            top0.is_some_and(|((bs, _), bc, _)| {
+                bc < SHIFT_EE
+                    && bnd.is_finite()
+                    && bc < bnd - 5.0
+                    && (bs <= min_s || done[(bs - 1 - min_s) as usize])
+                    && (bs >= max_s || done[(bs + 1 - min_s) as usize])
+            })
+        };
+        let (mut top_d, mut seq_c, mut bnd_p, mut bnd) =
+            ([None; 2], 0usize, [None::<(i64, f32)>; 2], f32::INFINITY);
+        let (mut seen_j, mut slen, mut sdone) = ([0u64; MAX_SH], 0usize, [false; MAX_SH]);
+
+        for &shift in shift_order {
+            sdone[(shift - min_s) as usize] = true;
+            let mask = build_jump_mask(entries, t_a, shift, horizon);
+            if seen_j[..slen].contains(&mask) {
+                if can_exit(top_d[0], bnd, &sdone) {
+                    break;
+                }
+                continue;
+            }
+            (seen_j[slen], slen) = (mask, slen + 1);
+            let nd_cost = self.build_no_dodge::<true>(tgt, mask);
+            if nd_cost.is_finite() {
+                bnd = bnd.min(nd_cost);
+                match bnd_p[0] {
+                    None => bnd_p[0] = Some((shift, nd_cost)),
+                    Some(n0) if nd_cost < n0.1 => {
+                        (bnd_p[1], bnd_p[0]) = (Some(n0), Some((shift, nd_cost)))
+                    }
+                    Some(_) if bnd_p[1].is_none_or(|n1| nd_cost < n1.1) => {
+                        bnd_p[1] = Some((shift, nd_cost))
+                    }
+                    _ => {}
+                }
+            }
+            let ppref = (act_start + shift - t_a).clamp(plo, phi) as usize;
+            self.probe_shift_press(
+                tgt,
+                mask,
+                shift,
+                (plo_u, phi_u, ppref),
+                (&mut top_d, &mut seq_c),
+            );
+            if can_exit(top_d[0], bnd, &sdone) {
+                break;
+            }
+        }
+        if top_d[0]?.1 >= bnd + 0.5 {
+            return None;
+        }
+        let (mut ebest, mut end_best, mut chk, mut cn, mut cached_s) = (
+            None::<(i64, i64, f32)>,
+            f32::INFINITY,
+            [None; 2],
+            0usize,
+            None::<(i64, u64)>,
+        );
+        for (cs, cp) in ord_top2(top_d).into_iter().flatten() {
+            let m = match cached_s {
+                Some((s, m)) if s == cs => m,
+                _ => {
+                    let m = build_jump_mask(entries, t_a, cs, horizon);
+                    end_best = end_best.min(self.build_no_dodge::<false>(tgt, m));
+                    if cn < 2 {
+                        (chk[cn], cn) = (Some(cs), cn + 1);
+                    }
+                    cached_s = Some((cs, m));
+                    m
+                }
+            };
+            let ce = self.eval_press::<false>(tgt, m, cp as usize);
+            if ce.is_finite() && ebest.is_none_or(|(_, _, c)| ce < c - 1e-4) {
+                ebest = Some((cs, cp, ce));
+            }
+        }
+        let (shift, press, best_cost) = ebest?;
+        for (nds, _) in bnd_p.into_iter().flatten() {
+            if !chk[..cn].contains(&Some(nds)) {
+                let m = build_jump_mask(entries, t_a, nds, horizon);
+                end_best = end_best.min(self.build_no_dodge::<false>(tgt, m));
+            }
+        }
+        (best_cost < end_best - 1.0).then_some((shift, press, best_cost))
+    }
+
+    fn refine_hold(
+        &mut self,
+        tgt: FlipTgt,
+        coarse_cost: f32,
+        press_u: &mut usize,
+        jump_mask: &mut u64,
+    ) {
+        let Some(first_j) = (1..*press_u).find(|&s| jbit(*jump_mask, s - 1)) else {
+            return;
+        };
+        let (horizon, floor) = (tgt.0, coarse_cost - 0.5 + 0.25);
+        let (mut top_r, mut rseq, mut last_h) = ([None; 2], 0usize, None::<usize>);
+        for js in
+            first_j.saturating_sub(1).max(1)..=(first_j + 1).min(press_u.saturating_sub(2).max(1))
+        {
+            if *press_u <= js + 1
+                || !self.build_path::<true>(StepKind::Held(js), horizon, Some(tgt.3))
+            {
+                last_h = None;
+                continue;
+            }
+            let max_h = (*press_u - 1 - js).min(24);
+            let mut eh_fn = |sim: &mut Self, hl: usize| -> f32 {
+                sim.eval_triple::<true>(tgt, (js, hl, *press_u))
+                    .map_or(f32::INFINITY, |c| {
+                        if c < floor {
+                            ins_top2(&mut top_r, &mut rseq, (js, hl, *press_u), c);
+                        }
+                        c
+                    })
+            };
+            let min_h = max_h.min(3);
+            if max_h - min_h < 6 {
+                for hl in min_h..=max_h {
+                    let _ = eh_fn(self, hl);
+                }
+            } else {
+                let (mut hd, mut hc) = ([false; 25], [f32::INFINITY; 25]);
+                sweep_stride2_usize(min_h, max_h, min_h, &mut hd, &mut hc, |hl| eh_fn(self, hl));
+            }
+            last_h = Some(js);
+        }
+        if let Some(((jb, hb, pb), _, _)) = top_r[0]
+            && (last_h == Some(jb)
+                || self.build_path::<true>(StepKind::Held(jb), horizon, Some(tgt.3)))
+        {
+            for pc in pb.saturating_sub(1).max(jb + 2)..=(pb + 1).min(horizon) {
+                let h_eff = hb.min(pc - 1 - jb).max(1);
+                if pc != pb
+                    && let Some(c) = self.eval_triple::<true>(tgt, (jb, h_eff, pc))
+                    && c < floor
+                {
+                    ins_top2(&mut top_r, &mut rseq, (jb, h_eff, pc), c);
+                }
+            }
+            if let Some(((jb2, hb2, pb2), _, _)) = top_r[0]
+                && pb2 != pb
+            {
+                let max_h = (pb2 - 1 - jb2).min(24);
+                for hl in hb2.saturating_sub(3).max(max_h.min(3))..=(hb2 + 3).min(max_h) {
+                    if hl != hb2
+                        && let Some(c) = self.eval_triple::<true>(tgt, (jb2, hl, pb2))
+                        && c < floor
+                    {
+                        ins_top2(&mut top_r, &mut rseq, (jb2, hl, pb2), c);
+                    }
+                }
+            }
+        }
+        let (mut ebest, mut cached) = (None::<(usize, usize, usize, f32)>, None::<usize>);
+        for (jb, hb, pb) in ord_top2(top_r).into_iter().flatten() {
+            let ok = cached == Some(jb) || {
+                let ok = self.build_path::<false>(StepKind::Held(jb), horizon, Some(tgt.3));
+                cached = ok.then_some(jb);
+                ok
+            };
+            if ok
+                && let Some(c) = self.eval_triple::<false>(tgt, (jb, hb, pb))
+                && c < ebest.map_or(coarse_cost - 0.5, |(_, _, _, x)| x - 1e-4)
+            {
+                ebest = Some((jb, hb, pb, c));
+            }
+        }
+        if let Some((jb, hb, pb, _)) = ebest {
+            *press_u = pb;
+            *jump_mask = (1..=horizon).fold(0u64, |m, s| {
+                if s >= jb && s < jb + hb && s + 1 < *press_u {
+                    m | (1u64 << (s - 1))
+                } else {
+                    m
+                }
+            });
+        }
+    }
+
+    fn run_tail(
+        &mut self,
+        pkind: StepKind,
+        (press_u, horizon, tail_steps): (usize, usize, usize),
+        pp_car: CarState,
+        pp_fast: Option<(FastCar, [Vec3A; MAX_FAST_BALL_STEPS + 1], bool)>,
+        (t_bpos, t_br2): (Vec3A, f32),
+        (cancel, mut out): (f32, Option<&mut [(Vec3A, Vec3A); MAX_ST]>),
+    ) -> CarState {
+        if let Some(buf) = out.as_deref_mut() {
+            for (s, st) in self.bufs.car.iter().enumerate() {
+                buf[s] = (st.phys.pos, st.phys.vel);
+            }
+        }
+        if tail_steps == 0 {
+            return pp_car;
+        }
+        let tctl = |c: Ctl4, fy: f32| {
+            let mut ctl = ctl4(c, false);
+            ctl.pitch = cancel * fy.signum();
+            ctl
+        };
+        macro_rules! run_t {
+            ($sp:ident, $cp:ident => $do:expr, $st:expr) => {{
+                let mut ok = true;
+                for (off, &c) in self.ctls[press_u..horizon].iter().enumerate() {
+                    let ($sp, $cp) = (press_u + off + 1, tctl(c, $st.flip_rel_torque.y));
+                    if !$do {
+                        ok = false;
+                        break;
+                    }
+                    if let Some(buf) = out.as_deref_mut() {
+                        let st = $st;
+                        buf[$sp] = (st.phys.pos, st.phys.vel);
+                    }
+                }
+                ok
+            }};
+        }
+        if let Some((f, p, ue)) = pp_fast {
+            let mut r = FastRoll::from_prefix(f, &p[..=press_u], ue);
+            if run_t!(s, ctl => r.step::<false>(&self.rc.fe, &mut self.sb, s, ctl).is_ok(), r.car.state())
+            {
+                return r.car.into_state();
+            }
+        }
+        if pp_fast.is_none()
+            && let Some(mut fast) =
+                FreeAirGuard::try_new_with_bounds(&pp_car, self.rc.cfg, t_bpos, t_br2)
+            && run_t!(_s, ctl => fast.step::<false>(ctl), &fast.car.state)
+        {
+            return fast.car.state;
+        }
+        if let Some(buf) = out.as_deref_mut() {
+            buf[0] = (self.rc.st.phys.pos, self.rc.st.phys.vel);
+        }
+        let rc = &self.rc;
+        seed_arena(self.sb.scratch, rc.nb.then_some(rc.ball), rc.st, rc.tick);
+        for idx in 0..horizon {
+            let s = idx + 1;
+            let ctl = if s <= press_u {
+                pkind.ctrl(self.ctls[idx], s)
+            } else {
+                tctl(
+                    self.ctls[idx],
+                    self.sb.scratch.get_car_state(0).flip_rel_torque.y,
+                )
+            };
+            step_arena::<false>(self.sb.scratch, ctl);
+            if let Some(buf) = out.as_deref_mut() {
+                let st = self.sb.scratch.get_car_state(0);
+                buf[s] = (st.phys.pos, st.phys.vel);
+            }
+        }
+        *self.sb.scratch.get_car_state(0)
     }
 }
 
-/// Evaluates `lo..=hi` with stride-2 coarse sweep + `±1` refinement around the top 2 distinct
-/// coarse minima (separated by `>= 2`), when the range has `>= 7` elements; otherwise evaluates
-/// exhaustively. `eval` deduplicates via `done` so no integer is ever evaluated twice.
+/// Evaluates `lo..=hi` with stride-2 coarse sweep + `±1` refinement around top-2 distinct coarse minima.
 fn sweep_stride2_usize(
     lo: usize,
     hi: usize,
@@ -1160,1336 +626,377 @@ fn sweep_stride2_usize(
     costs: &mut [f32],
     mut eval: impl FnMut(usize) -> f32,
 ) {
-    let mut coarse = [0usize; MAX_FLIP_STATES];
-    let mut ci = 0usize;
-    let mut x = lo;
+    let (mut coarse, mut ci, mut x) = ([0usize; MAX_ST], 0usize, lo);
     while x <= hi {
-        coarse[ci] = x;
-        ci += 1;
-        x += 2;
+        (coarse[ci], ci, x) = (x, ci + 1, x + 2);
     }
     if coarse[ci - 1] != hi {
-        coarse[ci] = hi;
-        ci += 1;
+        (coarse[ci], ci) = (hi, ci + 1);
     }
     for &cx in &coarse[..ci] {
         if !done[cx] {
-            costs[cx] = eval(cx);
-            done[cx] = true;
+            (costs[cx], done[cx]) = (eval(cx), true);
         }
     }
-    let mut cands = [0usize; MAX_FLIP_STATES];
-    let mut cand_len = 0usize;
+    let (mut cands, mut clen) = ([0usize; MAX_ST], 0usize);
     for &cx in &coarse[..ci] {
-        if !costs[cx].is_finite() {
-            continue;
-        }
-        let n_lo = cx.saturating_sub(1).max(lo);
-        let n_hi = (cx + 1).min(hi);
-        if (n_lo..=n_hi).any(|nb| !done[nb]) {
-            cands[cand_len] = cx;
-            cand_len += 1;
+        if costs[cx].is_finite()
+            && (cx.saturating_sub(1).max(lo)..=(cx + 1).min(hi)).any(|nb| !done[nb])
+        {
+            (cands[clen], clen) = (cx, clen + 1);
         }
     }
-    cands[..cand_len].sort_by(|&a, &b| {
+    cands[..clen].sort_by(|&a, &b| {
         costs[a]
             .total_cmp(&costs[b])
-            .then_with(|| a.abs_diff(pref).cmp(&b.abs_diff(pref)))
-            .then_with(|| a.cmp(&b))
+            .then_with(|| (a.abs_diff(pref), a).cmp(&(b.abs_diff(pref), b)))
     });
-    let mut peaks: [Option<usize>; 2] = [None; 2];
-    let mut peak_len = 0usize;
-    for &cx in &cands[..cand_len] {
-        if peak_len == 0 || peaks[0].is_none_or(|p0| cx.abs_diff(p0) >= 2) {
-            peaks[peak_len] = Some(cx);
-            peak_len += 1;
-            if peak_len == 2 {
-                break;
-            }
+    let (mut p0, mut p1) = (None::<usize>, None::<usize>);
+    for &cx in &cands[..clen] {
+        if p0.is_none() {
+            p0 = Some(cx);
+        } else if p0.is_some_and(|a| cx.abs_diff(a) >= 2) {
+            p1 = Some(cx);
+            break;
         }
     }
-    for center in peaks.into_iter().flatten() {
-        for nb in [
-            center.checked_sub(1).filter(|&v| v >= lo),
-            center.checked_add(1).filter(|&v| v <= hi),
-        ]
-        .into_iter()
-        .flatten()
-        {
-            if !done[nb] {
-                costs[nb] = eval(nb);
-                done[nb] = true;
+    for center in [p0, p1].into_iter().flatten() {
+        for x in [center as isize - 1, center as isize + 1] {
+            if x >= lo as isize && x <= hi as isize && !done[x as usize] {
+                let nb = x as usize;
+                (costs[nb], done[nb]) = (eval(nb), true);
             }
         }
     }
 }
 
-/// Both the jump and the dodge counter turn odd before the second next update. One shift of the jump
-/// counter's switches and the dodge press tick (relative to the midpoint-rule tick of the activation frame)
-/// are searched on the second next update (chained tick; position and velocity, jointly with the first
-/// update when in-sample), the press from a saved no-dodge path per shift (releasing jump the tick before
-/// `press` to match `Simulator::release_before_presses`), then the pitch cancel from its angular velocity.
-/// The plan drives the interval to the next update (the jump per tick, and the dodge if its press falls
-/// inside it). Refused for a car not on a surface, changing double-jump or flip counters, spans over 45
-/// ticks, or a withheld or inactive frame. The ball is simulated from its state at this update's tick; other
-/// cars are not.
-pub(in crate::infer) fn fit_ground_flip(
-    ctx: FitContext,
-    query: &FitQuery,
-    scratch: &mut Arena,
-    ball_parked: &mut bool,
-    car_shift: Option<i64>,
-) -> Option<GroundFlip> {
-    let FitQuery {
-        index,
-        car,
-        state,
-        ticks_before,
-        now: now_tick,
-        ..
-    } = *query;
-    let ball = &query.ball;
-    let frames = ctx.frames;
+fn collect_fresh(
+    ctx: FitContext<'_>,
+    car: &NetworkCar,
+    same: &impl Fn(&&NetworkCar) -> bool,
+    a_others: [Option<u8>; 2],
+    (index, act_f, t_a): (usize, usize, i64),
+) -> Option<([FreshEntry; 4], usize, Option<usize>)> {
     let ticks = ctx.ticks?;
-    if !ctx.in_play(index) || !state.is_on_ground() {
-        return None;
-    }
-    let wide = car_shift.filter(|&s| s >= WIDE_MIN_SHIFT);
-    let max_shift = wide.map_or(*SHIFTS.end(), |s| (s + 18).clamp(*SHIFTS.end(), 44));
-    let min_shift = wide.map_or(*SHIFTS.start(), |s| (s - 14).max(*SHIFTS.start()));
-    let base_shift = wide.unwrap_or(0);
-    let same_car = same_car(car);
-    let value = |v: &Option<NetworkValue<u8>>| v.as_ref().map(|v| v.value);
     let others = |c: &NetworkCar| {
-        [
-            value(&c.inputs.double_jump_active_raw),
-            value(&c.inputs.flip_car_active_raw),
-        ]
+        let a = all_counters(c);
+        [a[1], a[3]]
     };
-    let jump_odd = |c: &NetworkCar| value(&c.inputs.jump_active_raw).is_some_and(|v| v % 2 == 1);
-    let dodge_odd = |c: &NetworkCar| value(&c.inputs.dodge_active_raw).is_some_and(|v| v % 2 == 1);
-    let a_others = others(car);
-    if a_others.iter().flatten().any(|c| c % 2 == 1) {
-        return None;
-    }
-    let t_a = ctx.timeline(index) - ticks_before as i64;
-    if jump_odd(car) {
-        let mut g0 = index;
-        while g0 > 0
-            && ctx.in_play(g0 - 1)
-            && frames[g0 - 1]
-                .cars
-                .iter()
-                .find(&same_car)
-                .is_some_and(jump_odd)
-        {
-            g0 -= 1;
-        }
-        let max_age = if wide.is_some() { max_shift + 4 } else { 4 };
-        if state.has_jumped || state.is_jumping || ctx.timeline(g0) <= t_a - max_age {
-            return None;
-        }
-    }
-    // The activation: the first frame with an odd dodge counter of its own and a torque. For a leading car
-    // whose dodge counter already turned odd while still on the ground, walk back to its rising frame.
-    let mut activation = None;
-    if dodge_odd(car) {
-        if wide.is_none() || state.has_jumped || state.has_flipped {
-            return None;
-        }
-        let mut g0 = index;
-        while g0 > 0
-            && ctx.in_play(g0 - 1)
-            && frames[g0 - 1]
-                .cars
-                .iter()
-                .find(&same_car)
-                .is_some_and(dodge_odd)
-        {
-            g0 -= 1;
-        }
-        if ctx.timeline(g0) > t_a - (max_shift + 4)
-            && let Some(other) = frames[g0].cars.iter().find(&same_car)
-            && let Some(torque) = crate::simulate::dodge_torque(frames, g0, other)
-        {
-            activation = Some((g0, torque));
-        }
-    } else {
-        for g in index + 1..frames.len() {
-            if ctx.timeline(g) - t_a > 60 {
-                break;
-            }
-            if !ctx.in_play(g) || ctx.withheld(g) {
-                return None;
-            }
-            let other = frames[g].cars.iter().find(&same_car)?;
-            if others(other) != a_others {
-                return None;
-            }
-            if let Some(dodge) = other
-                .inputs
-                .dodge_active_raw
-                .as_ref()
-                .filter(|d| d.frame.get() == g)
-                && dodge.value % 2 == 1
-                && let Some(torque) = crate::simulate::dodge_torque(frames, g, other)
-            {
-                activation = Some((g, torque));
-                break;
-            }
-        }
-    }
-    let (activation_frame, torque) = activation?;
-    let [tx, ty, _] = torque;
-    let (pitch, yaw) = ((-ty / 2.24).clamp(-1.0, 1.0), (-tx / 2.60).clamp(-1.0, 1.0));
-    if (pitch * pitch + yaw * yaw).sqrt() <= 0.01 {
-        return None;
-    }
-    // The next updates after a: the first is the next reset of the state (its own tick, chained or not);
-    // later ones need a chained tick and are candidate fit targets (up to 4 updates within 45 ticks, so a
-    // leading car whose dodge fires 10-25 ticks after its counter does not fit prematurely against an earlier
-    // pre-dodge update).
-    let mut fresh: [(usize, i64, Vec3A, Vec3A, Vec3A); 4] =
-        [(0, 0, Vec3A::ZERO, Vec3A::ZERO, Vec3A::ZERO); 4];
-    let mut fresh_len = 0usize;
-    let mut first_unchained_after_act: Option<usize> = None;
-    for g in index + 1..frames.len() {
+    let (mut fresh, mut flen, mut first_unc) = (
+        [(0, 0, Vec3A::ZERO, Vec3A::ZERO, Vec3A::ZERO); 4],
+        0usize,
+        None,
+    );
+    for g in index + 1..ctx.frames.len() {
         if ctx.timeline(g) - t_a > 64 {
             break;
         }
-        if !ctx.in_play(g) || ctx.withheld(g) {
-            if fresh_len >= 2 {
-                break;
-            }
-            return None;
-        }
-        let Some(other) = frames[g].cars.iter().find(&same_car) else {
-            if fresh_len >= 2 {
-                break;
-            }
-            return None;
+        let Some(other) = ctx.car_at(g, same).filter(|o| others(o) == a_others) else {
+            return (flen >= 2).then_some((fresh, flen, first_unc));
         };
-        if others(other) != a_others {
-            if fresh_len >= 2 {
-                break;
-            }
-            return None;
-        }
-        let at = |f: FrameIndex| f.get() == g;
-        let b = &other.body;
-        let (Some(p), Some(v), Some(w)) = (
-            b.position.as_ref().filter(|x| at(x.frame)),
-            b.linear_velocity.as_ref().filter(|x| at(x.frame)),
-            b.angular_velocity_raw.as_ref().filter(|x| at(x.frame)),
-        ) else {
+        let Some((pos, vel, ang)) = fresh_pvw(other, g) else {
             continue;
         };
         let chain = ticks
             .cars
             .get(&(car.life, FrameIndex(g as u32)))
             .map(|&t| t as f32);
-        let before = if fresh_len == 0 {
+        let before = if flen == 0 {
             chain
                 .or(ticks.car_median[g].map(|t| t as f32))
                 .unwrap_or((ctx.timeline(g) - ctx.timeline(g - 1)).max(0) as f32 / 2.0)
+        } else if let Some(b) = chain {
+            b
         } else {
-            let Some(before) = chain else {
-                if g >= activation_frame && first_unchained_after_act.is_none() {
-                    first_unchained_after_act = Some(g);
-                }
-                continue;
-            };
-            before
+            if g >= act_f && first_unc.is_none() {
+                first_unc = Some(g);
+            }
+            continue;
         };
         let t_u = ctx.timeline(g) - before.round().max(0.0) as i64;
-        if fresh_len > 0 && t_u - t_a > 45 {
+        if flen > 0 && t_u - t_a > 45 {
             break;
         }
-        fresh[fresh_len] = (g, t_u, vec3(p.value), vec3(v.value), vec3(w.value) * 0.01);
-        fresh_len += 1;
-        if fresh_len == 4 {
+        (fresh[flen], flen) = ((g, t_u, pos, vel, ang), flen + 1);
+        if flen == 4 {
             break;
         }
     }
-    if fresh_len < 2 {
+    (flen >= 2).then_some((fresh, flen, first_unc))
+}
+
+#[inline]
+fn build_jump_mask(entries: &[JumpEntry], t_a: i64, shift: i64, horizon: usize) -> u64 {
+    let (mut jumped, mut released, mut mask) = (false, false, 0u64);
+    for step in 1..=horizon {
+        if released {
+            break;
+        }
+        let j = entries.partition_point(|e| e.1 + shift <= t_a + step as i64);
+        if j > 0 && entries[j - 1].6 {
+            (jumped, mask) = (true, mask | (1u64 << (step - 1)));
+        } else if jumped {
+            released = true;
+        }
+    }
+    mask
+}
+
+/// Fits a ground jump and following dodge together when both counters turn odd inside 45 ticks.
+pub(in crate::infer) fn fit_ground_flip(
+    ctx: FitContext,
+    q: &FitQuery,
+    scratch: &mut Arena,
+    ball_parked: &mut bool,
+    car_shift: Option<i64>,
+) -> Option<GroundFlip> {
+    let (frames, ticks) = (ctx.frames, ctx.ticks?);
+    if !ctx.in_play(q.index) || !q.state.is_on_ground() {
         return None;
     }
-    let fresh = &fresh[..fresh_len];
+    let (wide, min_s, max_s, base_s) = wide_shift_bounds(car_shift, *SHIFTS.start(), *SHIFTS.end());
+    let same = same_car(q.car);
+    let others = |c: &NetworkCar| {
+        let a = all_counters(c);
+        [a[1], a[3]]
+    };
+    let dodge_odd = |c: &NetworkCar| raw_u8(&c.inputs.dodge_active_raw).is_some_and(|v| v % 2 == 1);
+    let a_others = others(q.car);
+    if a_others.iter().flatten().any(|c| c % 2 == 1) {
+        return None;
+    }
+    let (t_a, age) = (
+        ctx.timeline(q.index) - q.ticks_before as i64,
+        if wide.is_some() { max_s + 4 } else { 4 },
+    );
+    if !ctx.jump_odd_ok(q.index, q.car, q.state, t_a, age) {
+        return None;
+    }
+    let (act_frame, torque) = if dodge_odd(q.car) {
+        if wide.is_none() || q.state.has_jumped || q.state.has_flipped {
+            return None;
+        }
+        let g0 = ctx.find_rising_edge(q.index, q.car, dodge_odd);
+        let other = (ctx.timeline(g0) > t_a - (max_s + 4))
+            .then(|| frames[g0].cars.iter().find(&same))
+            .flatten()?;
+        (g0, crate::simulate::dodge_torque(frames, g0, other)?)
+    } else {
+        ctx.find_dodge_activation(q.index, q.car, t_a, |o| others(o) == a_others)?
+    };
+    let (pitch, yaw) = dodge_pitch_yaw(torque)?;
+    let (fresh, flen, first_unc) =
+        collect_fresh(ctx, q.car, &same, a_others, (q.index, act_frame, t_a))?;
     let (frame_b, t_b, pos_b, vel_b, _) = fresh[0];
     let ticks_ab = t_b - t_a;
     if ticks_ab < 1 {
         return None;
     }
-    let max_last_frame = fresh[fresh_len - 1].0;
-    let entries = control_entries_wide(
-        ctx,
-        index,
-        max_last_frame,
-        car,
-        true,
-        wide.map(|_| (t_a, max_shift)),
-    );
-    // The jump counter must turn odd after a (or early enough to shift in for a leading car) and no later
-    // than the activation.
-    let has_jump = if wide.is_some() {
-        !state.has_jumped
-            && !state.is_jumping
-            && entries
-                .iter()
-                .any(|e| e.6 && e.1 + max_shift > t_a && e.0 <= ctx.timeline(activation_frame) + 4)
-    } else {
-        entries
-            .iter()
-            .any(|e| e.6 && e.0 > t_a - 4 && e.0 <= ctx.timeline(activation_frame) + 4)
-    };
-    if !has_jump {
+    let w_bounds = wide.map(|_| (t_a, max_s));
+    let entries = control_entries_wide(ctx, q.index, fresh[flen - 1].0, q.car, true, w_bounds);
+    let act_t = ctx.timeline(act_frame);
+    if !has_jump_entry(&entries, q.state, wide.is_some(), t_a, max_s, act_t + 4) {
         return None;
     }
-    let act_start = entries
-        .iter()
-        .find(|e| e.0 == ctx.timeline(activation_frame))
-        .map(|e| e.1)?;
-    let own = network_controls(car);
-    let own_entry = (own.throttle, own.steer, own.handbrake, own.boost);
-    let controls_at =
-        |shift: i64, tau: i64| controls_with(&entries, own_entry, base_shift, shift, tau, false);
-    let frame_tick_b = ctx.timeline(frame_b) - t_a;
+    let act_start = entries.iter().find(|e| e.0 == act_t).map(|e| e.1)?;
+    let own = network_controls(q.car);
+    let own_e = (own.throttle, own.steer, own.handbrake, own.boost);
+    let f_tick_b = ctx.timeline(frame_b) - t_a;
     let gap_b = (ctx.timeline(frame_b) - ctx.timeline(frame_b.saturating_sub(1))).max(4);
-    let first_is_chained = ticks
+    let first_chained = ticks
         .cars
-        .contains_key(&(car.life, FrameIndex(frame_b as u32)));
-    let mut shift_order_arr = [0i64; MAX_SHIFTS];
-    let mut shift_len = 0usize;
-    for s in min_shift..=max_shift {
-        shift_order_arr[shift_len] = s;
-        shift_len += 1;
+        .contains_key(&(q.car.life, FrameIndex(frame_b as u32)));
+
+    let slen = (max_s - min_s + 1) as usize;
+    let mut s_order = [0i64; MAX_SH];
+    for (i, s) in (min_s..=max_s).enumerate() {
+        s_order[i] = s;
     }
-    let shift_order = &mut shift_order_arr[..shift_len];
-    // Always order outward from `base_shift` (`0` or leading car's fitted shift) so realistic
-    // shifts are checked first and early exit triggers immediately on clean flips.
-    shift_order.sort_by_key(|&x| (x.abs_diff(base_shift), x.unsigned_abs(), x));
-    // Discard any plan whose jump does not start in `1..=ticks_ab_eff` (at most `max_first_ab`).
-    // If no shift in `shift_order` can place `jump = true` inside `1..=max_first_ab`, skip the entire
-    // RocketSim sweep early (bit-exact pre-filter).
-    let max_first_ab = ticks_ab.max(frame_tick_b).min(MAX_FLIP_HORIZON as i64);
-    if max_first_ab < 1
-        || !shift_order
-            .iter()
-            .any(|&s| (1..=max_first_ab).any(|step| controls_at(s, t_a + step).4))
-    {
+    s_order[..slen].sort_by_key(|&x| (x.abs_diff(base_s), x.unsigned_abs(), x));
+    let max_first_ab = ticks_ab.max(f_tick_b).min(MAX_H as i64);
+    let any_first = s_order[..slen].iter().any(|&s| {
+        (1..=max_first_ab).any(|st| controls_with(&entries, own_e, base_s, s, t_a + st, false).4)
+    });
+    if max_first_ab < 1 || !any_first {
         return None;
     }
-    let max_horizon = fresh[1..]
+    let max_h = fresh[1..flen]
         .iter()
-        .filter_map(|&(lf, tc, _, _, _)| {
+        .filter_map(|&(lf, tc, ..)| {
             let ac = tc - t_a;
-            (ac > ticks_ab && ac <= MAX_FLIP_HORIZON as i64 && activation_frame <= lf)
-                .then_some(ac as usize)
+            (ac > ticks_ab && ac <= MAX_H as i64 && act_frame <= lf).then_some(ac as usize)
         })
         .max()
         .unwrap_or(0);
-    if max_horizon == 0 {
+    if max_h == 0 {
         return None;
     }
-    // With `together == false`, `(throttle, steer, handbrake, boost)` are independent of `shift`
-    // and `second_idx`: precompute once on the stack for the entire `1..=max_horizon` span.
-    let mut base_ctls_all = [(0.0f32, 0.0f32, false, false); MAX_FLIP_HORIZON];
-    for (idx, slot) in base_ctls_all[..max_horizon].iter_mut().enumerate() {
-        let c = controls_at(base_shift, t_a + idx as i64 + 1);
+    let mut base_ctls = [(0.0f32, 0.0f32, false, false); MAX_H];
+    for (idx, slot) in base_ctls[..max_h].iter_mut().enumerate() {
+        let c = controls_with(&entries, own_e, base_s, base_s, t_a + idx as i64 + 1, false);
         *slot = (c.0, c.1, c.2, c.3);
     }
-    let build_jump_mask = |shift: i64, horizon: usize| -> u64 {
-        let mut jumped = false;
-        let mut released = false;
-        let mut mask = 0u64;
-        for step in 1..=horizon {
-            if released {
-                break;
-            }
-            let tau = t_a + step as i64;
-            let j = entries.partition_point(|e| e.1 + shift <= tau);
-            let raw = j > 0 && entries[j - 1].6;
-            if raw {
-                jumped = true;
-                mask |= 1u64 << (step - 1);
-            } else if jumped {
-                released = true;
-            }
-        }
-        mask
+    let can_b = q.state.is_boosting || own.boost || entries.iter().any(|e| e.5);
+    let (rc, mut bc) = ReleaseCfg::prepare(scratch, ball_parked, q, (max_h, can_b, true, true));
+    let (nb, hf) = (rc.nb, rc.fe.init.is_some());
+    let mut sim = FlipSim {
+        sb: SimBall::new(scratch, ball_parked, &mut bc),
+        rc,
+        nj_p: PathBufs::new(max_h + 1, hf),
+        nj_e: PathBufs::new(max_h + 1, hf),
+        bufs: PathBufs::new(max_h + 1, hf),
+        pfx_fe: [f32::INFINITY; MAX_ST],
+        ctls: &base_ctls[..max_h],
+        pitch,
+        yaw,
     };
-
-    let hitbox_cfg = query.hitbox.config();
-    let can_boost = state.is_boosting || own.boost || entries.iter().any(|e| e.5);
-    let near_ball = ball_can_touch_any_surface(state, ball, max_horizon, can_boost, true);
-    prepare_ball_mode(scratch, ball_parked, near_ball.then_some(*ball));
-    let fast_cfg = FastPlaneConfig::for_config(hitbox_cfg);
-    let soccar_fast = is_soccar_fast_arena(scratch);
-    let world = soccar_world_for(scratch);
-    let mut ball_cache = ExactBallCache::new(
-        scratch,
-        state,
-        *ball,
-        max_horizon,
-        near_ball,
-        can_boost,
-        true,
-    );
-    let fast_init = FastCar::init(state, &fast_cfg, soccar_fast, world);
-
-    // Reusable trajectory scratch buffers hoisted ONCE per `fit_ground_flip` call (zero per-shift
-    // or per-press heap allocation, and zero `states_buf` prefix `memcpy` churn).
-    let mut bufs = FlipPathBufs {
-        car: Vec::with_capacity(max_horizon + 1),
-        ticks: Vec::new(),
-        ball: Vec::new(),
-        fast: if fast_init.is_some() {
-            Vec::with_capacity(max_horizon + 1)
-        } else {
-            Vec::new()
-        },
-        prefix_first_err: [f32::INFINITY; MAX_FLIP_STATES],
-    };
-    // Strictly isolated probe (`PROBE = true`) and exact (`PROBE = false`) pre-jump caches.
-    let mut no_jump_probe = NoJumpCache::<true>::new(max_horizon, fast_init.is_some());
-    let mut no_jump = NoJumpCache::<false>::new(max_horizon, fast_init.is_some());
-
-    // Search candidate second updates in order; screen `(shift, press)` candidates with
-    // `PROBE = true` (`step_tick_probe`), then verify the top-2 distinct `(shift, press)`
-    // winners and best no-dodge baseline(s) with exact `PROBE = false` (`step_tick`), stopping at
-    // the first update where exact dodging beats exact no-dodge by `> 1.0 UU`.
-    let mut chosen: Option<(usize, i64, i64, f32)> = None;
-    for second_idx in 1..fresh.len() {
-        let (last_frame, t_c, target_pos, target_vel, _) = fresh[second_idx];
-        let ticks_ac = t_c - t_a;
-        if ticks_ac <= ticks_ab
-            || ticks_ac > MAX_FLIP_HORIZON as i64
-            || activation_frame > last_frame
-        {
-            continue;
-        }
-        let horizon = ticks_ac as usize;
-        let base_ctls = &base_ctls_all[..horizon];
-        let (lo_b, hi_b) = (
-            (frame_tick_b - gap_b).max(1),
-            frame_tick_b.min(ticks_ac - 1),
-        );
-        let fit_first_tick = ctx.dodge_first_update_tick
-            && (frame_b >= activation_frame || !first_is_chained)
-            && lo_b <= hi_b;
-        let score_first =
-            ctx.fit_on_next_update && (fit_first_tick || (ticks_ab >= 1 && ticks_ab < ticks_ac));
-        let err_spec = FirstErrSpec {
-            score_first,
-            fit_first_tick,
-            lo_u: lo_b as usize,
-            hi_u: hi_b as usize,
-            tb_u: ticks_ab as usize,
+    let make_err = |tac: i64| {
+        let (lo_b, hi_b) = ((f_tick_b - gap_b).max(1), f_tick_b.min(tac - 1));
+        let fft =
+            ctx.dodge_first_update_tick && (frame_b >= act_frame || !first_chained) && lo_b <= hi_b;
+        let sf = ctx.fit_on_next_update && (fft || (ticks_ab >= 1 && ticks_ab < tac));
+        let es = FirstErrSpec(
+            sf,
+            fft,
+            lo_b as usize,
+            hi_b as usize,
+            ticks_ab as usize,
             pos_b,
             vel_b,
-        };
-        let press_lo = (act_start + min_shift - t_a).max(2);
-        let press_hi = (act_start + max_shift - t_a).min(horizon as i64);
-        if press_lo > press_hi {
+        );
+        (lo_b, hi_b, es)
+    };
+
+    let mut chosen = None;
+    let sp_args = (t_a, act_start, min_s, max_s);
+    for si in 1..flen {
+        let (lf, t_c, tpos, tvel, _) = fresh[si];
+        let tac = t_c - t_a;
+        if tac <= ticks_ab || tac > MAX_H as i64 || act_frame > lf {
             continue;
         }
-        let env = FlipEnv {
-            state,
-            ball,
-            near_ball,
-            now_tick,
-            horizon,
-            base_ctls,
-            base_ctls_all: &base_ctls_all[..max_horizon],
-            hitbox_cfg,
-            fast_cfg: &fast_cfg,
-            world,
-            fast_init,
-            can_boost,
-            pitch,
-            yaw,
-            target_pos,
-            target_vel,
-            err_spec,
-        };
-        let press_lo_u = press_lo as usize;
-        let press_hi_u = press_hi as usize;
-        let mut top_dodge: [Option<(i64, i64, f32, usize)>; 2] = [None; 2];
-        let mut seq_ctr = 0usize;
-        let mut best_nd_probe: [Option<(i64, f32)>; 2] = [None; 2];
-        let mut best_no_dodge = f32::INFINITY;
-        let mut seen_jumps = [0u64; MAX_SHIFTS];
-        let mut seen_len = 0usize;
-        let mut shift_done = [false; MAX_SHIFTS];
-
-        for &shift in shift_order.iter() {
-            shift_done[(shift - min_shift) as usize] = true;
-            let jump_mask = build_jump_mask(shift, horizon);
-            if seen_jumps[..seen_len].contains(&jump_mask) {
-                if let Some((bs, _, bc, _)) = top_dodge[0]
-                    && bc < SHIFT_EARLY_EXIT_COST
-                    && best_no_dodge.is_finite()
-                    && bc < best_no_dodge - 5.0
-                {
-                    let lo_ok = bs <= min_shift || shift_done[(bs - 1 - min_shift) as usize];
-                    let hi_ok = bs >= max_shift || shift_done[(bs + 1 - min_shift) as usize];
-                    if lo_ok && hi_ok {
-                        break;
-                    }
-                }
-                continue;
-            }
-            seen_jumps[seen_len] = jump_mask;
-            seen_len += 1;
-
-            let (meta, nd_cost) = env.build_no_dodge_path::<true>(
-                scratch,
-                ball_parked,
-                &mut ball_cache,
-                &mut no_jump_probe,
-                &mut bufs,
-                jump_mask,
-            );
-            if nd_cost.is_finite() {
-                if nd_cost < best_no_dodge {
-                    best_no_dodge = nd_cost;
-                }
-                match best_nd_probe[0] {
-                    None => best_nd_probe[0] = Some((shift, nd_cost)),
-                    Some(n0) if nd_cost < n0.1 => {
-                        best_nd_probe[1] = Some(n0);
-                        best_nd_probe[0] = Some((shift, nd_cost));
-                    }
-                    Some(_) if best_nd_probe[1].is_none_or(|n1| nd_cost < n1.1) => {
-                        best_nd_probe[1] = Some((shift, nd_cost));
-                    }
-                    _ => {}
-                }
-            }
-
-            let mut eval_press = |press: usize| -> f32 {
-                let cost = env.eval_press::<true>(
-                    scratch,
-                    ball_parked,
-                    &mut ball_cache,
-                    &bufs,
-                    &meta,
-                    jump_mask,
-                    press,
-                );
-                if cost.is_finite() {
-                    let seq = seq_ctr;
-                    seq_ctr += 1;
-                    let cand = (shift, press as i64, cost, seq);
-                    match top_dodge[0] {
-                        None => top_dodge[0] = Some(cand),
-                        Some(t0) if cost < t0.2 - 1e-4 => {
-                            top_dodge[1] = Some(t0);
-                            top_dodge[0] = Some(cand);
-                        }
-                        Some(t0)
-                            if (t0.0, t0.1) != (cand.0, cand.1)
-                                && top_dodge[1].is_none_or(|t1| cost < t1.2 - 1e-4) =>
-                        {
-                            top_dodge[1] = Some(cand);
-                        }
-                        _ => {}
-                    }
-                }
-                cost
-            };
-
-            if press_hi_u - press_lo_u < 6 {
-                for p in press_lo_u..=press_hi_u {
-                    let _ = eval_press(p);
-                }
-            } else {
-                let mut p_done = [false; MAX_FLIP_STATES];
-                let mut p_costs = [f32::INFINITY; MAX_FLIP_STATES];
-                let press_pref = (act_start + shift - t_a).clamp(press_lo, press_hi) as usize;
-                let c_pref = eval_press(press_pref);
-                p_costs[press_pref] = c_pref;
-                p_done[press_pref] = true;
-                let mut shift_best = if c_pref.is_finite() {
-                    c_pref
-                } else {
-                    f32::INFINITY
-                };
-                for d in 1..=2 {
-                    for p in [
-                        press_pref.checked_sub(d).filter(|&v| v >= press_lo_u),
-                        press_pref.checked_add(d).filter(|&v| v <= press_hi_u),
-                    ]
-                    .into_iter()
-                    .flatten()
-                    {
-                        if !p_done[p] {
-                            let c = eval_press(p);
-                            p_costs[p] = c;
-                            p_done[p] = true;
-                            if c.is_finite() && c < shift_best {
-                                shift_best = c;
-                            }
-                        }
-                    }
-                }
-                if shift_best < PRESS_EARLY_EXIT_COST {
-                    if let Some(edge_l) = press_pref.checked_sub(2).filter(|&v| v >= press_lo_u)
-                        && p_costs[edge_l].is_finite()
-                        && p_costs[edge_l] <= shift_best + 1e-4
-                        && p_costs[edge_l] < p_costs[edge_l + 1] - 1e-4
-                        && let Some(ext) = edge_l.checked_sub(1).filter(|&v| v >= press_lo_u)
-                        && !p_done[ext]
-                    {
-                        let c = eval_press(ext);
-                        if c.is_finite() && c < shift_best {
-                            shift_best = c;
-                        }
-                    }
-                    if let Some(edge_r) = press_pref.checked_add(2).filter(|&v| v <= press_hi_u)
-                        && p_costs[edge_r].is_finite()
-                        && p_costs[edge_r] <= shift_best + 1e-4
-                        && p_costs[edge_r] < p_costs[edge_r - 1] - 1e-4
-                        && let Some(ext) = edge_r.checked_add(1).filter(|&v| v <= press_hi_u)
-                        && !p_done[ext]
-                    {
-                        let _ = eval_press(ext);
-                    }
-                } else {
-                    sweep_stride2_usize(
-                        press_lo_u,
-                        press_hi_u,
-                        press_pref,
-                        &mut p_done,
-                        &mut p_costs,
-                        eval_press,
-                    );
-                }
-            }
-
-            if let Some((bs, _, bc, _)) = top_dodge[0]
-                && bc < SHIFT_EARLY_EXIT_COST
-                && best_no_dodge.is_finite()
-                && bc < best_no_dodge - 5.0
-            {
-                let lo_ok = bs <= min_shift || shift_done[(bs - 1 - min_shift) as usize];
-                let hi_ok = bs >= max_shift || shift_done[(bs + 1 - min_shift) as usize];
-                if lo_ok && hi_ok {
-                    break;
-                }
-            }
-        }
-        // Verify winning probe `(shift, press)` candidates strictly with exact `PROBE = false`
-        // (`NoJumpCache<false>`, `step_tick`, and exact `first_err` / `has_jumped` / ground guards).
-        if let Some(t0) = top_dodge[0]
-            && t0.2 < best_no_dodge + 0.5
-        {
-            let mut verify = top_dodge;
-            if let (Some(a), Some(b)) = (verify[0], verify[1])
-                && b.3 < a.3
-            {
-                verify.swap(0, 1);
-            }
-            let mut exact_best: Option<(i64, i64, f32)> = None;
-            let mut exact_best_no_dodge = f32::INFINITY;
-            let mut checked_nd_shifts = [None::<i64>; 2];
-            let mut checked_nd_len = 0usize;
-            let mut cached_shift: Option<(i64, u64, PathMeta<false>)> = None;
-            for (cand_shift, cand_press, _, _) in verify.into_iter().flatten() {
-                let (mask, meta) = match cached_shift {
-                    Some((s, m, meta)) if s == cand_shift => (m, meta),
-                    _ => {
-                        let m = build_jump_mask(cand_shift, horizon);
-                        let (meta, nd_exact) = env.build_no_dodge_path::<false>(
-                            scratch,
-                            ball_parked,
-                            &mut ball_cache,
-                            &mut no_jump,
-                            &mut bufs,
-                            m,
-                        );
-                        if nd_exact < exact_best_no_dodge {
-                            exact_best_no_dodge = nd_exact;
-                        }
-                        if checked_nd_len < 2 {
-                            checked_nd_shifts[checked_nd_len] = Some(cand_shift);
-                            checked_nd_len += 1;
-                        }
-                        cached_shift = Some((cand_shift, m, meta));
-                        (m, meta)
-                    }
-                };
-                let c_exact = env.eval_press::<false>(
-                    scratch,
-                    ball_parked,
-                    &mut ball_cache,
-                    &bufs,
-                    &meta,
-                    mask,
-                    cand_press as usize,
-                );
-                if c_exact.is_finite() && exact_best.is_none_or(|(_, _, c)| c_exact < c - 1e-4) {
-                    exact_best = Some((cand_shift, cand_press, c_exact));
-                }
-            }
-            if let Some((shift, press, best_cost)) = exact_best {
-                for (nd_shift, _) in best_nd_probe.into_iter().flatten() {
-                    if checked_nd_shifts[..checked_nd_len].contains(&Some(nd_shift)) {
-                        continue;
-                    }
-                    let m = build_jump_mask(nd_shift, horizon);
-                    let (_, nd_exact) = env.build_no_dodge_path::<false>(
-                        scratch,
-                        ball_parked,
-                        &mut ball_cache,
-                        &mut no_jump,
-                        &mut bufs,
-                        m,
-                    );
-                    if nd_exact < exact_best_no_dodge {
-                        exact_best_no_dodge = nd_exact;
-                    }
-                }
-                if best_cost < exact_best_no_dodge - 1.0 {
-                    chosen = Some((second_idx, shift, press, best_cost));
-                    break;
-                }
-            }
+        let tgt = FlipTgt(tac as usize, tpos, tvel, make_err(tac).2);
+        if let Some((s, p, c)) = sim.search_press(tgt, &entries, &s_order[..slen], sp_args) {
+            chosen = Some((si, s, p, c));
+            break;
         }
     }
-    let (second_idx, shift, mut press, coarse_cost) = chosen?;
-    let (last_frame, t_c, target_pos, target_vel, target_ang) = fresh[second_idx];
-    let ticks_ac = t_c - t_a;
-    let horizon = ticks_ac as usize;
-    let base_ctls = &base_ctls_all[..horizon];
-    let (lo_b, hi_b) = (
-        (frame_tick_b - gap_b).max(1),
-        frame_tick_b.min(ticks_ac - 1),
+    let (second_idx, shift, press, coarse_cost) = chosen?;
+    let (last_frame, t_c, tpos, tvel, target_ang) = fresh[second_idx];
+    let (ticks_ac, horizon) = (t_c - t_a, (t_c - t_a) as usize);
+    let (lo_b, hi_b, err_spec) = make_err(ticks_ac);
+    let tgt = FlipTgt(horizon, tpos, tvel, err_spec);
+    let (mut jump_mask, mut press_u) = (
+        build_jump_mask(&entries, t_a, shift, horizon),
+        press as usize,
     );
-    let fit_first_tick = ctx.dodge_first_update_tick
-        && (frame_b >= activation_frame || !first_is_chained)
-        && lo_b <= hi_b;
-    let score_first =
-        ctx.fit_on_next_update && (fit_first_tick || (ticks_ab >= 1 && ticks_ab < ticks_ac));
-    let err_spec = FirstErrSpec {
-        score_first,
-        fit_first_tick,
-        lo_u: lo_b as usize,
-        hi_u: hi_b as usize,
-        tb_u: ticks_ab as usize,
-        pos_b,
-        vel_b,
-    };
-    let mut jump_mask = build_jump_mask(shift, horizon);
-    // Locally refine `(jump_start, hold_ticks, press)` independently of the coarse counter width so
-    // an even-step or 1-frame jump pulse does not truncate jump hold force before the flip.
-    // Screen candidates with `PROBE = true`, then verify the top-2 winners with exact `PROBE = false`.
-    // Since `cost >= 0.0` and exact acceptance requires `cost < coarse_cost - 0.5`, skip when `coarse_cost <= 0.5`.
-    let mut press_u = press as usize;
-    if coarse_cost > 0.5
-        && let Some(first_jump) = (1..press_u).find(|&s| jump_bit(jump_mask, s - 1))
-    {
-        const REF_PROBE_MARGIN: f32 = 0.25;
-        let probe_accept_floor = coarse_cost - 0.5 + REF_PROBE_MARGIN;
-        let ref_env = FlipEnv {
-            state,
-            ball,
-            near_ball,
-            now_tick,
-            horizon,
-            base_ctls,
-            base_ctls_all: &base_ctls_all[..max_horizon],
-            hitbox_cfg,
-            fast_cfg: &fast_cfg,
-            world,
-            fast_init,
-            can_boost,
-            pitch,
-            yaw,
-            target_pos,
-            target_vel,
-            err_spec,
-        };
-        type RefCand = (usize, usize, usize, f32, usize);
-        let mut top_ref: [Option<RefCand>; 2] = [None; 2];
-        let mut ref_seq = 0usize;
-        let record_ref = |top: &mut [Option<RefCand>; 2],
-                          seq_ctr: &mut usize,
-                          js: usize,
-                          hl: usize,
-                          pc: usize,
-                          cost: f32| {
-            if !cost.is_finite() || cost >= probe_accept_floor {
-                return;
-            }
-            let seq = *seq_ctr;
-            *seq_ctr += 1;
-            let cand = (js, hl, pc, cost, seq);
-            match top[0] {
-                None => top[0] = Some(cand),
-                Some(t0) if cost < t0.3 - 1e-4 => {
-                    if (t0.0, t0.1, t0.2) != (cand.0, cand.1, cand.2) {
-                        top[1] = Some(t0);
-                    }
-                    top[0] = Some(cand);
-                }
-                Some(t0)
-                    if (t0.0, t0.1, t0.2) != (cand.0, cand.1, cand.2)
-                        && top[1].is_none_or(|t1| cost < t1.3 - 1e-4) =>
-                {
-                    top[1] = Some(cand);
-                }
-                _ => {}
-            }
-        };
-
-        let mut last_held: Option<(usize, PathMeta<true>)> = None;
-        let js_lo = first_jump.saturating_sub(1).max(1);
-        let js_hi = (first_jump + 1).min(press_u.saturating_sub(2).max(1));
-        for j_start in js_lo..=js_hi {
-            if press_u <= j_start + 1 {
-                continue;
-            }
-            let Some(meta) = ref_env.fill_held::<true>(
-                scratch,
-                ball_parked,
-                &mut ball_cache,
-                &mut no_jump_probe,
-                &mut bufs,
-                j_start,
-            ) else {
-                last_held = None;
-                continue;
-            };
-            let max_h = (press_u - 1 - j_start).min(24);
-            let min_h = max_h.min(3);
-            let mut eval_hold = |hold_len: usize| -> f32 {
-                if let Some(cost) = ref_env.eval_triple::<true>(
-                    scratch,
-                    ball_parked,
-                    &mut ball_cache,
-                    &bufs,
-                    &meta,
-                    j_start,
-                    hold_len,
-                    press_u,
-                ) {
-                    record_ref(&mut top_ref, &mut ref_seq, j_start, hold_len, press_u, cost);
-                    cost
-                } else {
-                    f32::INFINITY
-                }
-            };
-            if max_h - min_h < 6 {
-                for hold_len in min_h..=max_h {
-                    let _ = eval_hold(hold_len);
-                }
-            } else {
-                let mut h_done = [false; 25];
-                let mut h_costs = [f32::INFINITY; 25];
-                sweep_stride2_usize(min_h, max_h, min_h, &mut h_done, &mut h_costs, eval_hold);
-            }
-            last_held = Some((j_start, meta));
-        }
-        if let Some((jb, hb, pb, _, _)) = top_ref[0] {
-            let meta_opt = match last_held {
-                Some((j_prev, meta)) if j_prev == jb => Some(meta),
-                _ => ref_env.fill_held::<true>(
-                    scratch,
-                    ball_parked,
-                    &mut ball_cache,
-                    &mut no_jump_probe,
-                    &mut bufs,
-                    jb,
-                ),
-            };
-            if let Some(meta) = meta_opt {
-                let p_lo = pb.saturating_sub(1).max(jb + 2);
-                let p_hi = (pb + 1).min(horizon);
-                for pc in p_lo..=p_hi {
-                    if pc == pb {
-                        continue;
-                    }
-                    let h_eff = hb.min(pc - 1 - jb).max(1);
-                    if let Some(cost) = ref_env.eval_triple::<true>(
-                        scratch,
-                        ball_parked,
-                        &mut ball_cache,
-                        &bufs,
-                        &meta,
-                        jb,
-                        h_eff,
-                        pc,
-                    ) {
-                        record_ref(&mut top_ref, &mut ref_seq, jb, h_eff, pc, cost);
-                    }
-                }
-                if let Some((jb2, hb2, pb2, _, _)) = top_ref[0]
-                    && pb2 != pb
-                {
-                    let max_h = (pb2 - 1 - jb2).min(24);
-                    let h_lo = hb2.saturating_sub(3).max(max_h.min(3));
-                    let h_hi = (hb2 + 3).min(max_h);
-                    for hl in h_lo..=h_hi {
-                        if hl == hb2 {
-                            continue;
-                        }
-                        if let Some(cost) = ref_env.eval_triple::<true>(
-                            scratch,
-                            ball_parked,
-                            &mut ball_cache,
-                            &bufs,
-                            &meta,
-                            jb2,
-                            hl,
-                            pb2,
-                        ) {
-                            record_ref(&mut top_ref, &mut ref_seq, jb2, hl, pb2, cost);
-                        }
-                    }
-                }
-            }
-        }
-        // Re-evaluate top-2 winning refined `(j_start, hold_len, press)` candidates strictly with
-        // exact `PROBE = false` (`NoJumpCache<false>`, `step_tick`, and exact hard guards).
-        let mut exact_ref_best: Option<(usize, usize, usize, f32)> = None;
-        if top_ref[0].is_some() {
-            let mut verify = top_ref;
-            if let (Some(a), Some(b)) = (verify[0], verify[1])
-                && b.4 < a.4
-            {
-                verify.swap(0, 1);
-            }
-            let mut cached_held: Option<(usize, PathMeta<false>)> = None;
-            for (jb, hb, pb, _, _) in verify.into_iter().flatten() {
-                let meta_opt = match cached_held {
-                    Some((j_prev, meta)) if j_prev == jb => Some(meta),
-                    _ => {
-                        let m = ref_env.fill_held::<false>(
-                            scratch,
-                            ball_parked,
-                            &mut ball_cache,
-                            &mut no_jump,
-                            &mut bufs,
-                            jb,
-                        );
-                        cached_held = m.map(|meta| (jb, meta));
-                        m
-                    }
-                };
-                if let Some(meta) = meta_opt
-                    && let Some(cost) = ref_env.eval_triple::<false>(
-                        scratch,
-                        ball_parked,
-                        &mut ball_cache,
-                        &bufs,
-                        &meta,
-                        jb,
-                        hb,
-                        pb,
-                    )
-                {
-                    let thresh = exact_ref_best.map_or(coarse_cost - 0.5, |(_, _, _, c)| c - 1e-4);
-                    if cost < thresh {
-                        exact_ref_best = Some((jb, hb, pb, cost));
-                    }
-                }
-            }
-        }
-        if let Some((jb, hb, pb, _)) = exact_ref_best {
-            press_u = pb;
-            press = pb as i64;
-            let mut new_mask = 0u64;
-            for step in 1..=horizon {
-                if step >= jb && step < jb + hb && step + 1 < press_u {
-                    new_mask |= 1u64 << (step - 1);
-                }
-            }
-            jump_mask = new_mask;
-        }
+    if coarse_cost > 0.5 {
+        sim.refine_hold(tgt, coarse_cost, &mut press_u, &mut jump_mask);
     }
-    // Simulate the cancel-independent prefix `1..=press_u` once (reusing `bufs.car` as `pre_states`),
-    // then step only `press_u + 1..=horizon` inside `refine_cancel`.
-    #[derive(Clone, Copy)]
-    struct PostPressFast {
-        car: FastCar,
-        pos: [Vec3A; MAX_FAST_BALL_STEPS + 1],
-        using_exact: bool,
-    }
-    bufs.car.clear();
-    let pre_states = &mut bufs.car;
-    let mut post_press_fast: Option<PostPressFast> = None;
-    let pre_no_jump = (jump_mask.trailing_zeros() as usize).min(press_u.saturating_sub(1));
-    if no_jump.ensure(
-        pre_no_jump,
-        state,
-        fast_init,
-        &fast_cfg,
-        world,
-        &base_ctls_all[..max_horizon],
-        scratch,
-        ball_parked,
-        &mut ball_cache,
-    ) {
-        let mut prefix_pos = [Vec3A::ZERO; MAX_FAST_BALL_STEPS + 1];
-        pre_states.extend_from_slice(&no_jump.car[..=pre_no_jump]);
-        prefix_pos[..=pre_no_jump].copy_from_slice(&no_jump.pos[..=pre_no_jump]);
-        let mut prefix_using_exact = no_jump.using_exact;
-        let mut fast = no_jump.fast[pre_no_jump];
-        let mut fp_ok = true;
-        for step_tick in (pre_no_jump + 1)..=press_u {
-            let idx = step_tick - 1;
-            let c = base_ctls[idx];
-            let mut controls = CarControls {
-                throttle: c.0,
-                steer: c.1,
-                handbrake: c.2,
-                boost: c.3,
-                jump: if step_tick + 1 == press_u {
-                    false
-                } else {
-                    jump_bit(jump_mask, idx)
-                },
-                ..CarControls::default()
-            };
-            if step_tick == press_u {
-                controls.jump = true;
-                controls.pitch = pitch;
-                controls.yaw = yaw;
-            }
-            if !fast.step_tick(&fast_cfg, world, controls) {
-                fp_ok = false;
-                break;
-            }
-            prefix_pos[step_tick] = fast.state().phys.pos;
-            if !ball_cache.check_step(
-                scratch,
-                ball_parked,
-                &prefix_pos,
-                step_tick,
-                &mut prefix_using_exact,
-            ) {
-                fp_ok = false;
-                break;
-            }
-            pre_states.push(*fast.state());
-        }
-        if fp_ok {
-            post_press_fast = Some(PostPressFast {
-                car: fast,
-                pos: prefix_pos,
-                using_exact: prefix_using_exact,
-            });
-        } else {
-            pre_states.clear();
-        }
-    }
-    let post_press_ball = if post_press_fast.is_some() {
-        None
-    } else {
-        pre_states.push(*state);
-        if near_ball {
-            scratch.set_ball_state(*ball);
-        }
-        seed_car(scratch, *state, now_tick);
-        for (idx, &c) in base_ctls.iter().take(press_u).enumerate() {
-            let step_tick = idx + 1;
-            let mut controls = CarControls {
-                throttle: c.0,
-                steer: c.1,
-                handbrake: c.2,
-                boost: c.3,
-                jump: if step_tick + 1 == press_u {
-                    false
-                } else {
-                    jump_bit(jump_mask, idx)
-                },
-                ..CarControls::default()
-            };
-            if step_tick == press_u {
-                controls.jump = true;
-                controls.pitch = pitch;
-                controls.yaw = yaw;
-            }
-            scratch.set_car_controls(0, controls);
-            scratch.step_tick();
-            pre_states.push(*scratch.get_car_state(0));
-        }
-        near_ball.then(|| *scratch.get_ball_state())
-    };
-    let post_press_car = pre_states[press_u];
-    let tail_steps = horizon.saturating_sub(press_u);
-    let tail_can_fast = post_press_fast.is_none()
-        && tail_steps > 0
-        && FreeAirCar::can_start(&post_press_car)
-        && in_free_air_oriented(
-            post_press_car.phys.pos,
-            post_press_car.phys.rot_mat,
-            &hitbox_cfg,
-        );
-    let (tail_ball_pos, tail_ball_r_sq) = if let Some(pb) = post_press_ball.as_ref() {
-        if !ball_can_touch_tight(&post_press_car, pb, tail_steps, can_boost, false) {
-            (pb.phys.pos, -1.0)
-        } else {
-            (pb.phys.pos, ball_sweep_radius_sq(pb, tail_steps))
-        }
+    let press = press_u as i64;
+    let pkind = StepKind::Press(jump_mask, press_u, pitch, yaw);
+    assert!(sim.build_path::<false>(pkind, press_u, None));
+    let b = &sim.bufs;
+    let pp_fast = b.used_fast.then(|| (b.fast[press_u], b.pos, b.using_exact));
+    let (pp_car, tail_steps) = (b.car[press_u], horizon.saturating_sub(press_u));
+    let t_bounds = if pp_fast.is_none() && tail_steps > 0 {
+        let ppb = nb.then(|| b.ball[press_u]);
+        FreeAirGuard::ball_clear_bounds(&pp_car, ppb.as_ref(), (tail_steps, can_b, false))
     } else {
         (Vec3A::ZERO, -1.0)
     };
-    let tail_start_clear = tail_can_fast
-        && (tail_ball_r_sq < 0.0
-            || (post_press_car.phys.pos - tail_ball_pos).length_squared() > tail_ball_r_sq);
 
-    let run_tail = |scratch: &mut Arena,
-                    ball_parked: &mut bool,
-                    ball_cache: &mut ExactBallCache,
-                    cancel: f32,
-                    mut out: Option<&mut [(Vec3A, Vec3A); MAX_FLIP_STATES]>|
-     -> CarState {
-        if let Some(buf) = out.as_deref_mut() {
-            for (s, st) in pre_states.iter().enumerate() {
-                buf[s] = (st.phys.pos, st.phys.vel);
-            }
-        }
-        if tail_steps == 0 {
-            return post_press_car;
-        }
-        if let Some(pp) = post_press_fast {
-            let mut fast = pp.car;
-            let mut tail_pos = pp.pos;
-            let mut using_exact = pp.using_exact;
-            let mut ok = true;
-            for (off, &c) in base_ctls[press_u..horizon].iter().enumerate() {
-                let sign = fast.state().flip_rel_torque.y.signum();
-                let controls = CarControls {
-                    throttle: c.0,
-                    steer: c.1,
-                    handbrake: c.2,
-                    boost: c.3,
-                    pitch: cancel * sign,
-                    ..CarControls::default()
-                };
-                if !fast.step_tick(&fast_cfg, world, controls) {
-                    ok = false;
-                    break;
-                }
-                let step = press_u + off + 1;
-                let st = fast.state();
-                tail_pos[step] = st.phys.pos;
-                if !ball_cache.check_step(scratch, ball_parked, &tail_pos, step, &mut using_exact) {
-                    ok = false;
-                    break;
-                }
-                if let Some(buf) = out.as_deref_mut() {
-                    buf[step] = (st.phys.pos, st.phys.vel);
-                }
-            }
-            if ok {
-                return fast.into_state();
-            }
-        }
-        if tail_start_clear {
-            let mut fast = FreeAirCar::new(post_press_car, hitbox_cfg);
-            let mut ok = true;
-            for (off, &c) in base_ctls[press_u..horizon].iter().enumerate() {
-                let sign = fast.state.flip_rel_torque.y.signum();
-                let controls = CarControls {
-                    throttle: c.0,
-                    steer: c.1,
-                    handbrake: c.2,
-                    boost: c.3,
-                    pitch: cancel * sign,
-                    ..CarControls::default()
-                };
-                fast.step_tick(controls);
-                if !in_free_air_oriented(fast.state.phys.pos, fast.state.phys.rot_mat, &hitbox_cfg)
-                    || (tail_ball_r_sq >= 0.0
-                        && (fast.state.phys.pos - tail_ball_pos).length_squared() <= tail_ball_r_sq)
-                {
-                    ok = false;
-                    break;
-                }
-                if let Some(buf) = out.as_deref_mut() {
-                    buf[press_u + off + 1] = (fast.state.phys.pos, fast.state.phys.vel);
-                }
-            }
-            if ok {
-                return fast.state;
-            }
-        }
-        // Fallback: replay full `1..=horizon` continuously so Bullet wheel contacts/manifolds across
-        // `press_u` (wavedashes/wall-flips/ball touches) match continuous simulation bit-for-bit.
-        if let Some(buf) = out.as_deref_mut() {
-            buf[0] = (state.phys.pos, state.phys.vel);
-        }
-        if near_ball {
-            scratch.set_ball_state(*ball);
-        }
-        seed_car(scratch, *state, now_tick);
-        for (idx, &c) in base_ctls.iter().enumerate() {
-            let step_tick = idx + 1;
-            let mut controls = CarControls {
-                throttle: c.0,
-                steer: c.1,
-                handbrake: c.2,
-                boost: c.3,
-                jump: if step_tick + 1 == press_u {
-                    false
-                } else {
-                    jump_bit(jump_mask, idx)
-                },
-                ..CarControls::default()
-            };
-            if step_tick == press_u {
-                controls.jump = true;
-                controls.pitch = pitch;
-                controls.yaw = yaw;
-            } else if step_tick > press_u {
-                controls.jump = false;
-                let sign = scratch.get_car_state(0).flip_rel_torque.y.signum();
-                controls.pitch = cancel * sign;
-            }
-            scratch.set_car_controls(0, controls);
-            scratch.step_tick();
-            if let Some(buf) = out.as_deref_mut() {
-                let st = scratch.get_car_state(0);
-                buf[step_tick] = (st.phys.pos, st.phys.vel);
-            }
-        }
-        *scratch.get_car_state(0)
-    };
-    // The pitch cancel from the angular velocity at the chosen target update.
+    let ph = (press_u, horizon, tail_steps);
     let cancel = if tail_steps == 0 {
-        let mut ang = post_press_car.phys.ang_vel;
-        let speed = ang.length();
-        if speed > 5.5 {
-            ang *= 5.5 / speed;
-        }
-        if (ang - target_ang).length().is_finite() {
-            0.0
-        } else {
-            return None;
-        }
+        (clamp_omega(pp_car.phys.ang_vel) - target_ang)
+            .length()
+            .is_finite()
+            .then_some(0.0)?
     } else {
-        refine_cancel(|cancel| {
-            let mut end = run_tail(scratch, ball_parked, &mut ball_cache, cancel, None);
-            let speed = end.phys.ang_vel.length();
-            if speed > 5.5 {
-                end.phys.ang_vel *= 5.5 / speed;
-            }
-            (end.phys.ang_vel - target_ang).length()
+        refine_cancel(|can| {
+            let end = sim.run_tail(pkind, ph, pp_car, pp_fast, t_bounds, (can, None));
+            (clamp_omega(end.phys.ang_vel) - target_ang).length()
         })?
     };
-    // The first update after the activation has no chained tick: its tick is the one within 0-4 ticks before
-    // its frame at which the fitted path reproduces it (position and velocity).
-    let mut ticks_ab_eff = ticks_ab;
-    let mut first_update = None;
-    if ctx.dodge_first_update_tick && frame_b >= activation_frame && lo_b <= hi_b {
-        let mut best_tick: Option<(i64, f32)> = None;
-        if hi_b as usize <= press_u {
-            for tb in lo_b..=hi_b {
-                let error = err_at_b(&pre_states[tb as usize], pos_b, vel_b);
-                if best_tick.is_none_or(|(_, e)| error < e - 1e-4) {
-                    best_tick = Some((tb, error));
-                }
-            }
-        } else {
-            let mut pv_buf = [(Vec3A::ZERO, Vec3A::ZERO); MAX_FLIP_STATES];
-            run_tail(
-                scratch,
-                ball_parked,
-                &mut ball_cache,
-                cancel,
-                Some(&mut pv_buf),
+
+    let (mut ticks_ab_eff, mut first_update) = (ticks_ab, None);
+    if ctx.dodge_first_update_tick && frame_b >= act_frame && lo_b <= hi_b {
+        let mut best: Option<(i64, f32)> = None;
+        let mut pv = [(Vec3A::ZERO, Vec3A::ZERO); MAX_ST];
+        let use_tail = hi_b as usize > press_u;
+        if use_tail {
+            let _ = sim.run_tail(
+                pkind,
+                ph,
+                pp_car,
+                pp_fast,
+                t_bounds,
+                (cancel, Some(&mut pv)),
             );
-            for tb in lo_b..=hi_b {
-                let (p, v) = pv_buf[tb as usize];
-                let error = (p - pos_b).length() + 0.1 * (v - vel_b).length();
-                if best_tick.is_none_or(|(_, e)| error < e - 1e-4) {
-                    best_tick = Some((tb, error));
-                }
+        }
+        for tb in lo_b..=hi_b {
+            let e = if use_tail {
+                (pv[tb as usize].0 - pos_b).length() + 0.1 * (pv[tb as usize].1 - vel_b).length()
+            } else {
+                pos_vel_err(&sim.bufs.car[tb as usize], pos_b, vel_b)
+            };
+            if best.is_none_or(|(_, x)| e < x - 1e-4) {
+                best = Some((tb, e));
             }
         }
-        if let Some((tb, _)) = best_tick {
-            ticks_ab_eff = tb;
-            first_update = Some((frame_b, (frame_tick_b - tb).max(0) as u64));
+        if let Some((tb, _)) = best {
+            (ticks_ab_eff, first_update) = (tb, Some((frame_b, (f_tick_b - tb).max(0) as u64)));
         }
     }
-    // If the jump itself does not begin in this interval (`1..=ticks_ab_eff`), do not emit a jump-less
-    // schedule that blocks `plan_early_presses` or plans a dodge from a stale state; let `frame_b` fit it.
     let first_limit = (press - 1).min(ticks_ab_eff);
-    if first_limit < 1 || !(1..=first_limit).any(|step| jump_bit(jump_mask, step as usize - 1)) {
+    if first_limit < 1 || !(1..=first_limit).any(|s| jbit(jump_mask, s as usize - 1)) {
         return None;
     }
-    // If the dodge fires past `frame_b` and either took >2 updates to appear or spans an unchained update at
-    // or after `activation_frame`, emit only the jump schedule here so `frame_b` fits the dodge from its
-    // fresh post-takeoff state (and avoids double-firing past an unchained dodge update).
-    let has_unchained_between = first_unchained_after_act.is_some_and(|g| g < last_frame);
-    let plan_dodge = press <= ticks_ab_eff || (second_idx == 1 && !has_unchained_between);
+    let plan_dodge =
+        press <= ticks_ab_eff || (second_idx == 1 && !first_unc.is_some_and(|g| g < last_frame));
     let last_held = (1..press_u.saturating_sub(1))
         .rev()
-        .find(|&s| jump_bit(jump_mask, s - 1))
+        .find(|&s| jbit(jump_mask, s - 1))
         .map(|s| s as i64);
     let until = if press <= ticks_ab_eff {
         press - 1
     } else {
         ticks_ab_eff
     };
-    let mut entries_out = Vec::new();
-    let mut previous = None;
+    let mut sched = SchedOut::new();
     for step in 1..=until {
-        let base = base_ctls[step as usize - 1];
-        let j = step != press - 1 && jump_bit(jump_mask, step as usize - 1);
-        let c = (base.0, base.1, base.2, base.3, j);
-        if previous != Some(c) {
-            entries_out.push((now_tick + step as u64, c.0, c.1, c.2, c.3, Some(c.4)));
-            previous = Some(c);
-        }
+        let b = base_ctls[step as usize - 1];
+        let j = step != press - 1 && jbit(jump_mask, step as usize - 1);
+        sched.push(q.now + step as u64, (b.0, b.1, b.2, b.3, j));
     }
-    // If the fitted jump hold continues past `t_b` into a planned dodge, record the release tick
-    // (`> end_tick`, `<= press - 1`) as a trailing entry so `plan_ground` transfers it onto
-    // `PendingDodge::hold_until` (preserving `resimulate` format parity).
     if let Some(lh) = last_held
         && plan_dodge
         && press > ticks_ab_eff
         && lh > ticks_ab_eff
     {
-        let rel_step = (lh + 1).min(press - 1);
-        let base = base_ctls[rel_step as usize - 1];
-        entries_out.push((
-            now_tick + rel_step as u64,
-            base.0,
-            base.1,
-            base.2,
-            base.3,
-            Some(false),
-        ));
+        let rel = (lh + 1).min(press - 1);
+        let b = base_ctls[rel as usize - 1];
+        sched
+            .0
+            .push((q.now + rel as u64, b.0, b.1, b.2, b.3, Some(false)));
     }
-    let dodge = if plan_dodge {
-        Some(DodgePlan {
-            activation_frame,
-            start_offset: press as u64,
-            duration: if press <= ticks_ab_eff {
-                ticks_ab_eff as u64
-            } else {
-                ticks_ac as u64
-            },
-            pitch,
-            yaw,
-            cancel,
-            first_update: None,
-            hold_offset: None,
-        })
+    let dur = if press <= ticks_ab_eff {
+        ticks_ab_eff
     } else {
-        None
-    };
+        ticks_ac
+    } as u64;
+    let dodge = plan_dodge.then_some(DodgePlan {
+        activation_frame: act_frame,
+        start_offset: press as u64,
+        duration: dur,
+        pitch,
+        yaw,
+        cancel,
+        first_update: None,
+        hold_offset: None,
+    });
     Some(GroundFlip {
-        schedule: GroundSchedule {
-            end_tick: now_tick + ticks_ab_eff as u64,
-            entries: entries_out,
-            shift: None,
-            jump_only: wide.is_some(),
-        },
+        schedule: sched.finish(q.now + ticks_ab_eff as u64, None, wide.is_some()),
         first_update,
         dodge,
     })

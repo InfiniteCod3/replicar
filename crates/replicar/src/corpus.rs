@@ -1,5 +1,4 @@
-//! Converting many replays (docs/v2-plan.md, section 3.4): one file per replay, several at a time, and an
-//! index with one row per replay. A replay that fails becomes a row with its error, not an aborted batch.
+//! Converting many replays: one file per replay, several in parallel, and a Parquet index.
 
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -10,41 +9,28 @@ use sha2::{Digest, Sha256};
 
 use crate::{Config, Conversion, Converter, Error, Meshes};
 
-/// One replay to convert: its input and output, and the names the index gives them.
-#[derive(Debug, Clone)]
-pub struct Job {
-    pub input: PathBuf,
-    pub output: PathBuf,
-    pub replay: String,
-    pub file: String,
+macro_rules! pstructs {
+    ($($(#[$d:meta])+ struct $s:ident $(<$lt:lifetime>)? { $($f:ident: $t:ty),+ $(,)? })+) => {$(
+        $(#[$d])+ pub struct $s $(<$lt>)? { $(pub $f: $t),+ }
+    )+};
 }
-
-/// One row of the index.
-#[derive(Debug, Default, Clone, PartialEq)]
-pub struct IndexRow {
-    pub replay: String,
-    /// Empty when the replay failed.
-    pub file: String,
-    pub sha256: Option<String>,
-    pub error: Option<String>,
-    pub rows: Option<u32>,
-    /// The replay time the written rows span.
-    pub duration_seconds: Option<f32>,
-    pub map: Option<String>,
-    pub players: Option<u8>,
-    pub blue_players: Option<u8>,
-    pub orange_players: Option<u8>,
-    pub blue_score: Option<i32>,
-    pub orange_score: Option<i32>,
-    pub segments: Option<u32>,
-}
-
-/// What `convert_jobs` tells its caller as it goes.
-pub struct Report<'a> {
-    /// After each replay: how many are done, of how many, and its index row.
-    pub progress: &'a (dyn Fn(usize, usize, &IndexRow) + Sync),
-    /// Every `CHECKPOINT_EVERY` replays: the index rows of the replays done so far.
-    pub checkpoint: &'a (dyn Fn(&[IndexRow]) + Sync),
+pstructs! {
+    /// One replay to convert: its input and output, and the names the index gives them.
+    #[derive(Debug, Clone)]
+    struct Job { input: PathBuf, output: PathBuf, replay: String, file: String }
+    /// One row of the index.
+    #[derive(Debug, Default, Clone, PartialEq)]
+    struct IndexRow {
+        replay: String, file: String, sha256: Option<String>, error: Option<String>,
+        rows: Option<u32>, duration_seconds: Option<f32>, map: Option<String>, players: Option<u8>,
+        blue_players: Option<u8>, orange_players: Option<u8>, blue_score: Option<i32>,
+        orange_score: Option<i32>, segments: Option<u32>,
+    }
+    /// What `convert_jobs` tells its caller as it goes.
+    struct Report<'a> {
+        progress: &'a (dyn Fn(usize, usize, &IndexRow) + Sync),
+        checkpoint: &'a (dyn Fn(&[IndexRow]) + Sync),
+    }
 }
 
 /// How many finished replays apart `convert_jobs` hands its rows to the checkpoint.
@@ -58,21 +44,21 @@ pub fn convert_file(
     options: &WriteOptions,
 ) -> Result<Conversion, Error> {
     let bytes = std::fs::read(input).map_err(|e| Error::Io(format!("{}: {e}", input.display())))?;
-    let conversion = converter.convert(&bytes)?;
-    if let Some(parent) = output.parent().filter(|p| !p.as_os_str().is_empty()) {
-        std::fs::create_dir_all(parent).map_err(|e| Error::Io(e.to_string()))?;
+    let conv = converter.convert(&bytes)?;
+    if let Some(p) = output.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(p).map_err(|e| Error::Io(e.to_string()))?;
     }
-    conversion.write(output, options)?;
-    Ok(conversion)
+    conv.write(output, options)?;
+    Ok(conv)
 }
 
 fn replays(dir: &Path, out: &mut Vec<PathBuf>) -> std::io::Result<()> {
     for entry in std::fs::read_dir(dir)? {
-        let path = entry?.path();
-        if path.is_dir() {
-            replays(&path, out)?;
-        } else if path.extension().is_some_and(|e| e == "replay") {
-            out.push(path);
+        let p = entry?.path();
+        if p.is_dir() {
+            replays(&p, out)?;
+        } else if p.extension().is_some_and(|e| e == "replay") {
+            out.push(p);
         }
     }
     Ok(())
@@ -86,58 +72,51 @@ pub fn folder_jobs(input: &Path, output: &Path) -> Result<Vec<Job>, Error> {
     Ok(paths
         .into_iter()
         .map(|path| {
-            let relative = path.strip_prefix(input).unwrap_or(&path).to_path_buf();
-            let target = output.join(&relative).with_extension("parquet");
+            let rel = path.strip_prefix(input).unwrap_or(&path).to_path_buf();
             Job {
-                replay: relative.to_string_lossy().replace('\\', "/"),
-                file: relative
+                replay: rel.to_string_lossy().replace('\\', "/"),
+                file: rel
                     .with_extension("parquet")
                     .to_string_lossy()
                     .replace('\\', "/"),
+                output: output.join(&rel).with_extension("parquet"),
                 input: path,
-                output: target,
             }
         })
         .collect())
 }
 
-/// The index row of a written file, from its header.
 fn row_of_file(job: &Job) -> IndexRow {
-    let mut row = IndexRow {
+    let mut r = IndexRow {
         replay: job.replay.clone(),
         file: job.file.clone(),
         ..IndexRow::default()
     };
     match replicar_format::read(&job.output, Some(&["replay_time"])) {
-        Ok((header, batch)) => {
-            let times = batch
+        Ok((hdr, batch)) => {
+            let times: &[f32] = batch
                 .column(0)
                 .as_any()
                 .downcast_ref::<replicar_format::arrow::Float32Array>()
-                .map(|t| t.values().to_vec())
-                .unwrap_or_default();
-            row.sha256 = Some(header.replay_sha256.clone());
-            row.rows = u32::try_from(batch.num_rows()).ok();
-            row.duration_seconds = times.first().zip(times.last()).map(|(a, b)| b - a);
-            row.map = header.diagnostics["decode"]["map_name"]
+                .map_or(&[], |t| t.values());
+            let tm = |t: u8| u8::try_from(hdr.players.iter().filter(|p| p.team == t).count()).ok();
+            r.sha256 = Some(hdr.replay_sha256.clone());
+            r.rows = u32::try_from(batch.num_rows()).ok();
+            r.duration_seconds = times.first().zip(times.last()).map(|(a, b)| b - a);
+            r.map = hdr.diagnostics["decode"]["map_name"]
                 .as_str()
                 .map(str::to_owned);
-            row.players = u8::try_from(header.players.len()).ok();
-            let team =
-                |t: u8| u8::try_from(header.players.iter().filter(|p| p.team == t).count()).ok();
-            row.blue_players = team(0);
-            row.orange_players = team(1);
-            row.blue_score = header.final_scores[0];
-            row.orange_score = header.final_scores[1];
-            row.segments = u32::try_from(header.segments.len()).ok();
+            r.players = u8::try_from(hdr.players.len()).ok();
+            (r.blue_players, r.orange_players) = (tm(0), tm(1));
+            [r.blue_score, r.orange_score] = hdr.final_scores;
+            r.segments = u32::try_from(hdr.segments.len()).ok();
         }
-        Err(error) => row.error = Some(format!("reading the written file: {error}")),
+        Err(e) => r.error = Some(format!("reading the written file: {e}")),
     }
-    row
+    r
 }
 
-/// Converts `jobs`, `threads` at a time (the meshes shared), calling `progress` with the count done, the total
-/// and each finished row; with `skip_existing`, a job whose output exists is only indexed. Rows in job order.
+/// Converts `jobs`, `threads` at a time, calling `progress` and `checkpoint`; rows in job order.
 pub fn convert_jobs(
     meshes: &Meshes,
     config: &Config,
@@ -151,67 +130,56 @@ pub fn convert_jobs(
         progress,
         checkpoint,
     } = report;
-    let next = AtomicUsize::new(0);
-    // One checkpoint at a time: they write the same index.
-    let checkpointing = Mutex::new(());
-    let done = AtomicUsize::new(0);
+    let (next, done, cp) = (AtomicUsize::new(0), AtomicUsize::new(0), Mutex::new(()));
     let rows = Mutex::new(vec![IndexRow::default(); jobs.len()]);
-    std::thread::scope(|scope| {
+    std::thread::scope(|s| {
         for _ in 0..threads.max(1) {
-            scope.spawn(|| {
-                let converter = Converter::new(meshes, config.clone()).with_rows(options.rows);
-                loop {
-                    let i = next.fetch_add(1, Ordering::Relaxed);
-                    let Some(job) = jobs.get(i) else {
-                        break;
-                    };
+            s.spawn(|| {
+                let conv = Converter::new(meshes, config.clone()).with_rows(options.rows);
+                while let Some(i) =
+                    Some(next.fetch_add(1, Ordering::Relaxed)).filter(|&i| i < jobs.len())
+                {
+                    let job = &jobs[i];
                     let row = if skip_existing && job.output.exists() {
                         row_of_file(job)
                     } else {
-                        // A panic in one replay (a bug) is that replay's error, not the end of the batch.
-                        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                            convert_file(&converter, &job.input, &job.output, options)
+                        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            convert_file(&conv, &job.input, &job.output, options)
                         }))
-                        .unwrap_or_else(|panic| {
-                            let message = panic
+                        .unwrap_or_else(|p| {
+                            let msg = p
                                 .downcast_ref::<&str>()
                                 .map(|s| (*s).to_owned())
-                                .or_else(|| panic.downcast_ref::<String>().cloned())
+                                .or_else(|| p.downcast_ref::<String>().cloned())
                                 .unwrap_or_else(|| "unknown".to_owned());
-                            Err(Error::Io(format!("the conversion panicked: {message}")))
+                            Err(Error::Io(format!("the conversion panicked: {msg}")))
                         });
-                        match result {
+                        match res {
                             Ok(_) => row_of_file(job),
-                            Err(error) => IndexRow {
+                            Err(e) => IndexRow {
                                 replay: job.replay.clone(),
                                 sha256: std::fs::read(&job.input)
                                     .ok()
                                     .map(|b| format!("{:x}", Sha256::digest(b))),
-                                error: Some(error.to_string()),
+                                error: Some(e.to_string()),
                                 ..IndexRow::default()
                             },
                         }
                     };
-                    let finished = done.fetch_add(1, Ordering::Relaxed) + 1;
-                    progress(finished, jobs.len(), &row);
-                    if let Ok(mut rows) = rows.lock() {
-                        rows[i] = row;
+                    let fin = done.fetch_add(1, Ordering::Relaxed) + 1;
+                    progress(fin, jobs.len(), &row);
+                    if let Ok(mut guard) = rows.lock() {
+                        guard[i] = row;
                     }
-                    // Every 100 replays, the rows finished so far: an interrupted run keeps most of its index.
-                    if finished.is_multiple_of(CHECKPOINT_EVERY)
-                        && finished < jobs.len()
-                        && let Ok(_turn) = checkpointing.try_lock()
+                    if fin.is_multiple_of(CHECKPOINT_EVERY)
+                        && fin < jobs.len()
+                        && cp.try_lock().is_ok()
                     {
-                        let snapshot: Vec<IndexRow> = rows
+                        let snap: Vec<IndexRow> = rows
                             .lock()
-                            .map(|rows| {
-                                rows.iter()
-                                    .filter(|r| !r.replay.is_empty())
-                                    .cloned()
-                                    .collect()
-                            })
+                            .map(|r| r.iter().filter(|x| !x.replay.is_empty()).cloned().collect())
                             .unwrap_or_default();
-                        checkpoint(&snapshot);
+                        checkpoint(&snap);
                     }
                 }
             });
@@ -220,67 +188,47 @@ pub fn convert_jobs(
     rows.into_inner().unwrap_or_default()
 }
 
-/// Writes the index (`index.parquet`): the rows, and the groups and precision in its key-value metadata.
+/// Writes `index.parquet`: its rows and metadata.
 pub fn write_index(path: &Path, rows: &[IndexRow], options: &WriteOptions) -> Result<(), Error> {
-    const GROUP: &str = "index";
-    let mut columns = Columns::default();
-    let strings = |f: fn(&IndexRow) -> Option<String>| rows.iter().map(f).collect::<Vec<_>>();
-    columns.strings("replay", GROUP, strings(|r| Some(r.replay.clone())));
-    columns.strings(
-        "file",
-        GROUP,
-        strings(|r| (!r.file.is_empty()).then(|| r.file.clone())),
-    );
-    columns.strings("sha256", GROUP, strings(|r| r.sha256.clone()));
-    columns.strings("error", GROUP, strings(|r| r.error.clone()));
-    columns.u32("rows", GROUP, None, rows.iter().map(|r| r.rows));
-    columns.f32(
-        "duration_seconds",
-        GROUP,
-        Some("s"),
-        rows.iter().map(|r| r.duration_seconds),
-    );
-    columns.strings("map", GROUP, strings(|r| r.map.clone()));
-    columns.u8("players", GROUP, None, rows.iter().map(|r| r.players));
-    columns.u8(
-        "blue_players",
-        GROUP,
-        None,
-        rows.iter().map(|r| r.blue_players),
-    );
-    columns.u8(
-        "orange_players",
-        GROUP,
-        None,
-        rows.iter().map(|r| r.orange_players),
-    );
-    columns.i32("blue_score", GROUP, rows.iter().map(|r| r.blue_score));
-    columns.i32("orange_score", GROUP, rows.iter().map(|r| r.orange_score));
-    columns.u32("segments", GROUP, None, rows.iter().map(|r| r.segments));
-    let batch = columns
+    const G: &str = "index";
+    let mut cols = Columns::default();
+    macro_rules! c {
+        (s $n:literal => $e:expr) => {
+            cols.strings($n, G, rows.iter().map($e).collect::<Vec<_>>());
+        };
+        (u $m:ident $n:literal, $u:expr => $e:expr) => {
+            cols.$m($n, G, $u, rows.iter().map($e));
+        };
+        (r $m:ident $n:literal => $e:expr) => {
+            cols.$m($n, G, rows.iter().map($e));
+        };
+    }
+    c!(s "replay" => |r| Some(r.replay.clone()));
+    c!(s "file" => |r| (!r.file.is_empty()).then(|| r.file.clone()));
+    c!(s "sha256" => |r| r.sha256.clone());
+    c!(s "error" => |r| r.error.clone());
+    c!(u u32 "rows", None => |r| r.rows);
+    c!(u f32 "duration_seconds", Some("s") => |r| r.duration_seconds);
+    c!(s "map" => |r| r.map.clone());
+    c!(u u8 "players", None => |r| r.players);
+    c!(u u8 "blue_players", None => |r| r.blue_players);
+    c!(u u8 "orange_players", None => |r| r.orange_players);
+    c!(r i32 "blue_score" => |r| r.blue_score);
+    c!(r i32 "orange_score" => |r| r.orange_score);
+    c!(u u32 "segments", None => |r| r.segments);
+    let batch = cols
         .finish()
         .map_err(|e| Error::Write(replicar_format::WriteError::Arrow(e)))?;
     let groups: Vec<&str> = options.groups.iter().map(|g| g.name()).collect();
-    replicar_format::write_table(
-        path,
-        &batch,
-        &[(
-            "replicar_index",
-            serde_json::json!({
-                "groups": groups,
-                "precision": options.precision.name(),
-                "all_frames": options.all_frames,
-                "rows": match options.rows {
-                    replicar_format::RowRate::Ticks(_) => "ticks",
-                    replicar_format::RowRate::Frames => "frames",
-                },
-                "tick_step": match options.rows {
-                    replicar_format::RowRate::Ticks(step) => step,
-                    replicar_format::RowRate::Frames => 1,
-                },
-            })
-            .to_string(),
-        )],
-    )?;
+    let (rk, ts) = match options.rows {
+        replicar_format::RowRate::Ticks(s) => ("ticks", s),
+        replicar_format::RowRate::Frames => ("frames", 1),
+    };
+    let meta = serde_json::json!({
+        "groups": groups, "precision": options.precision.name(),
+        "all_frames": options.all_frames, "rows": rk, "tick_step": ts
+    })
+    .to_string();
+    replicar_format::write_table(path, &batch, &[("replicar_index", meta)])?;
     Ok(())
 }

@@ -72,20 +72,6 @@ impl Aabb {
             max: center + extent,
         }
     }
-
-    pub(crate) fn transform(&self, trans: &Affine3A, margin: f32) -> Self {
-        let local_half_extents = 0.5 * (self.max - self.min) + margin;
-
-        let local_center = self.center();
-        let abs_b = trans.matrix3.abs();
-        let center = trans.transform_point3a(local_center);
-        let extent = abs_b * local_half_extents;
-
-        Self {
-            min: center - extent,
-            max: center + extent,
-        }
-    }
 }
 
 impl Add for Aabb {

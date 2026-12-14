@@ -146,8 +146,7 @@ replicar.rocketsim.car_state(f, 1200, player=0)        # or one RocketSim.CarSta
 ```
 
 The cars get the players' hitboxes and teams; a player without a car in the row gets none. The bindings are the C++
-RocketSim, replicar simulates with its Rust port: they model the same game but are not the same simulator. Checked with
-`scripts/check_rocketsim_bridge.py`: the state reads back from the arena as the file has it (within 0.0005), and one
+RocketSim, replicar simulates with its Rust port: they model the same game but are not the same simulator. Checked against RocketSim: the state reads back from the arena as the file has it (within 0.0005), and one
 tick ahead in a file of tick rows (stepping a row's controls, for bodies the next row does not update) every car is
 within 0.03 UU (p50) and 0.62 UU (p99) of the next row and the ball within 0.04 UU (p99), against 12-13 UU (p50) for
 not stepping. The difference grows with time. Left at the bindings' defaults, because a row does not have them: the ball's heatseeker state, a
@@ -207,14 +206,14 @@ let again = converter.resimulate(&bytes, "match.parquet".as_ref())?;
 ```
 
 The crates: `replicar-format` (the file: rows, header, writer, reader; no parser, no simulator), `replicar` (decode,
-update ticks, simulate, infer, annotate, convert), `replicar-cli` (the command), `replicar-python` (the native
-extra) and `replicar-eval` (parity with v1 and evaluation tools; not published).
+update ticks, simulate, infer, annotate, convert), `replicar-cli` (the command), and `replicar-python` (the native
+extra).
 
 ## What to rely on
 
 - At an update's tick the state is the replay's exact server state; from there to the next update it is RocketSim's
   prediction with the inferred inputs: on held-out test replays the car position just before an update is off by
-  0.03 / 3.0 / 35 UU (median / 90th / 99th percentile; RESULTS.md, second test run). At the tick an update lands a body can jump by
+  0.03 / 3.0 / 35 UU (median / 90th / 99th percentile). At the tick an update lands a body can jump by
   that error.
 - Observed and inferred are kept apart: the network values and the replay's events and statistics are observed;
   update ticks, air controls, presses, control timing, spawn poses and held wrecks are inferred and say so

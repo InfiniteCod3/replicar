@@ -38,13 +38,8 @@ pub(super) fn arena_plane(
         translation: pos_bt,
     };
 
-    // Bound the wall by its arena axis. Rounding in the sphere contact
-    // frame must not turn an axis-aligned wall into a world-wide pair.
     let mut plane = StaticPlaneShape::new(trans, axis_normal, contact_frame, None);
     if game_mode == GameMode::Soccar {
-        // Use origin-relative fractions for arena plane rays. The +X wall
-        // also reports a small Z component. Keep the contact normal and the
-        // axis-aligned bounds unchanged.
         plane = plane.with_plane_offset_fraction();
         if axis_normal.x < -0.5 {
             plane = plane.with_ray_normal(SOCCAR_POS_X_WALL_INWARD_NORMAL);
@@ -71,9 +66,6 @@ pub(super) fn soccar_goal_floors() -> [(StaticPlaneShape, Vec3A); 2] {
 }
 
 /// Build the Soccar plane contact frame for a plane normal and origin.
-///
-/// Select the fixed basis rows for the plane. Assemble the rows in X, Y, Z
-/// order. `origin_bt` is in Bullet units.
 fn soccar_plane_contact_frame(axis_normal: Vec3A, origin_bt: Vec3A) -> PlaneContactFrame {
     let rows = if axis_normal.z < -0.5 {
         SOCCAR_CEILING_BASIS_ROWS

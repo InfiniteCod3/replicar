@@ -5,8 +5,6 @@ mod arena_events;
 mod arena_snapshot;
 mod arena_state;
 mod base;
-#[cfg(feature = "parallel")]
-mod batch;
 mod bump_demo;
 mod contacts;
 mod planes;

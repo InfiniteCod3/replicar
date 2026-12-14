@@ -9,18 +9,26 @@ use std::fmt;
 /// Ticks per second, RocketSim's physics rate and the server's.
 pub const TICKS_PER_SECOND: u32 = 120;
 
-/// A replay frame: its index in the replay, counted from 0 (`frame`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
-pub struct FrameIndex(pub u32);
+macro_rules! tick_type {
+    ($($(#[$m:meta])* pub struct $n:ident($t:ty) => $l:literal;)*) => {$(
+        $(#[$m])*
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+        pub struct $n(pub $t);
+        impl fmt::Display for $n {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { write!(f, concat!($l, " {}"), self.0) }
+        }
+    )*};
+}
 
-/// A point on the replay's 120 Hz timeline: replay time since the first frame, in ticks, rounded
-/// (`replay_tick`). Pauses and goal replays included.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
-pub struct ReplayTick(pub u32);
-
-/// RocketSim's arena tick count (`sim_tick`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
-pub struct SimTick(pub u64);
+tick_type! {
+    /// A replay frame: its index in the replay, counted from 0 (`frame`).
+    pub struct FrameIndex(u32) => "frame";
+    /// A point on the replay's 120 Hz timeline: replay time since the first frame, in ticks, rounded
+    /// (`replay_tick`). Pauses and goal replays included.
+    pub struct ReplayTick(u32) => "replay tick";
+    /// RocketSim's arena tick count (`sim_tick`).
+    pub struct SimTick(u64) => "sim tick";
+}
 
 impl FrameIndex {
     /// The index as a `usize`, for indexing per-frame vectors.
@@ -49,48 +57,20 @@ impl ReplayTick {
     }
 }
 
-impl fmt::Display for FrameIndex {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "frame {}", self.0)
-    }
-}
-
-impl fmt::Display for ReplayTick {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "replay tick {}", self.0)
-    }
-}
-
-impl fmt::Display for SimTick {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "sim tick {}", self.0)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn elapsed_seconds_round_to_the_nearest_tick() {
-        assert_eq!(ReplayTick::from_elapsed_seconds(0.0), Some(ReplayTick(0)));
-        assert_eq!(ReplayTick::from_elapsed_seconds(1.0), Some(ReplayTick(120)));
+    fn elapsed_seconds_and_ticks_since() {
+        macro_rules! chk { ($($s:expr => $e:expr);* $(;)?) => { $(assert_eq!(ReplayTick::from_elapsed_seconds($s), $e.map(ReplayTick));)* }; }
+        chk! { 0.0 => Some(0); 1.0 => Some(120); 1.0 / 60.0 => Some(2); 0.5 / 120.0 => Some(1); -0.1 => None; f64::NAN => None; }
         assert_eq!(
-            ReplayTick::from_elapsed_seconds(1.0 / 60.0),
-            Some(ReplayTick(2))
+            (
+                ReplayTick(10).ticks_since(ReplayTick(4)),
+                ReplayTick(4).ticks_since(ReplayTick(10))
+            ),
+            (6, 0)
         );
-        // Half a tick rounds away from zero, as `f64::round` does.
-        assert_eq!(
-            ReplayTick::from_elapsed_seconds(0.5 / 120.0),
-            Some(ReplayTick(1))
-        );
-        assert_eq!(ReplayTick::from_elapsed_seconds(-0.1), None);
-        assert_eq!(ReplayTick::from_elapsed_seconds(f64::NAN), None);
-    }
-
-    #[test]
-    fn ticks_since_never_goes_negative() {
-        assert_eq!(ReplayTick(10).ticks_since(ReplayTick(4)), 6);
-        assert_eq!(ReplayTick(4).ticks_since(ReplayTick(10)), 0);
     }
 }

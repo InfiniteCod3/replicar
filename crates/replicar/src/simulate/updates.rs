@@ -1,213 +1,204 @@
-//! Applying a body update to a RocketSim state, and reading a car's controls from the network values.
+//! Applying body updates to RocketSim states and reading network values/controls.
+
+use std::ops::ControlFlow;
 
 use glam::{Mat3A, Quat, Vec3A};
 use replicar_format::FrameIndex;
 use rocketsim::{Arena, CarControls, CarState, PhysState};
 
-use crate::decode::{NetworkBody, NetworkCar, NetworkFrame, NetworkValue};
+use crate::decode::{CarLife, GameState, NetworkBody, NetworkCar, NetworkFrame, NetworkValue};
+use crate::update_ticks::UpdateTicks;
 
-/// A value is applied when it changed at this frame, or for a body that is new to the simulation (every
-/// value it has, however old).
-fn applies<T>(value: &NetworkValue<T>, frame: FrameIndex, new_body: bool) -> bool {
-    new_body || value.frame == frame
+pub(super) fn fi(idx: usize) -> FrameIndex {
+    FrameIndex(idx as u32)
+}
+pub(super) fn fresh<T>(v: &Option<NetworkValue<T>>, f: FrameIndex) -> Option<&T> {
+    v.as_ref().filter(|x| x.frame == f).map(|x| &x.value)
+}
+pub(super) fn fvec(v: &Option<NetworkValue<[f32; 3]>>, f: FrameIndex) -> Option<Vec3A> {
+    fresh(v, f).copied().map(Vec3A::from)
+}
+pub(super) fn raw_u8(v: &Option<NetworkValue<u8>>) -> Option<u8> {
+    v.as_ref().map(|x| x.value)
+}
+pub(super) fn raw_v(v: &Option<NetworkValue<u8>>) -> u8 {
+    raw_u8(v).unwrap_or(0)
+}
+pub(super) fn fodd(v: &Option<NetworkValue<u8>>, f: FrameIndex) -> bool {
+    fresh(v, f).is_some_and(|&x| x % 2 == 1)
+}
+pub(super) fn feven(v: &Option<NetworkValue<u8>>, f: FrameIndex) -> bool {
+    fresh(v, f).is_some_and(|&x| x % 2 == 0)
+}
+pub(super) fn rose(
+    now: &Option<NetworkValue<u8>>,
+    prev: &Option<NetworkValue<u8>>,
+    f: FrameIndex,
+) -> bool {
+    fodd(now, f) && prev.as_ref().is_none_or(|v| v.value % 2 == 0)
+}
+pub(super) fn vquat(r: [f32; 4]) -> Option<Mat3A> {
+    let q = Quat::from_xyzw(r[0], r[1], r[2], r[3]);
+    (q.is_finite() && q.length_squared() > 0.5).then(|| Mat3A::from_quat(q.normalize()))
+}
+pub(super) fn rquat(r: [f32; 4]) -> Mat3A {
+    Mat3A::from_quat(Quat::from_xyzw(r[0], r[1], r[2], r[3]).normalize())
+}
+pub(super) fn fup(b: &NetworkBody, f: FrameIndex, fb: Vec3A) -> Vec3A {
+    fresh(&b.rotation, f)
+        .copied()
+        .and_then(vquat)
+        .map_or(fb, |m| m.z_axis)
+}
+pub(super) fn air_fwd(st: &CarState, rot: [f32; 4]) -> Vec3A {
+    (st.phys.rot_mat.x_axis + rquat(rot).x_axis).normalize_or_zero()
+}
+pub(super) fn jmp_ticks(rise: f32, up_z: f32) -> f32 {
+    let acc = (1458.333 - 650.0 * up_z).max(100.0);
+    ((rise - 291.667) / acc * 120.0).round().clamp(1.0, 23.0)
+}
+pub(super) fn active(f: &NetworkFrame) -> bool {
+    f.game_state
+        .as_ref()
+        .is_some_and(|s| s.value == GameState::Active)
+}
+pub(super) fn held(wh: Option<&[bool]>, idx: usize) -> bool {
+    wh.is_some_and(|w| w.get(idx).copied().unwrap_or(false))
+}
+pub(super) fn tick_from(time: f32, base: f64) -> i64 {
+    ((f64::from(time) - base) * 120.0).round() as i64
+}
+pub(super) fn cif(frame: &NetworkFrame, life: CarLife) -> Option<&NetworkCar> {
+    frame.cars.iter().find(|c| c.life == life)
 }
 
-/// Applies a body's values that changed at `frame` (all of them for a new body). Returns whether anything
-/// was applied.
-pub(super) fn apply_update(
-    state: &mut PhysState,
-    body: &NetworkBody,
-    frame: FrameIndex,
-    new_body: bool,
-) -> bool {
+pub(super) fn fut_car<T>(
+    frames: &[NetworkFrame],
+    wh: Option<&[bool]>,
+    from: usize,
+    life: CarLife,
+    active_only: bool,
+    mut f: impl FnMut(usize, &NetworkFrame, &NetworkCar) -> ControlFlow<Option<T>>,
+) -> Option<T> {
+    for (g, frame) in frames.iter().enumerate().skip(from + 1) {
+        brk_if!((active_only && !active(frame)) || held(wh, g));
+        let_or!(Some(car) = cif(frame, life) => break);
+        if_let!(ControlFlow::Break(res) = f(g, frame, car) => return res);
+    }
+    None
+}
+
+pub(super) fn tb_raw(t: &UpdateTicks, life: CarLife, g: usize, w: i64) -> i64 {
+    let raw = t.cars.get(&(life, fi(g))).copied().or(t.car_median[g]);
+    raw.map_or(w / 2, i64::from).min(w.max(0))
+}
+
+pub(super) fn set_demo(st: &mut CarState, demoed: bool) {
+    (st.is_demoed, st.demo_respawn_timer) = (demoed, if demoed { 3.0 } else { 0.0 });
+}
+pub(super) fn dodge_dir(t: [f32; 3]) -> Option<(f32, f32)> {
+    let (p, y) = (-t[1] / 2.24, -t[0] / 2.60);
+    ((p * p + y * y).sqrt() > 0.01).then_some((p, y))
+}
+pub(super) fn set_air_steer(c: &mut CarControls, hb: bool, s: f32) {
+    (c.yaw, c.roll) = if hb { (0.0, s) } else { (s, 0.0) };
+}
+pub(super) fn wheels(st: &CarState) -> bool {
+    st.wheels_with_contact().iter().any(Option::is_some)
+}
+pub(super) fn off_air(st: &CarState) -> bool {
+    st.is_on_ground() || wheels(st) || st.is_demoed
+}
+
+pub(super) fn apply_update(st: &mut PhysState, b: &NetworkBody, f: FrameIndex, new: bool) -> bool {
     let mut applied = false;
-    if let Some(value) = &body.position
-        && applies(value, frame, new_body)
-    {
-        state.pos = Vec3A::from(value.value);
-        applied = true;
+    macro_rules! set_v3 {
+        ($src:expr, $dst:expr, $s:expr) => {
+            if_let!(Some(v) = &$src, new || v.frame == f => ($dst, applied) = (Vec3A::from(v.value) * $s, true));
+        };
     }
-    if let Some(value) = &body.rotation
-        && applies(value, frame, new_body)
-    {
-        let [x, y, z, w] = value.value;
-        let quat = Quat::from_xyzw(x, y, z, w);
-        if quat.is_finite() && quat.length_squared() > 0.5 {
-            state.rot_mat = Mat3A::from_quat(quat.normalize());
-            applied = true;
-        }
-    }
-    if let Some(value) = &body.linear_velocity
-        && applies(value, frame, new_body)
-    {
-        state.vel = Vec3A::from(value.value);
-        applied = true;
-    }
-    if let Some(value) = &body.angular_velocity_raw
-        && applies(value, frame, new_body)
-    {
-        state.ang_vel = Vec3A::from(value.value) * 0.01;
-        applied = true;
-    }
+    set_v3!(b.position, st.pos, 1.0);
+    if_let!(Some(v) = &b.rotation, new || v.frame == f => if_let!(Some(m) = vquat(v.value) => (st.rot_mat, applied) = (m, true)));
+    set_v3!(b.linear_velocity, st.vel, 1.0);
+    set_v3!(b.angular_velocity_raw, st.ang_vel, 0.01);
     applied
 }
 
-/// An update with `sleeping` set omits the velocities: the body is at rest, and a stale velocity of an
-/// earlier update would carry it away. The simulated velocities are zeroed (inferred), unless the same
-/// update has a velocity. `None` when the body has no sleeping update at `frame`, else whether a velocity
-/// changed.
-pub(super) fn zero_sleeping_velocity(
-    state: &mut PhysState,
-    body: &NetworkBody,
-    frame: FrameIndex,
-) -> Option<bool> {
-    if !body
-        .sleeping
-        .as_ref()
-        .is_some_and(|v| v.frame == frame && v.value)
-    {
-        return None;
-    }
+pub(super) fn zero_sleep(st: &mut PhysState, b: &NetworkBody, f: FrameIndex) -> Option<bool> {
+    bail_if!(fresh(&b.sleeping, f) != Some(&true) => None);
     let mut changed = false;
-    if !body
-        .linear_velocity
-        .as_ref()
-        .is_some_and(|v| v.frame == frame)
-    {
-        changed |= state.vel != Vec3A::ZERO;
-        state.vel = Vec3A::ZERO;
-    }
-    if !body
-        .angular_velocity_raw
-        .as_ref()
-        .is_some_and(|v| v.frame == frame)
-    {
-        changed |= state.ang_vel != Vec3A::ZERO;
-        state.ang_vel = Vec3A::ZERO;
+    for (src, dst) in [
+        (&b.linear_velocity, &mut st.vel),
+        (&b.angular_velocity_raw, &mut st.ang_vel),
+    ] {
+        when!(fresh(src, f).is_none() => { changed |= *dst != Vec3A::ZERO; *dst = Vec3A::ZERO; });
     }
     Some(changed)
 }
 
-/// The controls the network values say: throttle, steer and handbrake, boost and jump from their action
-/// counters (odd while active). Pitch, yaw and roll are not in the replay.
 pub(crate) fn network_controls(car: &NetworkCar) -> CarControls {
-    let inputs = &car.inputs;
+    let i = &car.inputs;
+    let odd = |v: &Option<NetworkValue<u8>>| v.as_ref().is_some_and(|x| x.value % 2 == 1);
     CarControls {
-        throttle: inputs.throttle.as_ref().map_or(0.0, |v| v.value),
-        steer: inputs.steer.as_ref().map_or(0.0, |v| v.value),
-        handbrake: inputs.handbrake.as_ref().is_some_and(|v| v.value),
-        boost: inputs
-            .boost_active_raw
-            .as_ref()
-            .is_some_and(|v| v.value % 2 == 1),
-        jump: inputs
-            .jump_active_raw
-            .as_ref()
-            .is_some_and(|v| v.value % 2 == 1),
+        throttle: i.throttle.as_ref().map_or(0.0, |v| v.value),
+        steer: i.steer.as_ref().map_or(0.0, |v| v.value),
+        handbrake: i.handbrake.as_ref().is_some_and(|v| v.value),
+        boost: odd(&i.boost_active_raw),
+        jump: odd(&i.jump_active_raw),
         ..CarControls::default()
     }
 }
 
-/// A jump's impulse is not yet in the updates: the car is on a surface (or near the floor) and no update at
-/// `frame` shows it rising along its up axis.
-pub(super) fn jump_impulse_unseen(car: &NetworkCar, frame: FrameIndex, state: &CarState) -> bool {
-    let on_surface = state.is_on_ground()
+pub(super) fn jmp_unseen(car: &NetworkCar, frame: FrameIndex, st: &CarState) -> bool {
+    let on_surf = st.is_on_ground()
         || car
             .body
             .position
             .as_ref()
             .is_some_and(|p| p.value[2] < 50.0);
-    let up = state.phys.rot_mat.z_axis;
-    on_surface
-        && !car
-            .body
-            .linear_velocity
-            .as_ref()
-            .is_some_and(|v| v.frame == frame && Vec3A::from(v.value).dot(up) > 150.0)
+    on_surf
+        && !fvec(&car.body.linear_velocity, frame)
+            .is_some_and(|v| v.dot(st.phys.rot_mat.z_axis) > 150.0)
 }
 
-/// A dodge's impulse is not yet in the updates: the car is airborne and has no velocity update at `frame`.
-pub(super) fn dodge_impulse_unseen(car: &NetworkCar, frame: FrameIndex, state: &CarState) -> bool {
-    let airborne = !state.is_on_ground() || state.phys.pos.z > 50.0;
-    airborne
-        && !car
-            .body
-            .linear_velocity
-            .as_ref()
-            .is_some_and(|v| v.frame == frame)
-}
-
-/// The dodge torque of a car whose dodge counter turned odd at frame `g`. The replay sends the torque only
-/// when it changes (a dodge in the same direction as the last has an old stamp: 22% of activations on a host
-/// replay), and it can arrive several frames after the counter (especially on leading/remote cars): prefer a
-/// torque updated at or after frame `g` while this dodge counter stays active, else the carried-over torque.
 pub(crate) fn dodge_torque(
     frames: &[NetworkFrame],
     g: usize,
     car: &NetworkCar,
 ) -> Option<[f32; 3]> {
-    let active = car.inputs.dodge_active_raw.as_ref().map(|d| d.value);
+    let act = raw_u8(&car.inputs.dodge_active_raw);
     for k in g..=(g + 6).min(frames.len().saturating_sub(1)) {
-        let Some(other) = frames[k].cars.iter().find(|c| c.life == car.life) else {
-            break;
-        };
-        if k > g && other.inputs.dodge_active_raw.as_ref().map(|d| d.value) != active {
-            break;
-        }
-        if let Some(t) = other.inputs.dodge_torque_raw.as_ref()
-            && t.frame.get() >= g
-            && t.value.iter().all(|v| v.is_finite())
-        {
-            return Some(t.value);
-        }
+        let_or!(Some(other) = cif(&frames[k], car.life) => break);
+        brk_if!(k > g && raw_u8(&other.inputs.dodge_active_raw) != act);
+        if_let!(Some(t) = other.inputs.dodge_torque_raw.as_ref(), t.frame.get() >= g && t.value.iter().all(|v| v.is_finite()) => return Some(t.value));
     }
-    let later = frames
+    let next_car = frames
         .get(g + 1)
-        .and_then(|frame| frame.cars.iter().find(|c| c.life == car.life));
-    later
-        .unwrap_or(car)
+        .and_then(|f| cif(f, car.life))
+        .unwrap_or(car);
+    let raw = next_car
         .inputs
         .dodge_torque_raw
         .as_ref()
-        .or(car.inputs.dodge_torque_raw.as_ref())
-        .map(|t| t.value)
+        .or(car.inputs.dodge_torque_raw.as_ref());
+    raw.map(|t| t.value)
         .filter(|v| v.iter().all(|x| x.is_finite()))
 }
 
-/// RocketSim limits speeds at the start of each tick, so a state read after a step can exceed the limits
-/// recorded server states obey (ROCKETSIM_NOTES.md, entry 2): apply them to the state.
 pub(super) fn limit_velocities(arena: &mut Arena, car_count: usize) {
-    const CAR_MAX_SPEED: f32 = 2300.0;
-    const CAR_MAX_ANGULAR_SPEED: f32 = 5.5;
-    const BALL_MAX_SPEED: f32 = 6000.0;
-    const BALL_MAX_ANGULAR_SPEED: f32 = 6.0;
-    let limit = |velocity: Vec3A, maximum: f32| {
-        let speed = velocity.length();
-        (speed > maximum).then(|| velocity * (maximum / speed))
+    let cap = |v: Vec3A, m: f32| {
+        let s = v.length();
+        (s > m).then(|| v * (m / s))
     };
-    for index in 0..car_count {
-        let state = arena.get_car_state(index);
-        let linear = limit(state.phys.vel, CAR_MAX_SPEED);
-        let angular = limit(state.phys.ang_vel, CAR_MAX_ANGULAR_SPEED);
-        if linear.is_some() || angular.is_some() {
-            arena.edit_car_state(index, |s| {
-                if let Some(vel) = linear {
-                    s.phys.vel = vel;
-                }
-                if let Some(ang_vel) = angular {
-                    s.phys.ang_vel = ang_vel;
-                }
-            });
-        }
+    let cap_pair = |p: &PhysState, mv: f32, mw: f32| {
+        let (lin, ang) = (cap(p.vel, mv), cap(p.ang_vel, mw));
+        (lin.is_some() || ang.is_some()).then(|| (lin.unwrap_or(p.vel), ang.unwrap_or(p.ang_vel)))
+    };
+    for i in 0..car_count {
+        if_let!(Some((v, w)) = cap_pair(&arena.get_car_state(i).phys, 2300.0, 5.5) => arena.edit_car_state(i, |st| (st.phys.vel, st.phys.ang_vel) = (v, w)));
     }
     let mut ball = *arena.get_ball_state();
-    let linear = limit(ball.phys.vel, BALL_MAX_SPEED);
-    let angular = limit(ball.phys.ang_vel, BALL_MAX_ANGULAR_SPEED);
-    if linear.is_some() || angular.is_some() {
-        ball.phys.vel = linear.unwrap_or(ball.phys.vel);
-        ball.phys.ang_vel = angular.unwrap_or(ball.phys.ang_vel);
-        arena.set_ball_state(ball);
-    }
+    if_let!(Some((v, w)) = cap_pair(&ball.phys, 6000.0, 6.0) => { (ball.phys.vel, ball.phys.ang_vel) = (v, w); arena.set_ball_state(ball); });
 }
 
 #[cfg(test)]
@@ -215,7 +206,6 @@ mod tests {
     use super::*;
     use crate::testkit::sent;
 
-    /// A stale value does not overwrite simulated physics; a value of this frame does.
     #[test]
     fn only_values_of_this_frame_are_applied() {
         let body = NetworkBody {
@@ -223,17 +213,17 @@ mod tests {
             linear_velocity: Some(sent([10.0, 0.0, 0.0], 5)),
             ..NetworkBody::default()
         };
-        let mut state = CarState::default().phys;
-        state.vel = Vec3A::new(0.0, 99.0, 0.0);
-        assert!(apply_update(&mut state, &body, FrameIndex(7), false));
-        assert_eq!(state.pos, Vec3A::new(1.0, 2.0, 3.0));
-        assert_eq!(state.vel, Vec3A::new(0.0, 99.0, 0.0));
-        // A new body takes every value it has.
-        assert!(apply_update(&mut state, &body, FrameIndex(9), true));
-        assert_eq!(state.vel, Vec3A::new(10.0, 0.0, 0.0));
+        let mut st = CarState::default().phys;
+        st.vel = Vec3A::new(0.0, 99.0, 0.0);
+        assert!(apply_update(&mut st, &body, fi(7), false));
+        assert_eq!(
+            (st.pos, st.vel),
+            (Vec3A::new(1.0, 2.0, 3.0), Vec3A::new(0.0, 99.0, 0.0))
+        );
+        assert!(apply_update(&mut st, &body, fi(9), true));
+        assert_eq!(st.vel, Vec3A::new(10.0, 0.0, 0.0));
     }
 
-    /// A sleeping update zeroes the velocities it omits and keeps one it carries.
     #[test]
     fn a_sleeping_update_zeroes_the_omitted_velocities() {
         let body = NetworkBody {
@@ -241,18 +231,13 @@ mod tests {
             linear_velocity: Some(sent([5.0, 0.0, 0.0], 4)),
             ..NetworkBody::default()
         };
-        let mut state = CarState::default().phys;
-        state.vel = Vec3A::new(5.0, 0.0, 0.0);
-        state.ang_vel = Vec3A::new(0.0, 1.0, 0.0);
+        let mut st = CarState::default().phys;
+        (st.vel, st.ang_vel) = (Vec3A::new(5.0, 0.0, 0.0), Vec3A::new(0.0, 1.0, 0.0));
+        assert_eq!(zero_sleep(&mut st, &body, fi(4)), Some(true));
         assert_eq!(
-            zero_sleeping_velocity(&mut state, &body, FrameIndex(4)),
-            Some(true)
+            (st.vel, st.ang_vel),
+            (Vec3A::new(5.0, 0.0, 0.0), Vec3A::ZERO)
         );
-        assert_eq!(state.vel, Vec3A::new(5.0, 0.0, 0.0));
-        assert_eq!(state.ang_vel, Vec3A::ZERO);
-        assert_eq!(
-            zero_sleeping_velocity(&mut state, &body, FrameIndex(5)),
-            None
-        );
+        assert_eq!(zero_sleep(&mut st, &body, fi(5)), None);
     }
 }

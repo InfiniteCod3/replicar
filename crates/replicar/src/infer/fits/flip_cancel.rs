@@ -1,107 +1,61 @@
 //! How much of a flip's pitch the player cancelled.
 
 use glam::{Mat3A, Vec3A};
-use replicar_format::FrameIndex;
 use rocketsim::{Arena, CarControls};
 
-use super::{FitContext, seed_car, vec3};
-use crate::fast_air::{
-    FreeAirCar, ball_can_touch_tight, ball_sweep_radius_sq, in_free_air_oriented,
-};
+use super::{FitContext, FreeAirGuard, clamp_omega, fresh_pvw, raw_u8, same_car, seed_car};
 use crate::infer::FitQuery;
 use crate::update_ticks::quaternion;
 
-/// Later updates the flip-cancel fit scores against.
 const UPDATES_SCORED: usize = 1;
 
-/// Candidate cancels (opposite pitch input of 0, 0.25, ..., 1) are simulated from the current state through
-/// the next updates of the flip (the state reset to each, as the simulation does), and the one with the
-/// smallest summed angular-velocity error wins; it is used for the interval to the next update. With
-/// `flip_cancel_holdout` that first interval is left out of the sum. Refused for spans with a withheld or
-/// inactive frame or a change of the dodge counter. `ball` is the simulation's ball at this update's tick:
-/// every candidate starts from it, whatever an earlier fit left in the shared scratch arena.
+/// Fits flip pitch cancel in `[0, 1]` minimizing angular-velocity error at the next flip update(s).
 pub(in crate::infer) fn fit_flip_cancel(
     ctx: FitContext,
-    query: &FitQuery,
-    base_controls: &CarControls,
+    q: &FitQuery,
+    base: &CarControls,
     scratch: &mut Arena,
 ) -> Option<f32> {
-    let FitQuery {
-        index,
-        car,
-        state,
-        ticks_before,
-        now: now_tick,
-        ..
-    } = *query;
-    let ball = &query.ball;
     let frames = ctx.frames;
-    let ang0 = car.body.angular_velocity_raw.as_ref()?;
-    if ang0.frame.get() != index {
+    if q.car.body.angular_velocity_raw.as_ref()?.frame.get() != q.index || !ctx.in_play(q.index) {
         return None;
     }
-    let counter = car.inputs.dodge_active_raw.as_ref()?.value;
-    if !ctx.in_play(index) {
-        return None;
-    }
-    // The flip's next updates (within 80 ticks, while the dodge counter is unchanged): the angular velocity to
-    // score and the state to reset to.
-    let t_index = ctx.timeline(index);
+    let counter = raw_u8(&q.car.inputs.dodge_active_raw)?;
+    let (t_idx, same) = (ctx.timeline(q.index), same_car(q.car));
     let mut targets: Vec<(i64, Vec3A, Vec3A, Mat3A, Vec3A)> = Vec::new();
-    for candidate in index + 1..frames.len() {
-        if ctx.timeline(candidate) - t_index > 96 {
+    for cand in q.index + 1..frames.len() {
+        if ctx.timeline(cand) - t_idx > 96 {
             break;
         }
-        let searching_more = !targets.is_empty();
-        if !ctx.in_play(candidate) || ctx.withheld(candidate) {
-            if searching_more {
-                break;
-            }
-            return None;
-        }
-        let Some(other) = frames[candidate]
-            .cars
-            .iter()
-            .find(|c| c.life == car.life && c.player == car.player)
-        else {
-            if searching_more {
+        let more = !targets.is_empty();
+        let Some(other) = ctx.car_at(cand, &same) else {
+            if more {
                 break;
             }
             return None;
         };
-        let at = |f: FrameIndex| f.get() == candidate;
-        let b = &other.body;
-        let (Some(pos), Some(vel), Some(rot), Some(ang)) = (
-            b.position.as_ref().filter(|x| at(x.frame)),
-            b.linear_velocity.as_ref().filter(|x| at(x.frame)),
-            b.rotation.as_ref().filter(|x| at(x.frame)),
-            b.angular_velocity_raw.as_ref().filter(|x| at(x.frame)),
+        let (Some((pos, vel, ang)), Some(rot)) = (
+            fresh_pvw(other, cand),
+            other
+                .body
+                .rotation
+                .as_ref()
+                .filter(|x| x.frame.get() == cand),
         ) else {
             continue;
         };
-        if other.inputs.dodge_active_raw.as_ref().map(|d| d.value) != Some(counter) {
-            if searching_more {
+        if raw_u8(&other.inputs.dodge_active_raw) != Some(counter) {
+            if more {
                 break;
             }
             return None;
         }
-        let before = match ctx.ticks {
-            Some(ticks) => ticks
-                .cars
-                .get(&(car.life, FrameIndex(candidate as u32)))
-                .copied()
-                .or(ticks.car_median[candidate])
-                .map_or(
-                    (ctx.timeline(candidate) - ctx.timeline(candidate - 1)).max(0) / 2,
-                    i64::from,
-                ),
-            None => 0,
-        };
-        let ticks =
-            (ctx.timeline(candidate) - before) - (ctx.timeline(index) - ticks_before as i64);
-        let previous_ticks = targets.last().map_or(0, |t| t.0);
-        if !(previous_ticks + 1..=80).contains(&ticks) {
-            if searching_more {
+        let before = ctx
+            .before_raw(q.car.life, cand)
+            .map_or(0, |(c, m, gap)| c.or(m).map_or(gap / 2, i64::from));
+        let ticks = (ctx.timeline(cand) - before) - (t_idx - q.ticks_before as i64);
+        if !(targets.last().map_or(0, |t| t.0) + 1..=80).contains(&ticks) {
+            if more {
                 break;
             }
             return None;
@@ -109,13 +63,7 @@ pub(in crate::infer) fn fit_flip_cancel(
         let Some(quat) = quaternion(rot.value) else {
             continue;
         };
-        targets.push((
-            ticks,
-            vec3(pos.value),
-            vec3(vel.value),
-            Mat3A::from_quat(quat),
-            vec3(ang.value) * 0.01,
-        ));
+        targets.push((ticks, pos, vel, Mat3A::from_quat(quat), ang));
         if targets.len() == UPDATES_SCORED {
             break;
         }
@@ -123,82 +71,47 @@ pub(in crate::infer) fn fit_flip_cancel(
     if targets.is_empty() {
         return None;
     }
-    let sign = state.flip_rel_torque.y.signum();
+    let sign = q.state.flip_rel_torque.y.signum();
     let first_scored = usize::from(ctx.flip_cancel_holdout && targets.len() > 1);
-    let hitbox_config = query.hitbox.config();
-    let total_horizon = targets.last().map_or(0, |t| t.0 as usize);
-    let fast_single = targets.len() == 1
-        && FreeAirCar::can_start(state)
-        && in_free_air_oriented(state.phys.pos, state.phys.rot_mat, &hitbox_config);
-    let ball_far = !ball_can_touch_tight(state, ball, total_horizon, base_controls.boost, false);
-    let ball_r_sq = if ball_far {
-        -1.0
+    let (cfg, fast_single) = (q.hitbox.config(), targets.len() == 1);
+    let (bpos, br2) = if fast_single {
+        let nbj = (
+            targets.last().map_or(0, |t| t.0 as usize),
+            base.boost,
+            false,
+        );
+        FreeAirGuard::ball_clear_bounds(q.state, Some(&q.ball), nbj)
     } else {
-        ball_sweep_radius_sq(ball, total_horizon)
+        (Vec3A::ZERO, -1.0)
     };
-    let ball_pos = ball.phys.pos;
     super::refine_cancel(|cancel| {
+        let mut c = *base;
+        (c.jump, c.pitch) = (false, cancel * sign);
         if fast_single
-            && (ball_r_sq < 0.0 || (state.phys.pos - ball_pos).length_squared() > ball_r_sq)
+            && let Some(mut fast) = FreeAirGuard::try_new_with_bounds(q.state, cfg, bpos, br2)
+            && (0..targets[0].0).all(|_| fast.step::<false>(c))
         {
-            let mut fast = FreeAirCar::new(*state, hitbox_config);
-            let mut controls = *base_controls;
-            controls.jump = false;
-            controls.pitch = cancel * sign;
-            let mut ok = true;
-            for _ in 0..targets[0].0 {
-                fast.step_tick(controls);
-                if !in_free_air_oriented(
-                    fast.state.phys.pos,
-                    fast.state.phys.rot_mat,
-                    &hitbox_config,
-                ) || (ball_r_sq >= 0.0
-                    && (fast.state.phys.pos - ball_pos).length_squared() <= ball_r_sq)
-                {
-                    ok = false;
-                    break;
-                }
-            }
-            if ok {
-                let mut clamped = fast.state.phys.ang_vel;
-                let speed = clamped.length();
-                if speed > 5.5 {
-                    clamped *= 5.5 / speed;
-                }
-                return (clamped - targets[0].4).length();
-            }
+            return (clamp_omega(fast.car.state.phys.ang_vel) - targets[0].4).length();
         }
-        let mut start = *state;
-        // The tick count `start` belongs to: the simulation's at the first target, the scratch arena's after.
-        let mut start_tick = now_tick;
-        let mut previous_ticks = 0;
-        let mut total = 0.0f32;
-        scratch.set_ball_state(*ball);
-        for (j, target) in targets.iter().enumerate() {
+        let (mut start, mut start_tick, mut prev_t, mut total) = (*q.state, q.now, 0, 0.0f32);
+        scratch.set_ball_state(q.ball);
+        for (j, t) in targets.iter().enumerate() {
             seed_car(scratch, start, start_tick);
-            let mut controls = *base_controls;
-            controls.jump = false;
-            controls.pitch = cancel * sign;
-            scratch.set_car_controls(0, controls);
-            for _ in 0..(target.0 - previous_ticks) {
+            scratch.set_car_controls(0, c);
+            for _ in 0..(t.0 - prev_t) {
                 scratch.step_tick();
             }
             let mut end = *scratch.get_car_state(0);
-            let speed = end.phys.ang_vel.length();
-            let mut clamped = end.phys.ang_vel;
-            if speed > 5.5 {
-                clamped *= 5.5 / speed;
-            }
             if j >= first_scored {
-                total += (clamped - target.4).length();
+                total += (clamp_omega(end.phys.ang_vel) - t.4).length();
             }
-            end.phys.pos = target.1;
-            end.phys.vel = target.2;
-            end.phys.rot_mat = target.3;
-            end.phys.ang_vel = target.4;
-            start = end;
-            start_tick = scratch.tick_count();
-            previous_ticks = target.0;
+            (
+                end.phys.pos,
+                end.phys.vel,
+                end.phys.rot_mat,
+                end.phys.ang_vel,
+            ) = (t.1, t.2, t.3, t.4);
+            (start, start_tick, prev_t) = (end, scratch.tick_count(), t.0);
         }
         total
     })

@@ -107,31 +107,3 @@ impl<const N: usize> LinearPieceCurve<N> {
         pair.y_diff * interp_frac + pair.base_y
     }
 }
-
-#[cfg(feature = "serde")]
-impl<const N: usize> serde::Serialize for LinearPieceCurve<N>
-where
-    [(f32, f32); N]: serde::Serialize,
-{
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: serde::Serializer,
-    {
-        let points = self.curve.map(|piece| (piece.max_x, piece.max_y));
-        serde::Serialize::serialize(&points, serializer)
-    }
-}
-
-#[cfg(feature = "serde")]
-impl<'de, const N: usize> serde::Deserialize<'de> for LinearPieceCurve<N>
-where
-    [(f32, f32); N]: serde::Deserialize<'de>,
-{
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        let points = <[(f32, f32); N] as serde::Deserialize>::deserialize(deserializer)?;
-        Ok(Self::new(points))
-    }
-}

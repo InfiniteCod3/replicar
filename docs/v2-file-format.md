@@ -2,8 +2,7 @@
 
 A replicar file is one ordinary Parquet file per replay. Any Parquet reader opens it (pyarrow, polars, DuckDB);
 the `replicar` Python package adds NumPy arrays and record tables (`python/v2`). The words are defined in
-[glossary.md](glossary.md); the measurements behind the choices are in RESULTS.md ("v2: the file format" and the
-sections after it). `scripts/check_file_format_doc.py` checks that every column of a file is listed here.
+[glossary.md](glossary.md).
 
 ## Rows
 

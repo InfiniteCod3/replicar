@@ -6,7 +6,6 @@ use crate::{CarControls, PhysState, RaycastHitInfo, consts};
 
 /// Core fields used to build or replace a car snapshot.
 #[derive(Clone, Copy, Debug)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct CarCore {
     pub phys: PhysState,
     /// Controls to simulate the car with.
@@ -81,8 +80,7 @@ impl CarCore {
         demo_respawn_timer: 0.0,
     };
 
-    /// Clear jump and flip state for ground placement. Clamp boost to `0..100`.
-    /// Calculate wheel contacts with the next tick or [`crate::Arena::refresh_car_contacts`].
+    /// Clear jump and flip state for ground placement and clamp boost to `0..100`.
     #[must_use]
     pub fn grounded(phys: PhysState, boost: f32) -> Self {
         Self {
@@ -192,7 +190,6 @@ impl Default for CarCore {
 
 /// Tuning values used to seed or replace a car snapshot.
 #[derive(Clone, Copy, Debug)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct CarTuning {
     /// Smoothed handbrake value from 0 to 1.
     pub handbrake_val: f32,
@@ -244,78 +241,28 @@ impl Default for CarTuning {
     }
 }
 
-/// Collision, previous-control, and hidden per-tick data.
-/// A full car snapshot retains these fields. Read contact data with the cache
-/// getters.
 #[derive(Clone, Copy, Debug)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub(crate) struct CarCache {
     pub is_on_ground: bool,
     pub wheels_with_contact: [Option<RaycastHitInfo>; 4],
     pub world_contact_normal: Option<Vec3A>,
-    #[cfg_attr(feature = "serde", serde(skip))]
     pub(crate) world_contact_normal_last: Option<Vec3A>,
-    #[cfg_attr(feature = "serde", serde(skip))]
     pub(crate) tick_start_basis: Mat3A,
     pub prev_controls: CarControls,
     /// Number of wheels with world contact on the previous tick.
-    #[cfg_attr(feature = "serde", serde(default))]
     pub world_wheels_prev: u8,
     /// Tick on which another car demolished this car, or `u64::MAX`.
-    #[cfg_attr(feature = "serde", serde(default = "default_demo_tick"))]
     pub demo_tick: u64,
     /// Arena index of the car that demolished this car on `demo_tick`.
-    #[cfg_attr(feature = "serde", serde(default))]
     pub demoer_idx: Option<usize>,
-    /// Internal boost amount in `0..1` units.
-    ///
-    /// `boost` stays the public `0..100` value. This field keeps the extra
-    /// bits that a drain, recharge, or pickup needs for an exact repeat.
-    /// Reconcile it with [`CarState::car_boost_amount`]. A serde default of
-    /// `0.0` is safe: the reconcile falls back to `boost / 100` when the
-    /// product does not match `boost`.
-    #[cfg_attr(feature = "serde", serde(default))]
     pub(crate) boost_amount: f32,
-    /// Position at the start of the current tick, in Unreal units.
-    ///
-    /// The boost-pad sampler uses it to build a sweep. Tick preparation sets
-    /// it again after a restore.
-    #[cfg_attr(feature = "serde", serde(skip))]
     pub(crate) tick_start_pos: Vec3A,
-    /// Linear velocity at the start of the current tick, in Unreal units.
-    ///
-    /// This value is the exact quantized velocity before the Bullet-unit round
-    /// trip. Bump and demolition checks use it because the exported velocity
-    /// can lose one low bit in that round trip.
-    #[cfg_attr(feature = "serde", serde(skip))]
     pub(crate) tick_start_vel: Vec3A,
-    /// Seconds since the last jump started, while the jump still counts.
-    ///
-    /// This timer advances while the car jumps or keeps its jump flag. It
-    /// resets when the car re-arms on the ground. A serialized state does not
-    /// carry this timer.
-    #[cfg_attr(feature = "serde", serde(skip))]
     pub(crate) jump_elapsed: f32,
-    /// Seconds since the jump hold ended. Zero while jumping.
-    #[cfg_attr(feature = "serde", serde(skip))]
     pub(crate) jump_inactive: f32,
-    /// Blocks a new ground jump until the inactive window passes.
-    #[cfg_attr(feature = "serde", serde(skip))]
     pub(crate) jump_blocked: bool,
-    /// Ground state seen at the previous tick start.
-    ///
-    /// A false-to-true change is a landing edge. The landing edge releases
-    /// the jump block at once.
-    #[cfg_attr(feature = "serde", serde(skip))]
     pub(crate) jump_cached_ground: bool,
-    /// A replay seed for an impulse inferred to have occurred before the next tick.
-    #[cfg_attr(feature = "serde", serde(skip))]
     pub(crate) previous_extra_hit: Option<u64>,
-}
-
-#[cfg(feature = "serde")]
-const fn default_demo_tick() -> u64 {
-    u64::MAX
 }
 
 impl Default for CarCache {
@@ -342,43 +289,8 @@ impl Default for CarCache {
     }
 }
 
-/// Public car state for inspection and replay. This is not a checkpoint.
-///
-/// Use [`CarCore`] with [`crate::Arena::place_car`] for normal changes.
-/// Use [`crate::Arena::seed_car_state`] to preserve supplied tuning and cache
-/// fields when you seed a replay.
-/// Times are seconds. Ticks use `TICK_TIME` (`1/120` s).
-/// `DEFAULT` spawns at rest with spawn boost.
-///
-/// Read flat fields and build safe replacement values:
-///
-/// ```
-/// use rocketsim::{CarCore, CarState, CarTuning};
-///
-/// let snapshot = CarState::DEFAULT;
-/// let position = snapshot.pos;
-/// let core = snapshot.core();
-/// let tuning = snapshot.tuning();
-/// let replacement = CarState::from(CarCore::grounded(core.phys, core.boost)).with_tuning(tuning);
-/// assert_eq!(position, replacement.pos);
-/// ```
-///
-/// Cache fields are private. Read them through getters:
-///
-/// ```compile_fail
-/// use rocketsim::CarState;
-/// let state = CarState::DEFAULT;
-/// let _ground = state.cache.is_on_ground;
-/// ```
-///
-/// Cache fields cannot be set through a struct literal:
-///
-/// ```compile_fail
-/// use rocketsim::CarState;
-/// let _state = CarState { cache: todo!(), ..CarState::DEFAULT };
-/// ```
+/// Public car state for inspection and replay.
 #[derive(Clone, Copy, Debug)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct CarState {
     pub phys: PhysState,
     /// Controls to simulate the car with.
@@ -431,8 +343,7 @@ pub struct CarState {
     pub bump_cooldown_victim: Option<usize>,
     /// Last arena tick when this car added a ball-hit impulse.
     pub last_extra_hit_tick: Option<u64>,
-    /// True while demolished. The exported pose and motion stay at the
-    /// demolition tick result.
+    /// True while demolished.
     pub is_demoed: bool,
     /// Seconds until respawn when demolished.
     pub demo_respawn_timer: f32,
@@ -551,11 +462,6 @@ impl CarState {
         self
     }
 
-    /// Internal boost amount in `0..1` units.
-    ///
-    /// Returns the stored amount when it matches the public `boost` value.
-    /// Otherwise it returns `boost / 100`, so a caller that wrote `boost`
-    /// directly still gets the intended amount.
     pub(crate) fn car_boost_amount(&self) -> f32 {
         let amount = self.cache.boost_amount;
         if amount * 100.0 == self.boost {
@@ -565,9 +471,6 @@ impl CarState {
         }
     }
 
-    /// Set the internal amount and derive the public `boost` value from it.
-    ///
-    /// This keeps `boost` in `0..100` for every step that uses the amount.
     pub(crate) fn set_car_boost_amount(&mut self, amount: f32) {
         self.cache.boost_amount = amount;
         self.boost = amount * 100.0;
@@ -611,35 +514,25 @@ impl CarState {
         self.jump_ticks as f32 * consts::TICK_TIME
     }
 
-    /// Grounded flag from simulation, a contact query, or imported observations.
-    /// Imported ground flags can disagree with the wheel count. New states need a tick or
-    /// [`crate::Arena::refresh_car_contacts`] to query simulated geometry.
+    /// Grounded flag from simulation, contact query, or imported observations.
     #[must_use]
     pub const fn is_on_ground(&self) -> bool {
         self.cache.is_on_ground
     }
 
-    /// Return contact information for each wheel. The first two are front wheels.
-    /// Imported contact flags use placeholder hit fields, not measured raycast geometry.
+    /// Contact information for each wheel (first two are front wheels).
     #[must_use]
     pub const fn wheels_with_contact(&self) -> &[Option<RaycastHitInfo>; 4] {
         &self.cache.wheels_with_contact
     }
 
-    /// Return the combined world-contact normal, if present.
-    ///
-    /// The arena adds the contact normals and normalizes the sum once. A tick
-    /// with no world contact returns `None`.
+    /// Combined world-contact normal for this tick, if any.
     #[must_use]
     pub const fn world_contact_normal(&self) -> Option<Vec3A> {
         self.cache.world_contact_normal
     }
 
-    /// Return the last usable world-contact normal.
-    ///
-    /// This value survives ticks without world contact. It returns `None`
-    /// before the first usable contact normal. It does not change the
-    /// per-tick [`Self::world_contact_normal`] result.
+    /// Last usable world-contact normal, if any.
     #[must_use]
     pub const fn last_world_contact_normal(&self) -> Option<Vec3A> {
         self.cache.world_contact_normal_last
@@ -651,14 +544,7 @@ impl CarState {
         &self.cache.prev_controls
     }
 
-    /// Import coarse contact observations without querying the world.
-    ///
-    /// Each true wheel flag gets placeholder hit fields. These values are not measured
-    /// raycast geometry. Ground state is set independently of the wheel flags.
-    /// Keeps the world-contact normal, previous controls, and all other state.
-    /// [`crate::Arena::place_car`] clears these observations.
-    /// [`crate::Arena::seed_car_state`] and [`crate::Arena::edit_car_state`]
-    /// preserve the supplied observations.
+    /// Import coarse grounded/wheel contact flags without querying the world.
     pub fn set_contact_flags(&mut self, is_on_ground: bool, wheel_contacts: [bool; 4]) {
         self.cache.is_on_ground = is_on_ground;
         self.cache.wheels_with_contact = wheel_contacts.map(|has_contact| {
@@ -672,25 +558,16 @@ impl CarState {
     }
 
     /// Import the recorded per-tick world-contact normal for replay.
-    ///
-    /// `None` clears the current normal. The last usable normal is unchanged.
-    /// Use this with [`Self::set_contact_flags`] when the recording carries a
-    /// world-contact normal.
     pub fn set_world_contact_normal(&mut self, normal: Option<Vec3A>) {
         self.cache.world_contact_normal = normal;
     }
 
-    /// Restore input history for full-state replay.
-    /// Normal `place_car(core)` sets previous controls to current controls.
-    /// Use this inside an `edit_car_state` closure when replay needs prior inputs.
+    /// Restore previous-tick controls for full-state replay.
     pub const fn set_prev_controls(&mut self, controls: CarControls) {
         self.cache.prev_controls = controls;
     }
 
-    /// Check invariants for a state seed. This check is opt-in.
-    ///
-    /// Do not call this after every simulation tick. Live state can contain
-    /// phase transitions, and `flip_time` can advance while grounded.
+    /// Check state-seed invariants (opt-in).
     pub fn debug_validate(&self) {
         self.core().debug_validate();
         debug_assert!((0.0..=1.0).contains(&self.handbrake_val));
@@ -754,12 +631,9 @@ impl From<CarCore> for CarState {
                 world_wheels_prev: 0,
                 demo_tick: u64::MAX,
                 demoer_idx: None,
-                // The import path starts the amount from the public boost.
                 boost_amount: core.boost / 100.0,
                 tick_start_pos: core.phys.pos,
                 tick_start_vel: core.phys.vel,
-                // An imported jump keeps its elapsed time from the jump tick
-                // count. Other imports start from zero.
                 jump_elapsed: if core.is_jumping || core.has_jumped {
                     core.jump_ticks as f32 * consts::TICK_TIME
                 } else {

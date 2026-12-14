@@ -1,9 +1,6 @@
 # Glossary
 
-The words replicar uses, what they mean, and how each value is known. These are the **names proposed for v2**
-(`docs/v2-plan.md`, 2026-10-06). The last section maps the v1 names, so RESULTS.md and v1 exports stay readable.
-Every column of a replicar file, every CLI flag and every public type should be defined here; a test checks the
-file schema against this page (v2 plan, story 9.2).
+The words replicar uses, what they mean, and how each value is known. The last section maps legacy v1 names. Every column of a replicar file, every CLI flag and every public type is defined here.
 
 ## Naming rules
 
@@ -88,7 +85,7 @@ interval to that frame from the release, every car at rest on its spawn (the pos
 RocketSim's rest height) with the inputs it holds (the first frame in play's throttle, steer, handbrake and boost;
 the boost counter only turns on at the release), and takes the release tick that best reproduces the speeds of the
 cars' first updates (all cars are released together). That tick is the segment's first row: the spawn and the
-action taken there. Against the server's truth (the RLBot LAN recordings, `scripts/check_kickoffs.py`) it is the
+action taken there. It is the
 last tick at rest in most kickoffs and one tick early in the rest. Counted in the header's simulation diagnostics
 (`kickoffs_from_release`). Inferred, not observed.
 

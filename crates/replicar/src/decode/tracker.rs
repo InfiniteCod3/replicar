@@ -1,5 +1,4 @@
-//! The actor tracker: applies a frame's deletions, creations and updates to the actors it knows and takes
-//! a snapshot of what they say.
+//! The actor tracker: applies deletions, creations, links, and updates per frame.
 
 use std::collections::{BTreeMap, HashMap};
 
@@ -9,9 +8,14 @@ use replicar_format::{FrameIndex, Team};
 use super::attributes::*;
 use super::network::*;
 
-/// Seconds within which a second report of one victim is a repeat: a car cannot be demolished again while
-/// it is demolished (3 s), and the replay re-sends some demolitions 200-530 ticks later.
+/// Seconds within which a second demolition report of one victim is a repeat.
 pub const DEMOLITION_REPEAT_WINDOW: f32 = 5.0;
+
+macro_rules! mk {
+    (Self => $($f:ident = $v:expr);* $(; ..$r:expr)? $(;)?) => { Self { $($f: $v,)* $(..$r)? } };
+    ($($T:ident)::+ => $($f:ident = $v:expr);* $(; ..$r:expr)? $(;)?) => { $($T)::+ { $($f: $v,)* $(..$r)? } };
+}
+macro_rules! defs { ($($t:tt)*) => { $($t)* }; }
 
 #[derive(Clone)]
 enum ActorKind {
@@ -34,840 +38,440 @@ enum Component {
     FlipCar,
 }
 
-struct Actor {
-    class: String,
-    kind: ActorKind,
-}
-
-#[derive(Default)]
-struct TrackedCar {
-    created: FrameIndex,
-    spawn: Option<SpawnPose>,
-    body: NetworkBody,
-    player_actor: Option<ActorId>,
-    player_link_active: bool,
-    boost: Option<NetworkValue<f32>>,
-    boost_raw: Option<NetworkValue<u8>>,
-    inputs: NetworkInputs,
-}
-
-#[derive(Default)]
-struct TrackedPlayer {
-    unique_id: Option<String>,
-    player_id: Option<i32>,
-    name: Option<String>,
-    team_actor: Option<ActorId>,
-    body_product_ids: [Option<NetworkValue<u32>>; 2],
-    stats: PlayerStats,
-    ping_raw: Option<NetworkValue<u8>>,
-}
-
-/// What a frame's updates report besides values: events and pad records.
-#[derive(Default)]
-pub(super) struct FrameReports {
-    pub(super) events: Vec<NetworkEvent>,
-    pub(super) pad_records: Vec<PadRecord>,
-}
-
-#[derive(Default)]
-pub(super) struct Tracker {
-    actors: HashMap<ActorId, Actor>,
-    cars: HashMap<ActorId, TrackedCar>,
-    players: HashMap<ActorId, TrackedPlayer>,
-    /// Component actor to the car it belongs to.
-    components: HashMap<ActorId, ActorId>,
-    ball: Option<(ActorId, NetworkBody)>,
-    team_scores: [Option<NetworkValue<i32>>; 2],
-    seconds_remaining: Option<NetworkValue<i32>>,
-    overtime: Option<NetworkValue<bool>>,
-    game_state: Option<NetworkValue<GameState>>,
-    /// Teams already reported scored on in the current goal pause: the replay sometimes sends the report
-    /// again 100-150 ticks later, and two goals in one pause cannot happen.
-    scored_on_this_pause: Vec<Team>,
-    /// The last counter value reported with an instigator, per pad actor.
-    pad_reported: HashMap<ActorId, u8>,
-    /// The time of the last demolition reported for each victim car actor.
-    demolished_at: HashMap<ActorId, f32>,
-    /// The last `DodgesRefreshedCounter` value per car actor.
-    dodges_refreshed: HashMap<ActorId, i32>,
-    /// The car life that last linked to each player actor, and the last key per player actor.
-    player_owner: HashMap<ActorId, CarLife>,
-    last_player_keys: HashMap<ActorId, PlayerKey>,
-    pub(super) diagnostics: DecodeDiagnostics,
-}
-
-fn classify(class: &str) -> ActorKind {
-    if class.contains("Archetypes.Car.Car") || class.ends_with(".Car_Default") {
-        ActorKind::Car
-    } else if class.contains("Archetypes.Ball.Ball") || class.ends_with(".Ball_Default") {
-        ActorKind::Ball
-    } else if class.ends_with("Team0") {
-        ActorKind::Team(Team::Blue)
-    } else if class.ends_with("Team1") {
-        ActorKind::Team(Team::Orange)
-    } else if class.contains("__PRI_TA") {
-        ActorKind::Player
-    } else if class.contains("CarComponent_Boost") {
-        ActorKind::Component(Component::Boost)
-    } else if class.contains("CarComponent_DoubleJump") {
-        ActorKind::Component(Component::DoubleJump)
-    } else if class.contains("CarComponent_Jump") {
-        ActorKind::Component(Component::Jump)
-    } else if class.contains("CarComponent_Dodge") {
-        ActorKind::Component(Component::Dodge)
-    } else if class.contains("CarComponent_FlipCar") {
-        ActorKind::Component(Component::FlipCar)
-    } else if class.contains("GameEvent_Soccar") {
-        ActorKind::GameEvent
-    } else if let Some(at) = class.find("VehiclePickup_Boost") {
-        ActorKind::Pad(class[at..].to_owned())
-    } else {
-        ActorKind::Other
+defs! {
+    struct Actor { class: String, kind: ActorKind }
+    /// What a frame's updates report besides values: events and pad records.
+    #[derive(Default)]
+    pub(super) struct FrameReports {
+        pub(super) events: Vec<NetworkEvent>, pub(super) pad_records: Vec<PadRecord>,
+    }
+    #[derive(Default)]
+    struct TrackedCar {
+        created: FrameIndex, spawn: Option<SpawnPose>, body: NetworkBody,
+        player_actor: Option<ActorId>, player_link_active: bool,
+        boost: Option<NetworkValue<f32>>, boost_raw: Option<NetworkValue<u8>>,
+        inputs: NetworkInputs,
+    }
+    #[derive(Default)]
+    struct TrackedPlayer {
+        unique_id: Option<String>, player_id: Option<i32>, name: Option<String>,
+        team_actor: Option<ActorId>, body_product_ids: [Option<NetworkValue<u32>>; 2],
+        stats: PlayerStats, ping_raw: Option<NetworkValue<u8>>,
+    }
+    #[derive(Default)]
+    pub(super) struct Tracker {
+        actors: HashMap<ActorId, Actor>, cars: HashMap<ActorId, TrackedCar>,
+        players: HashMap<ActorId, TrackedPlayer>, components: HashMap<ActorId, ActorId>,
+        ball: Option<(ActorId, NetworkBody)>, team_scores: [Option<NetworkValue<i32>>; 2],
+        seconds_remaining: Option<NetworkValue<i32>>, overtime: Option<NetworkValue<bool>>,
+        game_state: Option<NetworkValue<GameState>>, scored_on_this_pause: Vec<Team>,
+        pad_reported: HashMap<ActorId, u8>, demolished_at: HashMap<ActorId, f32>,
+        dodges_refreshed: HashMap<ActorId, i32>, player_owner: HashMap<ActorId, CarLife>,
+        last_player_keys: HashMap<ActorId, PlayerKey>, pub(super) diagnostics: DecodeDiagnostics,
     }
 }
 
-fn vector(v: Vector3f) -> [f32; 3] {
-    [v.x, v.y, v.z]
-}
-
-/// A replicated control byte as -1..1: 128 is 0, 255 is 1, 0 is -1.
-fn control_axis(byte: u8) -> f32 {
-    if byte >= 128 {
-        f32::from(byte - 128) / 127.0
-    } else {
-        (f32::from(byte) - 128.0) / 128.0
+defs! {
+    fn classify(c: &str) -> ActorKind {
+        if c.contains("Archetypes.Car.Car") || c.ends_with(".Car_Default") {
+            return ActorKind::Car;
+        }
+        if c.contains("Archetypes.Ball.Ball") || c.ends_with(".Ball_Default") {
+            return ActorKind::Ball;
+        }
+        if c.ends_with("Team0") { return ActorKind::Team(Team::Blue); }
+        if c.ends_with("Team1") { return ActorKind::Team(Team::Orange); }
+        if c.contains("__PRI_TA") { return ActorKind::Player; }
+        if c.contains("GameEvent_Soccar") { return ActorKind::GameEvent; }
+        if let Some(at) = c.find("VehiclePickup_Boost") {
+            return ActorKind::Pad(c[at..].to_owned());
+        }
+        let comps = [
+            ("CarComponent_Boost", Component::Boost),
+            ("CarComponent_DoubleJump", Component::DoubleJump),
+            ("CarComponent_Jump", Component::Jump),
+            ("CarComponent_Dodge", Component::Dodge),
+            ("CarComponent_FlipCar", Component::FlipCar),
+        ];
+        comps.into_iter().find(|(p, _)| c.contains(p))
+            .map_or(ActorKind::Other, |(_, k)| ActorKind::Component(k))
     }
-}
-
-/// A replicated boost byte as 0-100.
-fn boost_amount(raw: u8) -> f32 {
-    f32::from(raw) * (100.0 / 255.0)
-}
-
-/// The actor an attribute links to, when the link is active.
-fn linked_actor(attribute: &Attribute) -> Option<ActorId> {
-    match attribute {
-        Attribute::ActiveActor(link) if link.active => Some(ActorId(link.actor.0)),
-        _ => None,
+    fn vec3(v: Vector3f) -> [f32; 3] { [v.x, v.y, v.z] }
+    fn axis(b: u8) -> f32 {
+        if b >= 128 { f32::from(b - 128) / 127.0 } else { (f32::from(b) - 128.0) / 128.0 }
     }
-}
-
-fn actor_id(id: boxcars::ActorId) -> ActorId {
-    ActorId(id.0)
-}
-
+    fn linked_actor(attr: &Attribute) -> Option<ActorId> {
+        match attr { Attribute::ActiveActor(l) if l.active => Some(ActorId(l.actor.0)), _ => None }
+    }
+    fn actor_id(id: boxcars::ActorId) -> ActorId { ActorId(id.0) }
+    fn nv<T>(v: T, f: FrameIndex) -> NetworkValue<T> { NetworkValue::replay(v, f) }
+    fn set_kf<T: PartialEq>(slot: &mut Option<NetworkValue<T>>, v: T, f: FrameIndex, kf: bool) {
+        if !(kf && slot.as_ref().is_some_and(|s| s.value == v)) { *slot = Some(nv(v, f)); }
+    }
+    fn set_boost(c: &mut TrackedCar, raw: u8, f: FrameIndex, kf: bool) {
+        if !(kf && c.boost_raw.as_ref().is_some_and(|v| v.value == raw)) {
+            (c.boost_raw, c.boost) =
+                (Some(nv(raw, f)), Some(nv(f32::from(raw) * (100.0 / 255.0), f)));
+        }
+    }
+    fn same_v<T: PartialEq>(s: &Option<NetworkValue<T>>, v: &T) -> bool {
+        s.as_ref().is_some_and(|x| &x.value == v)
+    }
 impl NetworkBody {
-    /// Whether `body` repeats the already-stored rigid body bit-for-bit while moving (`|v| > 10 UU/s`).
-    /// UE3 replay keyframes re-emit actors' cached prior state for timeline scrubbing, so an unchanged moving
-    /// rigid body on a keyframe is a snapshot repeat rather than a new server physics update.
-    fn is_moving_duplicate(&self, body: &RigidBody) -> bool {
-        let Some(vel) = body.linear_velocity else {
-            return false;
-        };
-        let vel_arr = vector(vel);
-        let speed_sq = vel_arr[0] * vel_arr[0] + vel_arr[1] * vel_arr[1] + vel_arr[2] * vel_arr[2];
-        if !speed_sq.is_finite() || speed_sq <= 100.0 {
-            return false;
-        }
-        let r = body.rotation;
-        self.position
-            .as_ref()
-            .is_some_and(|p| p.value == vector(body.location))
-            && self
-                .rotation
-                .as_ref()
-                .is_some_and(|q| q.value == [r.x, r.y, r.z, r.w])
-            && self
-                .sleeping
-                .as_ref()
-                .is_some_and(|s| s.value == body.sleeping)
-            && self
-                .linear_velocity
-                .as_ref()
-                .is_some_and(|v| v.value == vel_arr)
-            && self.angular_velocity_raw.as_ref().map(|w| w.value)
-                == body.angular_velocity.map(vector)
+    fn is_moving_duplicate(&self, b: &RigidBody) -> bool {
+        let Some(vel) = b.linear_velocity else { return false };
+        let v = vec3(vel);
+        let sq = v[0] * v[0] + v[1] * v[1] + v[2] * v[2];
+        if !sq.is_finite() || sq <= 100.0 { return false; }
+        let r = b.rotation;
+        same_v(&self.position, &vec3(b.location)) && same_v(&self.rotation, &[r.x, r.y, r.z, r.w])
+            && same_v(&self.sleeping, &b.sleeping) && same_v(&self.linear_velocity, &v)
+            && self.angular_velocity_raw.as_ref().map(|w| w.value) == b.angular_velocity.map(vec3)
     }
-
-    fn update(&mut self, body: &RigidBody, frame: FrameIndex) {
-        self.position = Some(NetworkValue::replay(vector(body.location), frame));
-        let r = body.rotation;
-        self.rotation = Some(NetworkValue::replay([r.x, r.y, r.z, r.w], frame));
-        self.sleeping = Some(NetworkValue::replay(body.sleeping, frame));
-        if let Some(velocity) = body.linear_velocity {
-            self.linear_velocity = Some(NetworkValue::replay(vector(velocity), frame));
-        }
-        if let Some(velocity) = body.angular_velocity {
-            self.angular_velocity_raw = Some(NetworkValue::replay(vector(velocity), frame));
-        }
+    fn update(&mut self, b: &RigidBody, f: FrameIndex) {
+        let r = b.rotation;
+        (self.position, self.rotation, self.sleeping) = (
+            Some(nv(vec3(b.location), f)), Some(nv([r.x, r.y, r.z, r.w], f)),
+            Some(nv(b.sleeping, f)),
+        );
+        if let Some(v) = b.linear_velocity { self.linear_velocity = Some(nv(vec3(v), f)); }
+        if let Some(a) = b.angular_velocity { self.angular_velocity_raw = Some(nv(vec3(a), f)); }
     }
 }
-
 impl SpawnPose {
-    /// The spawn of a car actor from its creation trajectory. The heading is boxcars' `pitch` field (in
-    /// 1/256 turns); a trajectory that also yaws or rolls by more than one step keeps its location only.
-    fn from_trajectory(trajectory: &Trajectory, frame: FrameIndex) -> Option<Self> {
-        let location = trajectory.location?;
-        let rotation = trajectory.rotation.as_ref().and_then(|r| {
-            let level = |v: Option<i8>| v.is_none_or(|v| v.abs() <= 1);
-            (level(r.yaw) && level(r.roll)).then(|| {
-                let angle = f32::from(r.pitch.unwrap_or(0)) * std::f32::consts::PI / 128.0;
-                [0.0, 0.0, (angle / 2.0).sin(), (angle / 2.0).cos()]
+    fn from_trajectory(traj: &Trajectory, frame: FrameIndex) -> Option<Self> {
+        let loc = traj.location?;
+        let rotation = traj.rotation.as_ref().and_then(|r| {
+            let lvl = |v: Option<i8>| v.is_none_or(|v| v.abs() <= 1);
+            (lvl(r.yaw) && lvl(r.roll)).then(|| {
+                let a = f32::from(r.pitch.unwrap_or(0)) * std::f32::consts::PI / 128.0;
+                [0.0, 0.0, (a / 2.0).sin(), (a / 2.0).cos()]
             })
         });
-        Some(Self {
-            position: [location.x as f32, location.y as f32, location.z as f32],
-            rotation,
-            frame,
-        })
+        Some(mk!(Self => position = [loc.x as f32, loc.y as f32, loc.z as f32];
+            rotation = rotation; frame = frame))
     }
 }
-
 impl Tracker {
     pub(super) fn delete(&mut self, id: ActorId) {
-        let Some(actor) = self.actors.remove(&id) else {
-            return;
-        };
+        let Some(actor) = self.actors.remove(&id) else { return };
         match actor.kind {
             ActorKind::Car => {
-                self.cars.remove(&id);
-                self.components.retain(|_, car| *car != id);
-                // A recycled actor id must inherit neither the old car's counter nor its demolition.
-                self.dodges_refreshed.remove(&id);
-                self.demolished_at.remove(&id);
+                self.cars.remove(&id); self.components.retain(|_, c| *c != id);
+                self.dodges_refreshed.remove(&id); self.demolished_at.remove(&id);
             }
-            ActorKind::Ball => {
-                if self.ball.as_ref().is_some_and(|(ball, _)| *ball == id) {
-                    self.ball = None;
-                }
-            }
+            ActorKind::Ball => if self.ball.as_ref().is_some_and(|(b, _)| *b == id) {
+                self.ball = None;
+            },
             ActorKind::Player => {
                 self.players.remove(&id);
-                // Cars must not keep linking to a player actor id that can be reused.
-                for car in self.cars.values_mut() {
-                    if car.player_actor == Some(id) {
-                        car.player_actor = None;
-                        car.player_link_active = false;
-                        self.diagnostics.players_deleted_with_cars += 1;
-                    }
+                for c in self.cars.values_mut().filter(|c| c.player_actor == Some(id)) {
+                    (c.player_actor, c.player_link_active) = (None, false);
+                    self.diagnostics.players_deleted_with_cars += 1;
                 }
                 self.player_owner.remove(&id);
             }
-            ActorKind::Component(_) => {
-                self.components.remove(&id);
-            }
-            ActorKind::Pad(_) => {
-                // A recycled actor id must not inherit the old pad's counter.
-                self.pad_reported.remove(&id);
-            }
+            ActorKind::Component(_) => { self.components.remove(&id); }
+            ActorKind::Pad(_) => { self.pad_reported.remove(&id); }
             ActorKind::Team(_) | ActorKind::GameEvent | ActorKind::Other => {}
         }
     }
-
     pub(super) fn announce(
-        &mut self,
-        id: ActorId,
-        class: &str,
-        frame: FrameIndex,
-        trajectory: &Trajectory,
+        &mut self, id: ActorId, class: &str, frame: FrameIndex, traj: &Trajectory,
     ) {
-        if let Some(existing) = self.actors.get(&id) {
-            if existing.class == class {
-                self.diagnostics.repeated_actor_announcements += 1;
-                return;
-            }
-            self.diagnostics.actor_class_replacements += 1;
-            self.delete(id);
+        if let Some(ex) = self.actors.get(&id) {
+            if ex.class == class { self.diagnostics.repeated_actor_announcements += 1; return; }
+            self.diagnostics.actor_class_replacements += 1; self.delete(id);
         }
         let kind = classify(class);
         match kind {
             ActorKind::Car => {
-                self.cars.insert(
-                    id,
-                    TrackedCar {
-                        created: frame,
-                        spawn: SpawnPose::from_trajectory(trajectory, frame),
-                        ..TrackedCar::default()
-                    },
-                );
+                let c = mk!(TrackedCar => created = frame;
+                    spawn = SpawnPose::from_trajectory(traj, frame); ..Default::default());
+                self.cars.insert(id, c);
             }
             ActorKind::Ball => self.ball = Some((id, NetworkBody::default())),
-            ActorKind::Player => {
-                self.players.insert(id, TrackedPlayer::default());
-            }
+            ActorKind::Player => { self.players.insert(id, TrackedPlayer::default()); }
             _ => {}
         }
-        self.actors.insert(
-            id,
-            Actor {
-                class: class.to_owned(),
-                kind,
-            },
-        );
+        self.actors.insert(id, mk!(Actor => class = class.to_owned(); kind = kind));
     }
-
-    /// The first pass over a frame's updates: links between actors and player identity, so that the second
-    /// pass finds every car's player and every component's car.
     pub(super) fn link(
-        &mut self,
-        actor: ActorId,
-        property: &str,
-        attribute: &Attribute,
-        frame: FrameIndex,
+        &mut self, actor: ActorId, property: &str, attr: &Attribute, frame: FrameIndex,
     ) {
+        macro_rules! pl_set { ($p:ident $f:ident $e:expr) => {
+            if let (Some(p), Attribute::$p(v)) = (self.players.get_mut(&actor), attr) {
+                p.$f = $e(v);
+            }
+        }; }
         match property {
             PAWN_PLAYER => {
-                if let (Some(car), Attribute::ActiveActor(link)) =
-                    (self.cars.get_mut(&actor), attribute)
-                {
-                    car.player_link_active = link.active;
-                    if link.active {
-                        let player = actor_id(link.actor);
-                        car.player_actor = Some(player);
-                        let life = CarLife {
-                            actor,
-                            created: car.created,
-                        };
-                        // A car life that takes over a player another car life had is a replacement.
-                        if let Some(previous) = self.player_owner.insert(player, life)
-                            && previous != life
-                        {
+                if let (Some(c), Attribute::ActiveActor(l)) = (self.cars.get_mut(&actor), attr) {
+                    c.player_link_active = l.active;
+                    if l.active {
+                        let (pl, life) = (
+                            actor_id(l.actor),
+                            mk!(CarLife => actor = actor; created = c.created),
+                        );
+                        c.player_actor = Some(pl);
+                        if let Some(prev) = self.player_owner.insert(pl, life) && prev != life {
                             self.diagnostics.replacement_cars_linked += 1;
-                            if car.created != frame {
+                            if c.created != frame {
                                 self.diagnostics.replacement_cars_linked_after_creation += 1;
                             }
                         }
                     }
                 }
             }
-            PLAYER_TEAM => {
-                if let Some(player) = self.players.get_mut(&actor) {
-                    player.team_actor = linked_actor(attribute);
-                }
-            }
-            COMPONENT_VEHICLE => match linked_actor(attribute) {
-                Some(car) => {
-                    self.components.insert(actor, car);
-                }
-                None => {
-                    self.components.remove(&actor);
-                }
+            PLAYER_TEAM => if let Some(p) = self.players.get_mut(&actor) {
+                p.team_actor = linked_actor(attr);
             },
-            PLAYER_UNIQUE_ID => {
-                if let (Some(player), Attribute::UniqueId(id)) =
-                    (self.players.get_mut(&actor), attribute)
-                {
-                    player.unique_id = serde_json::to_string(id).ok();
-                }
-            }
-            PLAYER_ID => {
-                if let (Some(player), Attribute::Int(id)) =
-                    (self.players.get_mut(&actor), attribute)
-                {
-                    player.player_id = Some(*id);
-                }
-            }
-            PLAYER_NAME => {
-                if let (Some(player), Attribute::String(name)) =
-                    (self.players.get_mut(&actor), attribute)
-                {
-                    player.name = Some(name.clone());
-                }
-            }
+            COMPONENT_VEHICLE => match linked_actor(attr) {
+                Some(car) => { self.components.insert(actor, car); }
+                None => { self.components.remove(&actor); }
+            },
+            PLAYER_UNIQUE_ID => pl_set!(UniqueId unique_id |id| serde_json::to_string(id).ok()),
+            PLAYER_ID => pl_set!(Int player_id |id: &i32| Some(*id)),
+            PLAYER_NAME => pl_set!(String name |nm: &String| Some(nm.clone())),
             _ => {}
         }
     }
-
-    /// The second pass over a frame's updates: the values themselves. On a UE3 replay keyframe
-    /// (`is_keyframe`), unchanged cached properties re-emitted for seeking do not advance their update frame.
-    #[allow(clippy::too_many_arguments)]
+    fn obs_rb(&mut self, a: ActorId, b: &RigidBody, fr: FrameIndex, kf: bool) {
+        let body = match self.actors.get(&a).map(|x| &x.kind) {
+            Some(ActorKind::Car) => self.cars.get_mut(&a).map(|c| &mut c.body),
+            Some(ActorKind::Ball) => self.ball.as_mut().filter(|(bl, _)| *bl == a).map(|(_, s)| s),
+            _ => { self.diagnostics.unknown_actor_updates += 1; return; }
+        };
+        if let Some(st) = body && !(kf && st.is_moving_duplicate(b)) { st.update(b, fr); }
+    }
+    fn obs_comp(&mut self, a: ActorId, raw: u8, fr: FrameIndex, kf: bool) {
+        let Some(&ActorKind::Component(comp)) = self.actors.get(&a).map(|x| &x.kind) else { return };
+        let Some(c) = self.comp_car(a) else { return };
+        let slot = match comp {
+            Component::Boost => &mut c.inputs.boost_active_raw,
+            Component::Jump => &mut c.inputs.jump_active_raw,
+            Component::DoubleJump => &mut c.inputs.double_jump_active_raw,
+            Component::Dodge => &mut c.inputs.dodge_active_raw,
+            Component::FlipCar => &mut c.inputs.flip_car_active_raw,
+        };
+        set_kf(slot, raw, fr, kf);
+    }
+    fn obs_pad(&mut self, a: ActorId, p: &boxcars::PickupNew, rep: &mut FrameReports) {
+        let pad_name = match self.actors.get(&a).map(|x| &x.kind) {
+            Some(ActorKind::Pad(n)) => Some(n.clone()),
+            _ => None,
+        };
+        let counts = p.instigator.is_some() && p.picked_up != 255;
+        let repeat = counts && self.pad_reported.get(&a) == Some(&p.picked_up);
+        if counts { self.pad_reported.insert(a, p.picked_up); }
+        rep.pad_records.push(mk!(PadRecord => pad = a; pad_name = pad_name;
+            instigator_car = p.instigator.map(actor_id);
+            picked_up_raw = p.picked_up; repeat = repeat));
+    }
     pub(super) fn observe(
-        &mut self,
-        actor: ActorId,
-        property: &str,
-        attribute: &Attribute,
-        state_names: &[String],
-        frame: FrameIndex,
-        is_keyframe: bool,
-        reports: &mut FrameReports,
+        &mut self, actor: ActorId, property: &str, attr: &Attribute,
+        state_names: &[String], (fr, kf): (FrameIndex, bool), rep: &mut FrameReports,
     ) {
-        let FrameReports {
-            events,
-            pad_records,
-        } = reports;
+        macro_rules! on {
+            (car $p:ident $f:ident $e:expr) => {
+                if let (Some(c), Attribute::$p(x)) = (self.cars.get_mut(&actor), attr) {
+                    set_kf(&mut c.inputs.$f, $e(x), fr, kf);
+                }
+            };
+            (comp $p:ident $f:ident $e:expr) => {
+                if let (Some(c), Attribute::$p(x)) = (self.comp_car(actor), attr) {
+                    set_kf(&mut c.inputs.$f, $e(x), fr, kf);
+                }
+            };
+            (bst $p:ident $e:expr) => {
+                if let (Some(c), Attribute::$p(x)) = (self.comp_car(actor), attr) {
+                    set_boost(c, $e(x), fr, kf);
+                }
+            };
+            (demo $r:expr; $ac:expr; $vc:expr; $ap:expr; $sd:expr; $av:expr; $vv:expr) => {
+                rep.events.push(mk!(NetworkEvent::Demolition =>
+                    report = $r; attacker_car = $ac; victim_car = $vc; attacker_player = $ap;
+                    self_demolition = $sd; attacker_velocity_raw = vec3($av);
+                    victim_velocity_raw = vec3($vv); repeat = false
+                ))
+            };
+            (fx $p:ident $r:ident) => {
+                if let Attribute::$p(d) = attr {
+                    let (a, v) = (d.attacker_flag.then_some(actor_id(d.attacker)),
+                        d.victim_flag.then_some(actor_id(d.victim)));
+                    on!(demo DemolitionReport::$r; a; v; None; false;
+                        d.attack_velocity; d.victim_velocity);
+                }
+            };
+            (pl $p:ident $body:expr) => {
+                if let (Some(p), Attribute::$p(x)) = (self.players.get_mut(&actor), attr) {
+                    $body(p, x);
+                }
+            };
+            (opt $slot:ident $p:ident) => {
+                if let Attribute::$p(v) = attr { self.$slot = Some(nv(*v, fr)); }
+            };
+        }
         match property {
-            RIGID_BODY => {
-                if let Attribute::RigidBody(body) = attribute {
-                    match self.actors.get(&actor).map(|a| &a.kind) {
-                        Some(ActorKind::Car) => {
-                            if let Some(car) = self.cars.get_mut(&actor)
-                                && !(is_keyframe && car.body.is_moving_duplicate(body))
-                            {
-                                car.body.update(body, frame);
-                            }
-                        }
-                        Some(ActorKind::Ball) => {
-                            if let Some((ball, state)) = self.ball.as_mut()
-                                && *ball == actor
-                                && !(is_keyframe && state.is_moving_duplicate(body))
-                            {
-                                state.update(body, frame);
-                            }
-                        }
-                        _ => self.diagnostics.unknown_actor_updates += 1,
-                    }
+            RIGID_BODY => if let Attribute::RigidBody(b) = attr { self.obs_rb(actor, b, fr, kf); },
+            THROTTLE => on!(car Byte throttle |x: &u8| axis(*x)),
+            STEER => on!(car Byte steer |x: &u8| axis(*x)),
+            HANDBRAKE => on!(car Boolean handbrake |x: &bool| *x),
+            BOOST_AMOUNT => on!(bst Byte |x: &u8| *x),
+            BOOST => on!(bst ReplicatedBoost |b: &boxcars::ReplicatedBoost| b.boost_amount),
+            DODGE_TORQUE => on!(comp Location dodge_torque_raw |t: &Vector3f| vec3(*t)),
+            COMPONENT_ACTIVE => if let Attribute::Byte(raw) = attr {
+                self.obs_comp(actor, *raw, fr, kf);
+            },
+            TEAM_SCORE => if let (Some(Actor { kind: ActorKind::Team(t), .. }), Attribute::Int(s)) =
+                (self.actors.get(&actor), attr)
+            { self.team_scores[usize::from(t.number())] = Some(nv(*s, fr)); },
+            SECONDS_REMAINING => on!(opt seconds_remaining Int),
+            OVERTIME => on!(opt overtime Boolean),
+            GAME_STATE => if let Attribute::Int(i) = attr
+                && let Some(nm) = usize::try_from(*i).ok().and_then(|u| state_names.get(u))
+            {
+                let st = GameState::from_name(nm);
+                if !matches!(st, GameState::PostGoalScored | GameState::ReplayPlayback) {
+                    self.scored_on_this_pause.clear();
                 }
-            }
-            THROTTLE => {
-                if let (Some(car), Attribute::Byte(raw)) = (self.cars.get_mut(&actor), attribute) {
-                    let value = control_axis(*raw);
-                    if !(is_keyframe
-                        && car
-                            .inputs
-                            .throttle
-                            .as_ref()
-                            .is_some_and(|v| v.value == value))
-                    {
-                        car.inputs.throttle = Some(NetworkValue::replay(value, frame));
-                    }
-                }
-            }
-            STEER => {
-                if let (Some(car), Attribute::Byte(raw)) = (self.cars.get_mut(&actor), attribute) {
-                    let value = control_axis(*raw);
-                    if !(is_keyframe && car.inputs.steer.as_ref().is_some_and(|v| v.value == value))
-                    {
-                        car.inputs.steer = Some(NetworkValue::replay(value, frame));
-                    }
-                }
-            }
-            HANDBRAKE => {
-                if let (Some(car), Attribute::Boolean(on)) = (self.cars.get_mut(&actor), attribute)
-                    && !(is_keyframe
-                        && car
-                            .inputs
-                            .handbrake
-                            .as_ref()
-                            .is_some_and(|v| v.value == *on))
-                {
-                    car.inputs.handbrake = Some(NetworkValue::replay(*on, frame));
-                }
-            }
-            BOOST_AMOUNT => {
-                if let (Some(car), Attribute::Byte(raw)) = (self.component_car(actor), attribute)
-                    && !(is_keyframe && car.boost_raw.as_ref().is_some_and(|v| v.value == *raw))
-                {
-                    car.boost_raw = Some(NetworkValue::replay(*raw, frame));
-                    car.boost = Some(NetworkValue::replay(boost_amount(*raw), frame));
-                }
-            }
-            BOOST => {
-                if let (Some(car), Attribute::ReplicatedBoost(boost)) =
-                    (self.component_car(actor), attribute)
-                    && !(is_keyframe
-                        && car
-                            .boost_raw
-                            .as_ref()
-                            .is_some_and(|v| v.value == boost.boost_amount))
-                {
-                    car.boost_raw = Some(NetworkValue::replay(boost.boost_amount, frame));
-                    car.boost = Some(NetworkValue::replay(
-                        boost_amount(boost.boost_amount),
-                        frame,
-                    ));
-                }
-            }
-            COMPONENT_ACTIVE => {
-                let component = match self.actors.get(&actor).map(|a| &a.kind) {
-                    Some(ActorKind::Component(component)) => *component,
-                    _ => return,
-                };
-                if let (Some(car), Attribute::Byte(raw)) = (self.component_car(actor), attribute) {
-                    let counter = match component {
-                        Component::Boost => &mut car.inputs.boost_active_raw,
-                        Component::Jump => &mut car.inputs.jump_active_raw,
-                        Component::DoubleJump => &mut car.inputs.double_jump_active_raw,
-                        Component::Dodge => &mut car.inputs.dodge_active_raw,
-                        Component::FlipCar => &mut car.inputs.flip_car_active_raw,
-                    };
-                    if !(is_keyframe && counter.as_ref().is_some_and(|v| v.value == *raw)) {
-                        *counter = Some(NetworkValue::replay(*raw, frame));
-                    }
-                }
-            }
-            DODGE_TORQUE => {
-                if let (Some(car), Attribute::Location(torque)) =
-                    (self.component_car(actor), attribute)
-                {
-                    let value = vector(*torque);
-                    if !(is_keyframe
-                        && car
-                            .inputs
-                            .dodge_torque_raw
-                            .as_ref()
-                            .is_some_and(|v| v.value == value))
-                    {
-                        car.inputs.dodge_torque_raw = Some(NetworkValue::replay(value, frame));
-                    }
-                }
-            }
-            TEAM_SCORE => {
-                if let (
-                    Some(Actor {
-                        kind: ActorKind::Team(team),
-                        ..
-                    }),
-                    Attribute::Int(score),
-                ) = (self.actors.get(&actor), attribute)
-                {
-                    self.team_scores[usize::from(team.number())] =
-                        Some(NetworkValue::replay(*score, frame));
-                }
-            }
-            SECONDS_REMAINING => {
-                if let Attribute::Int(seconds) = attribute {
-                    self.seconds_remaining = Some(NetworkValue::replay(*seconds, frame));
-                }
-            }
-            OVERTIME => {
-                if let Attribute::Boolean(overtime) = attribute {
-                    self.overtime = Some(NetworkValue::replay(*overtime, frame));
-                }
-            }
-            GAME_STATE => {
-                if let Attribute::Int(index) = attribute
-                    && let Some(name) = usize::try_from(*index)
-                        .ok()
-                        .and_then(|i| state_names.get(i))
-                {
-                    let state = GameState::from_name(name);
-                    if !matches!(state, GameState::PostGoalScored | GameState::ReplayPlayback) {
-                        self.scored_on_this_pause.clear();
-                    }
-                    self.game_state = Some(NetworkValue::replay(state, frame));
-                }
-            }
-            SCORED_ON_TEAM => {
-                if let Attribute::Byte(number) = attribute
-                    && let Some(team) = Team::from_number(*number)
-                    && !self.scored_on_this_pause.contains(&team)
-                {
-                    self.scored_on_this_pause.push(team);
-                    events.push(NetworkEvent::GoalScoredOn { team });
-                }
-            }
+                self.game_state = Some(nv(st, fr));
+            },
+            SCORED_ON_TEAM => if let Attribute::Byte(n) = attr
+                && let Some(team) = Team::from_number(*n)
+                && !self.scored_on_this_pause.contains(&team)
+            {
+                self.scored_on_this_pause.push(team);
+                rep.events.push(NetworkEvent::GoalScoredOn { team });
+            },
             MUTATOR_INDEX | BALL_GRAVITY_SCALE | BALL_MAX_SPEED_SCALE | MAX_NUM_JUMPS => {
-                let value = match attribute {
+                let v = match attr {
                     Attribute::Int(v) => Some(v.to_string()),
                     Attribute::Float(v) => Some(v.to_string()),
                     _ => None,
                 };
-                if let Some(value) = value {
-                    let seen = self
-                        .diagnostics
-                        .game_settings
-                        .entry(property.to_owned())
-                        .or_default();
-                    if !seen.contains(&value) {
-                        seen.push(value);
+                if let Some(v) = v {
+                    let seen = self.diagnostics.game_settings
+                        .entry(property.to_owned()).or_default();
+                    if !seen.contains(&v) { seen.push(v); }
+                }
+            }
+            DODGES_REFRESHED => if let Attribute::Int(cnt) = attr
+                && self.dodges_refreshed.insert(actor, *cnt).is_some_and(|b| *cnt > b)
+            { rep.events.push(NetworkEvent::FlipReset { car: actor, count: *cnt }); },
+            DEMOLISH_EXTENDED => if let Attribute::DemolishExtended(d) = attr {
+                let act = |a: &boxcars::ActiveActor| a.active.then_some(actor_id(a.actor));
+                on!(demo DemolitionReport::Extended; act(&d.attacker); act(&d.victim);
+                    act(&d.attacker_pri); d.self_demolish; d.attacker_velocity; d.victim_velocity);
+            },
+            DEMOLISH => on!(fx Demolish Plain),
+            DEMOLISH_GOAL_EXPLOSION => on!(fx DemolishFx GoalExplosion),
+            PAD_PICKUP => if let Attribute::PickupNew(p) = attr { self.obs_pad(actor, p, rep); },
+            PLAYER_PING =>
+                on!(pl Byte |p: &mut TrackedPlayer, x: &u8| p.ping_raw = Some(nv(*x, fr))),
+            PLAYER_LOADOUTS =>
+                on!(pl TeamLoadout |p: &mut TrackedPlayer, l: &boxcars::TeamLoadout| {
+                    p.body_product_ids = [Some(nv(l.blue.body, fr)), Some(nv(l.orange.body, fr))];
+                }),
+            _ => {
+                macro_rules! stats { ($($p:ident => $f:ident)*) => {
+                    match property {
+                        $($p => self.player_stat(actor, attr, fr, |s| &mut s.$f),)* _ => {}
                     }
+                }; }
+                stats! {
+                    PLAYER_MATCH_SCORE => match_score PLAYER_GOALS => goals
+                    PLAYER_ASSISTS => assists PLAYER_SAVES => saves PLAYER_SHOTS => shots
+                    PLAYER_DEMOLITIONS => demolitions PLAYER_EPIC_SAVES => epic_saves
+                    PLAYER_CLEARS => clears PLAYER_CENTERS => centers
+                    PLAYER_AERIAL_HITS => aerial_hits PLAYER_FIRST_TOUCHES => first_touches
+                    PLAYER_CROSSBAR_HITS => crossbar_hits PLAYER_BICYCLE_HITS => bicycle_hits
+                    PLAYER_JUGGLE_HITS => juggle_hits PLAYER_FLIP_RESETS => flip_resets
+                    PLAYER_TIMES_DEMOLISHED => times_demolished
                 }
             }
-            DODGES_REFRESHED => {
-                if let Attribute::Int(count) = attribute {
-                    let before = self.dodges_refreshed.insert(actor, *count);
-                    if before.is_some_and(|before| *count > before) {
-                        events.push(NetworkEvent::FlipReset {
-                            car: actor,
-                            count: *count,
-                        });
-                    }
-                }
-            }
-            DEMOLISH_EXTENDED => {
-                if let Attribute::DemolishExtended(d) = attribute {
-                    let active = |a: &boxcars::ActiveActor| a.active.then_some(actor_id(a.actor));
-                    events.push(NetworkEvent::Demolition {
-                        report: DemolitionReport::Extended,
-                        attacker_car: active(&d.attacker),
-                        victim_car: active(&d.victim),
-                        attacker_player: active(&d.attacker_pri),
-                        self_demolition: d.self_demolish,
-                        attacker_velocity_raw: vector(d.attacker_velocity),
-                        victim_velocity_raw: vector(d.victim_velocity),
-                        repeat: false,
-                    });
-                }
-            }
-            DEMOLISH => {
-                if let Attribute::Demolish(d) = attribute {
-                    events.push(NetworkEvent::Demolition {
-                        report: DemolitionReport::Plain,
-                        attacker_car: d.attacker_flag.then_some(actor_id(d.attacker)),
-                        victim_car: d.victim_flag.then_some(actor_id(d.victim)),
-                        attacker_player: None,
-                        self_demolition: false,
-                        attacker_velocity_raw: vector(d.attack_velocity),
-                        victim_velocity_raw: vector(d.victim_velocity),
-                        repeat: false,
-                    });
-                }
-            }
-            DEMOLISH_GOAL_EXPLOSION => {
-                if let Attribute::DemolishFx(d) = attribute {
-                    events.push(NetworkEvent::Demolition {
-                        report: DemolitionReport::GoalExplosion,
-                        attacker_car: d.attacker_flag.then_some(actor_id(d.attacker)),
-                        victim_car: d.victim_flag.then_some(actor_id(d.victim)),
-                        attacker_player: None,
-                        self_demolition: false,
-                        attacker_velocity_raw: vector(d.attack_velocity),
-                        victim_velocity_raw: vector(d.victim_velocity),
-                        repeat: false,
-                    });
-                }
-            }
-            PAD_PICKUP => {
-                if let Attribute::PickupNew(pickup) = attribute {
-                    let pad_name = match self.actors.get(&actor).map(|a| &a.kind) {
-                        Some(ActorKind::Pad(name)) => Some(name.clone()),
-                        _ => None,
-                    };
-                    let counts = pickup.instigator.is_some() && pickup.picked_up != 255;
-                    let repeat = counts && self.pad_reported.get(&actor) == Some(&pickup.picked_up);
-                    if counts {
-                        self.pad_reported.insert(actor, pickup.picked_up);
-                    }
-                    pad_records.push(PadRecord {
-                        pad: actor,
-                        pad_name,
-                        instigator_car: pickup.instigator.map(actor_id),
-                        picked_up_raw: pickup.picked_up,
-                        repeat,
-                    });
-                }
-            }
-            PLAYER_PING => {
-                if let (Some(player), Attribute::Byte(ping)) =
-                    (self.players.get_mut(&actor), attribute)
-                {
-                    player.ping_raw = Some(NetworkValue::replay(*ping, frame));
-                }
-            }
-            PLAYER_LOADOUTS => {
-                if let (Some(player), Attribute::TeamLoadout(loadouts)) =
-                    (self.players.get_mut(&actor), attribute)
-                {
-                    player.body_product_ids = [
-                        Some(NetworkValue::replay(loadouts.blue.body, frame)),
-                        Some(NetworkValue::replay(loadouts.orange.body, frame)),
-                    ];
-                }
-            }
-            PLAYER_MATCH_SCORE => self.player_stat(actor, attribute, frame, |s| &mut s.match_score),
-            PLAYER_GOALS => self.player_stat(actor, attribute, frame, |s| &mut s.goals),
-            PLAYER_ASSISTS => self.player_stat(actor, attribute, frame, |s| &mut s.assists),
-            PLAYER_SAVES => self.player_stat(actor, attribute, frame, |s| &mut s.saves),
-            PLAYER_SHOTS => self.player_stat(actor, attribute, frame, |s| &mut s.shots),
-            PLAYER_DEMOLITIONS => self.player_stat(actor, attribute, frame, |s| &mut s.demolitions),
-            PLAYER_EPIC_SAVES => self.player_stat(actor, attribute, frame, |s| &mut s.epic_saves),
-            PLAYER_CLEARS => self.player_stat(actor, attribute, frame, |s| &mut s.clears),
-            PLAYER_CENTERS => self.player_stat(actor, attribute, frame, |s| &mut s.centers),
-            PLAYER_AERIAL_HITS => self.player_stat(actor, attribute, frame, |s| &mut s.aerial_hits),
-            PLAYER_FIRST_TOUCHES => {
-                self.player_stat(actor, attribute, frame, |s| &mut s.first_touches)
-            }
-            PLAYER_CROSSBAR_HITS => {
-                self.player_stat(actor, attribute, frame, |s| &mut s.crossbar_hits)
-            }
-            PLAYER_BICYCLE_HITS => {
-                self.player_stat(actor, attribute, frame, |s| &mut s.bicycle_hits)
-            }
-            PLAYER_JUGGLE_HITS => self.player_stat(actor, attribute, frame, |s| &mut s.juggle_hits),
-            PLAYER_FLIP_RESETS => self.player_stat(actor, attribute, frame, |s| &mut s.flip_resets),
-            PLAYER_TIMES_DEMOLISHED => {
-                self.player_stat(actor, attribute, frame, |s| &mut s.times_demolished)
-            }
-            _ => {}
         }
     }
-
-    /// The car a component actor belongs to.
-    fn component_car(&mut self, component: ActorId) -> Option<&mut TrackedCar> {
-        let car = *self.components.get(&component)?;
-        self.cars.get_mut(&car)
+    fn comp_car(&mut self, comp: ActorId) -> Option<&mut TrackedCar> {
+        let car = *self.components.get(&comp)?; self.cars.get_mut(&car)
     }
-
     fn player_stat(
-        &mut self,
-        actor: ActorId,
-        attribute: &Attribute,
-        frame: FrameIndex,
+        &mut self, actor: ActorId, attr: &Attribute, f: FrameIndex,
         field: impl FnOnce(&mut PlayerStats) -> &mut Option<NetworkValue<i32>>,
     ) {
-        if let (Some(player), Attribute::Int(value)) = (self.players.get_mut(&actor), attribute) {
-            *field(&mut player.stats) = Some(NetworkValue::replay(*value, frame));
+        if let (Some(p), Attribute::Int(v)) = (self.players.get_mut(&actor), attr) {
+            *field(&mut p.stats) = Some(nv(*v, f));
         }
     }
-
-    /// What the actors say at the end of a frame.
     pub(super) fn snapshot(
-        &mut self,
-        index: FrameIndex,
-        time: f32,
-        delta: f32,
-        reports: FrameReports,
+        &mut self, index: FrameIndex, time: f32, delta: f32, reports: FrameReports,
     ) -> NetworkFrame {
-        let FrameReports {
-            mut events,
-            pad_records,
-        } = reports;
-        for event in &mut events {
-            if let NetworkEvent::Demolition {
-                report,
-                victim_car: Some(victim),
-                repeat,
-                ..
-            } = event
+        let FrameReports { mut events, pad_records } = reports;
+        for ev in &mut events {
+            if let NetworkEvent::Demolition { report, victim_car: Some(v), repeat, .. } = ev
+                && *report != DemolitionReport::GoalExplosion
             {
-                if *report == DemolitionReport::GoalExplosion {
-                    continue;
-                }
-                *repeat = self
-                    .demolished_at
-                    .get(victim)
+                *repeat = self.demolished_at.get(v)
                     .is_some_and(|&at| time - at < DEMOLITION_REPEAT_WINDOW);
-                if !*repeat {
-                    self.demolished_at.insert(*victim, time);
-                }
+                if !*repeat { self.demolished_at.insert(*v, time); }
             }
         }
-        // A full clock means the match has not started: a score the replay has not sent yet is 0.
-        if self
-            .seconds_remaining
-            .as_ref()
-            .is_some_and(|clock| clock.value == 300)
-        {
-            for score in &mut self.team_scores {
-                if score.is_none() {
-                    *score = Some(NetworkValue {
-                        value: 0,
-                        frame: index,
-                        source: ValueSource::InferredMatchStart,
-                    });
-                }
+        if self.seconds_remaining.as_ref().is_some_and(|c| c.value == 300) {
+            for s in self.team_scores.iter_mut().filter(|s| s.is_none()) {
+                *s = Some(mk!(NetworkValue =>
+                    value = 0; frame = index; source = ValueSource::InferredMatchStart));
             }
         }
-        let mut players: Vec<NetworkPlayer> = self
-            .players
-            .iter()
-            .map(|(&actor, tracked)| NetworkPlayer {
-                actor,
-                key: PlayerKey(
-                    tracked
-                        .unique_id
-                        .clone()
-                        .or_else(|| tracked.player_id.map(|id| format!("player_id:{id}")))
-                        .unwrap_or_else(|| format!("actor:{}", actor.0)),
-                ),
-                name: tracked.name.clone(),
-                team: tracked
-                    .team_actor
-                    .and_then(|team| self.actors.get(&team))
-                    .and_then(|team| match team.kind {
-                        ActorKind::Team(team) => Some(team),
-                        _ => None,
-                    }),
-                body_product_ids: tracked.body_product_ids.clone(),
-                stats: tracked.stats.clone(),
-                ping_raw: tracked.ping_raw.clone(),
-            })
-            .collect();
-        players.sort_by_key(|player| player.actor);
-        for player in &players {
-            if let Some(previous) = self
-                .last_player_keys
-                .insert(player.actor, player.key.clone())
-                && previous != player.key
-            {
+        let mut players: Vec<NetworkPlayer> = self.players.iter().map(|(&actor, tp)| {
+            let key = tp.unique_id.clone()
+                .or_else(|| tp.player_id.map(|id| format!("player_id:{id}")))
+                .unwrap_or_else(|| format!("actor:{}", actor.0));
+            let team = tp.team_actor.and_then(|t| self.actors.get(&t)).and_then(|a| match a.kind {
+                ActorKind::Team(t) => Some(t),
+                _ => None,
+            });
+            mk!(NetworkPlayer => actor = actor; key = PlayerKey(key); name = tp.name.clone();
+                team = team; body_product_ids = tp.body_product_ids.clone();
+                stats = tp.stats.clone(); ping_raw = tp.ping_raw.clone())
+        }).collect();
+        players.sort_by_key(|p| p.actor);
+        for p in &players {
+            if self.last_player_keys.insert(p.actor, p.key.clone()).is_some_and(|pr| pr != p.key) {
                 self.diagnostics.player_key_changes += 1;
             }
         }
-        let by_actor: HashMap<ActorId, &NetworkPlayer> =
-            players.iter().map(|p| (p.actor, p)).collect();
-        let mut cars: Vec<NetworkCar> = self
-            .cars
-            .iter()
-            .map(|(&actor, tracked)| {
-                let player = tracked.player_actor.and_then(|id| by_actor.get(&id));
-                let team = player.and_then(|p| p.team);
-                NetworkCar {
-                    life: CarLife {
-                        actor,
-                        created: tracked.created,
-                    },
-                    player: player.map(|p| p.key.clone()),
-                    player_link_active: tracked.player_link_active,
-                    team,
-                    body_product_id: player.zip(team).and_then(|(p, team)| {
-                        p.body_product_ids[usize::from(team.number())].clone()
-                    }),
-                    body: tracked.body.clone(),
-                    boost: tracked.boost.clone(),
-                    boost_raw: tracked.boost_raw.clone(),
-                    inputs: tracked.inputs.clone(),
-                    spawn_pose: tracked
-                        .spawn
-                        .clone()
-                        .filter(|_| tracked.body.position.is_none()),
-                }
-            })
-            .collect();
-        cars.sort_by_key(|car| car.life.actor);
-        self.diagnostics.unlinked_car_frames +=
-            cars.iter().filter(|car| car.player.is_none()).count();
-        NetworkFrame {
-            index,
-            time,
-            delta,
-            ball: self.ball.as_ref().map(|(_, body)| body.clone()),
-            cars,
-            players,
-            team_scores: self.team_scores.clone(),
-            seconds_remaining: self.seconds_remaining.clone(),
-            overtime: self.overtime.clone(),
-            game_state: self.game_state.clone(),
-            events,
-            pad_records,
-        }
+        let by_a: HashMap<ActorId, &NetworkPlayer> = players.iter().map(|p| (p.actor, p)).collect();
+        let mut cars: Vec<NetworkCar> = self.cars.iter().map(|(&actor, tc)| {
+            let pl = tc.player_actor.and_then(|id| by_a.get(&id));
+            let team = pl.and_then(|p| p.team);
+            let bpi = pl.zip(team)
+                .and_then(|(p, t)| p.body_product_ids[usize::from(t.number())].clone());
+            mk!(NetworkCar => life = mk!(CarLife => actor = actor; created = tc.created);
+                player = pl.map(|p| p.key.clone()); player_link_active = tc.player_link_active;
+                team = team; body_product_id = bpi; body = tc.body.clone();
+                boost = tc.boost.clone(); boost_raw = tc.boost_raw.clone();
+                inputs = tc.inputs.clone();
+                spawn_pose = tc.spawn.clone().filter(|_| tc.body.position.is_none()))
+        }).collect();
+        cars.sort_by_key(|c| c.life.actor);
+        self.diagnostics.unlinked_car_frames += cars.iter().filter(|c| c.player.is_none()).count();
+        mk!(NetworkFrame => index = index; time = time; delta = delta;
+            ball = self.ball.as_ref().map(|(_, b)| b.clone()); cars = cars; players = players;
+            team_scores = self.team_scores.clone();
+            seconds_remaining = self.seconds_remaining.clone();
+            overtime = self.overtime.clone(); game_state = self.game_state.clone();
+            events = events; pad_records = pad_records)
     }
 }
+}
 
-/// Map names (lower case) measured on the train split: standard soccar arenas (Throwback, `Stadium_10A`,
-/// included). A map outside the list is reported as non-standard.
-const KNOWN_MAPS: [&str; 18] = [
-    "chn_stadium_p",
-    "eurostadium_dusk_p",
-    "eurostadium_night_p",
-    "eurostadium_p",
-    "ff_dusk_p",
-    "farm_grs_p",
-    "neotokyo_standard_p",
-    "park_rainy_p",
-    "stadium_10a_p",
-    "stadium_p",
-    "trainstation_dawn_p",
-    "trainstation_night_p",
-    "underwater_grs_p",
-    "utopiastadium_dusk_p",
-    "beach_night_p",
-    "cs_day_p",
-    "cs_p",
-    "woods_p",
-];
+const KNOWN_MAPS: &str = concat!(
+    "chn_stadium_p,eurostadium_dusk_p,eurostadium_night_p,eurostadium_p,ff_dusk_p,",
+    "farm_grs_p,neotokyo_standard_p,park_rainy_p,stadium_10a_p,stadium_p,",
+    "trainstation_dawn_p,trainstation_night_p,underwater_grs_p,utopiastadium_dusk_p,",
+    "beach_night_p,cs_day_p,cs_p,woods_p",
+);
 
-/// What makes a replay non-standard for the soccar arena replicar simulates: an unknown map, a game
-/// mutator index other than -1, a ball gravity or speed scale other than 1.
 pub(super) fn nonstandard_notes(
     map: Option<&str>,
     settings: &BTreeMap<String, Vec<String>>,
@@ -875,32 +479,25 @@ pub(super) fn nonstandard_notes(
     let mut notes = Vec::new();
     match map {
         None => notes.push("the replay header has no MapName".to_owned()),
-        Some(map) if !KNOWN_MAPS.contains(&map.to_lowercase().as_str()) => {
-            notes.push(format!(
-                "map {map} is not one of the maps measured on train"
-            ));
+        Some(m) if !KNOWN_MAPS.split(',').any(|k| k == m.to_lowercase()) => {
+            notes.push(format!("map {m} is not one of the maps measured on train"))
         }
         Some(_) => {}
     }
     for (name, values) in settings {
         if name == MAX_NUM_JUMPS {
-            // Not sent in standard matches (none of the corpus replays has it): its presence is the mutator.
-            for value in values {
+            for v in values {
                 notes.push(format!(
-                    "{name} = {value} (not sent in standard matches: a jump mutator)"
+                    "{name} = {v} (not sent in standard matches: a jump mutator)"
                 ));
             }
             continue;
         }
-        let standard = if name == MUTATOR_INDEX { "-1" } else { "1" };
-        let standard_value: f32 = standard.parse().unwrap_or(0.0);
-        for value in values {
-            let is_standard = value == standard
-                || value
-                    .parse::<f32>()
-                    .is_ok_and(|v| (v - standard_value).abs() < 1e-6);
-            if !is_standard {
-                notes.push(format!("{name} = {value} (standard {standard})"));
+        let std_s = if name == MUTATOR_INDEX { "-1" } else { "1" };
+        let std_v: f32 = std_s.parse().unwrap_or(0.0);
+        for v in values {
+            if !(v == std_s || v.parse::<f32>().is_ok_and(|x| (x - std_v).abs() < 1e-6)) {
+                notes.push(format!("{name} = {v} (standard {std_s})"));
             }
         }
     }
@@ -911,580 +508,185 @@ pub(super) fn nonstandard_notes(
 mod tests {
     use super::*;
 
-    fn no_trajectory() -> Trajectory {
-        Trajectory {
-            location: None,
-            rotation: None,
+    defs! {
+            fn nt() -> Trajectory { mk!(Trajectory => location = None; rotation = None) }
+            fn v3(x: f32, y: f32, z: f32) -> Vector3f { mk!(Vector3f => x = x; y = y; z = z) }
+            fn rb(x: f32, vx: f32) -> Attribute {
+                let q = mk!(boxcars::Quaternion => x = 0.0; y = 0.0; z = 0.0; w = 1.0);
+                Attribute::RigidBody(mk!(RigidBody =>
+                    sleeping = false; location = v3(x, 100.0, 200.0); rotation = q;
+                    linear_velocity = Some(v3(vx, 0.0, 0.0));
+                    angular_velocity = Some(v3(0.0, 1.0, 0.0))
+                ))
+            }
+            #[derive(Default)]
+            struct H(Tracker);
+            impl H {
+        fn obs(&mut self, a: i32, p: &str, attr: Attribute, fr: u32, kf: bool) -> FrameReports {
+            let mut r = FrameReports::default();
+            self.0.observe(ActorId(a), p, &attr, &[], (FrameIndex(fr), kf), &mut r);
+            r
         }
-    }
-
-    fn demolition(victim: i32) -> NetworkEvent {
-        NetworkEvent::Demolition {
-            report: DemolitionReport::Extended,
-            attacker_car: Some(ActorId(1)),
-            victim_car: Some(ActorId(victim)),
-            attacker_player: None,
-            self_demolition: false,
-            attacker_velocity_raw: [0.0; 3],
-            victim_velocity_raw: [0.0; 3],
-            repeat: false,
+        fn s(&mut self, a: i32, p: &str, attr: Attribute) -> FrameReports {
+            self.obs(a, p, attr, 0, false)
         }
-    }
-
-    fn repeat_of(frame: &NetworkFrame) -> bool {
-        match &frame.events[0] {
-            NetworkEvent::Demolition { repeat, .. } => *repeat,
-            _ => unreachable!(),
+        fn ann(&mut self, a: i32, cls: &str, fr: u32) {
+            self.0.announce(ActorId(a), cls, FrameIndex(fr), &nt());
         }
-    }
-
-    fn observe(
-        tracker: &mut Tracker,
-        actor: i32,
-        property: &str,
-        attribute: Attribute,
-    ) -> Vec<NetworkEvent> {
-        let mut reports = FrameReports::default();
-        tracker.observe(
-            ActorId(actor),
-            property,
-            &attribute,
-            &[],
-            FrameIndex(0),
-            false,
-            &mut reports,
-        );
-        reports.events
-    }
-
-    /// Only an increase over a value already seen is a flip reset: the first value, a value re-sent
-    /// unchanged, and a recycled actor id are not.
-    #[test]
-    fn flip_resets_are_increases_of_the_refresh_counter() {
-        let mut tracker = Tracker::default();
-        assert!(observe(&mut tracker, 5, DODGES_REFRESHED, Attribute::Int(0)).is_empty());
-        assert!(observe(&mut tracker, 5, DODGES_REFRESHED, Attribute::Int(0)).is_empty());
-        assert_eq!(
-            observe(&mut tracker, 5, DODGES_REFRESHED, Attribute::Int(1)),
-            [NetworkEvent::FlipReset {
-                car: ActorId(5),
-                count: 1
-            }]
-        );
-        assert!(observe(&mut tracker, 5, DODGES_REFRESHED, Attribute::Int(1)).is_empty());
-        // A car first seen with a nonzero total has no event for it: when it happened is unknown.
-        assert!(observe(&mut tracker, 6, DODGES_REFRESHED, Attribute::Int(3)).is_empty());
-        tracker.announce(
-            ActorId(5),
-            "Archetypes.Car.Car_Default",
-            FrameIndex(0),
-            &no_trajectory(),
-        );
-        tracker.delete(ActorId(5));
-        assert!(observe(&mut tracker, 5, DODGES_REFRESHED, Attribute::Int(1)).is_empty());
-    }
-
-    /// A spawn trajectory gives the car's location and, when it only turns the car about the vertical axis,
-    /// a heading: 64 is a quarter turn. A trajectory that also tilts the car keeps its location only.
-    #[test]
-    fn a_spawn_trajectory_gives_a_location_and_a_heading() {
-        let trajectory = |yaw, pitch, roll| Trajectory {
-            location: Some(boxcars::Vector3i {
-                x: 256,
-                y: -3840,
-                z: 36,
-            }),
-            rotation: Some(boxcars::Rotation { yaw, pitch, roll }),
-        };
-        let spawn =
-            SpawnPose::from_trajectory(&trajectory(Some(-1), Some(64), None), FrameIndex(7))
-                .unwrap();
-        assert_eq!(spawn.position, [256.0, -3840.0, 36.0]);
-        let [x, y, z, w] = spawn.rotation.unwrap();
-        let half = std::f32::consts::FRAC_1_SQRT_2;
-        assert!(x == 0.0 && y == 0.0 && (z - half).abs() < 1e-5 && (w - half).abs() < 1e-5);
-        let tilted =
-            SpawnPose::from_trajectory(&trajectory(Some(13), Some(90), Some(75)), FrameIndex(7));
-        assert!(tilted.unwrap().rotation.is_none());
-        assert!(SpawnPose::from_trajectory(&no_trajectory(), FrameIndex(7)).is_none());
-    }
-
-    /// A car taking over a player another car life had is a replacement (late when linked after its
-    /// creation); deleting a player actor clears the link of the cars that still point at it.
-    #[test]
-    fn replacement_cars_and_deleted_players_are_counted() {
-        let link = |tracker: &mut Tracker, car: i32, player: i32, frame: u32| {
-            tracker.link(
-                ActorId(car),
-                PAWN_PLAYER,
-                &Attribute::ActiveActor(boxcars::ActiveActor {
-                    active: true,
-                    actor: boxcars::ActorId(player),
-                }),
-                FrameIndex(frame),
+        fn link(&mut self, a: i32, p: &str, t: i32, fr: u32) {
+            let aa = Attribute::ActiveActor(
+                mk!(boxcars::ActiveActor => active = true; actor = boxcars::ActorId(t)),
             );
-        };
-        let mut tracker = Tracker::default();
-        tracker.announce(
-            ActorId(5),
-            "TAGame.Default__PRI_TA",
-            FrameIndex(0),
-            &no_trajectory(),
-        );
-        tracker.announce(
-            ActorId(1),
-            "Archetypes.Car.Car_Default",
-            FrameIndex(0),
-            &no_trajectory(),
-        );
-        link(&mut tracker, 1, 5, 0);
-        assert_eq!(tracker.diagnostics.replacement_cars_linked, 0);
-        tracker.announce(
-            ActorId(2),
-            "Archetypes.Car.Car_Default",
-            FrameIndex(10),
-            &no_trajectory(),
-        );
-        link(&mut tracker, 2, 5, 12);
-        assert_eq!(tracker.diagnostics.replacement_cars_linked, 1);
-        assert_eq!(
-            tracker.diagnostics.replacement_cars_linked_after_creation,
-            1
-        );
-        tracker.delete(ActorId(5));
-        assert_eq!(tracker.diagnostics.players_deleted_with_cars, 2);
-        assert!(
-            tracker
-                .cars
-                .values()
-                .all(|car| car.player_actor.is_none() && !car.player_link_active)
-        );
+            self.0.link(ActorId(a), p, &aa, FrameIndex(fr));
+        }
+        fn cpos(&self) -> FrameIndex {
+            self.0.cars[&ActorId(1)].body.position.as_ref().unwrap().frame
+        }
+        fn ping(&mut self, f: u32, a: i32) -> Option<(u8, FrameIndex)> {
+            let nf = self.0.snapshot(FrameIndex(f), 0.0, 0.0, FrameReports::default());
+            nf.players.iter().find(|p| p.actor == ActorId(a)).unwrap()
+                .ping_raw.as_ref().map(|p| (p.value, p.frame))
+        }
+        fn batch(
+            &mut self,
+            (fr, kf, cx, bx, bst, ba, da, thr, stq):
+                (u32, bool, f32, f32, u8, u8, u8, u8, Option<f32>),
+        ) {
+            self.obs(1, RIGID_BODY, rb(cx, 1000.0), fr, kf);
+            self.obs(2, RIGID_BODY, rb(bx, 500.0), fr, kf);
+            self.obs(10, BOOST_AMOUNT, Attribute::Byte(bst), fr, kf);
+            self.obs(10, COMPONENT_ACTIVE, Attribute::Byte(ba), fr, kf);
+            self.obs(11, COMPONENT_ACTIVE, Attribute::Byte(da), fr, kf);
+            self.obs(1, THROTTLE, Attribute::Byte(thr), fr, kf);
+            if let Some(y) = stq {
+                self.obs(11, DODGE_TORQUE, Attribute::Location(v3(0.0, y, 0.0)), fr, kf);
+            }
+        }
     }
-
-    #[test]
-    fn nonstandard_settings_and_unknown_maps_are_reported() {
-        let mut settings = BTreeMap::new();
-        settings.insert(MUTATOR_INDEX.to_owned(), vec!["-1".to_owned()]);
-        settings.insert(
-            BALL_GRAVITY_SCALE.to_owned(),
-            vec!["1".to_owned(), "0.5".to_owned()],
+    #[test] fn flip_resets_are_increases_of_the_refresh_counter() {
+        let mut h = H::default();
+        for (a, n, exp) in
+            [(5, 0, None), (5, 0, None), (5, 1, Some(1)), (5, 1, None), (6, 3, None)]
+        {
+            let want = exp.map_or_else(Vec::new, |count| vec![
+                NetworkEvent::FlipReset { car: ActorId(a), count },
+            ]);
+            assert_eq!(h.s(a, DODGES_REFRESHED, Attribute::Int(n)).events, want);
+        }
+        h.ann(5, "Archetypes.Car.Car_Default", 0);
+        h.0.delete(ActorId(5));
+        assert!(h.s(5, DODGES_REFRESHED, Attribute::Int(1)).events.is_empty());
+    }
+    #[test] fn a_spawn_trajectory_gives_a_location_and_a_heading() {
+        let tr = |yaw, pitch, roll| mk!(Trajectory =>
+            location = Some(mk!(boxcars::Vector3i => x = 256; y = -3840; z = 36));
+            rotation = Some(mk!(boxcars::Rotation => yaw = yaw; pitch = pitch; roll = roll))
         );
-        let notes = nonstandard_notes(Some("Stadium_P"), &settings);
-        assert_eq!(notes.len(), 1, "{notes:?}");
-        assert!(notes[0].contains("BallGravityScale = 0.5"));
-        assert!(
-            nonstandard_notes(Some("SomeNewMap_P"), &BTreeMap::new())[0].contains("SomeNewMap_P")
-        );
+        let sp = SpawnPose::from_trajectory(&tr(Some(-1), Some(64), None), FrameIndex(7)).unwrap();
+        let ([x, y, z, w], half) = (sp.rotation.unwrap(), std::f32::consts::FRAC_1_SQRT_2);
+        assert!(sp.position == [256.0, -3840.0, 36.0] && x == 0.0 && y == 0.0
+            && (z - half).abs() < 1e-5 && (w - half).abs() < 1e-5);
+        assert!(SpawnPose::from_trajectory(&tr(Some(13), Some(90), Some(75)), FrameIndex(7))
+            .unwrap().rotation.is_none());
+        assert!(SpawnPose::from_trajectory(&nt(), FrameIndex(7)).is_none());
+    }
+    #[test] fn replacement_cars_and_deleted_players_are_counted() {
+        let mut h = H::default();
+        h.ann(5, "TAGame.Default__PRI_TA", 0);
+        h.ann(1, "Archetypes.Car.Car_Default", 0);
+        h.link(1, PAWN_PLAYER, 5, 0);
+        assert_eq!(h.0.diagnostics.replacement_cars_linked, 0);
+        h.ann(2, "Archetypes.Car.Car_Default", 10);
+        h.link(2, PAWN_PLAYER, 5, 12);
+        let d = &h.0.diagnostics;
+        assert_eq!((d.replacement_cars_linked, d.replacement_cars_linked_after_creation), (1, 1));
+        h.0.delete(ActorId(5));
+        assert_eq!(h.0.diagnostics.players_deleted_with_cars, 2);
+        assert!(h.0.cars.values().all(|c| c.player_actor.is_none() && !c.player_link_active));
+    }
+    #[test] fn nonstandard_settings_and_unknown_maps_are_reported() {
+        let s = BTreeMap::from([(MUTATOR_INDEX.into(), vec!["-1".into()]),
+            (BALL_GRAVITY_SCALE.into(), vec!["1".into(), "0.5".into()])]);
+        let notes = nonstandard_notes(Some("Stadium_P"), &s);
+        assert!(notes.len() == 1 && notes[0].contains("BallGravityScale = 0.5"));
+        assert!(nonstandard_notes(Some("SomeNewMap_P"), &BTreeMap::new())[0]
+            .contains("SomeNewMap_P"));
         assert!(nonstandard_notes(Some("CS_P"), &BTreeMap::new()).is_empty());
-        let mutated = BTreeMap::from([(MUTATOR_INDEX.to_owned(), vec!["3".to_owned()])]);
-        assert_eq!(nonstandard_notes(Some("Stadium_P"), &mutated).len(), 1); // A jump mutator: the attribute is sent only when it is on.
-        let jumps = BTreeMap::from([(MAX_NUM_JUMPS.to_owned(), vec!["3".to_owned()])]);
-        assert_eq!(nonstandard_notes(Some("Stadium_P"), &jumps).len(), 1);
-    }
-
-    /// A report of the same victim 1.7 s later is a repeat, 4.4 s later a new demolition; another victim
-    /// is unaffected, and a recycled car actor does not inherit the window.
-    #[test]
-    fn a_demolition_reported_again_within_the_window_is_a_repeat() {
-        let mut tracker = Tracker::default();
-        let snapshot = |tracker: &mut Tracker, frame: u32, time: f32, victim: i32| {
-            let reports = FrameReports {
-                events: vec![demolition(victim)],
-                pad_records: Vec::new(),
-            };
-            tracker.snapshot(FrameIndex(frame), time, 0.03, reports)
-        };
-        assert!(!repeat_of(&snapshot(&mut tracker, 0, 10.0, 7)));
-        assert!(repeat_of(&snapshot(&mut tracker, 1, 11.7, 7)));
-        assert!(!repeat_of(&snapshot(&mut tracker, 2, 11.8, 8)));
-        assert!(!repeat_of(&snapshot(&mut tracker, 3, 16.1, 7)));
-        tracker.announce(
-            ActorId(8),
-            "Archetypes.Car.Car_Default",
-            FrameIndex(3),
-            &no_trajectory(),
-        );
-        tracker.delete(ActorId(8));
-        assert!(!repeat_of(&snapshot(&mut tracker, 4, 12.0, 8)));
-    }
-
-    /// A pad actor id that is deleted and recycled starts without the previous pad's counter.
-    #[test]
-    fn a_recycled_pad_does_not_inherit_the_pickup_counter() {
-        let mut tracker = Tracker::default();
-        let repeat = |tracker: &mut Tracker| {
-            let mut reports = FrameReports::default();
-            tracker.observe(
-                ActorId(9),
-                PAD_PICKUP,
-                &Attribute::PickupNew(boxcars::PickupNew {
-                    instigator: Some(boxcars::ActorId(3)),
-                    picked_up: 1,
-                }),
-                &[],
-                FrameIndex(0),
-                false,
-                &mut reports,
-            );
-            reports.pad_records[0].repeat
-        };
-        assert!(!repeat(&mut tracker));
-        assert!(repeat(&mut tracker));
-        tracker.announce(
-            ActorId(9),
-            "TAGame.VehiclePickup_Boost_TA_1",
-            FrameIndex(0),
-            &no_trajectory(),
-        );
-        tracker.delete(ActorId(9));
-        assert!(!repeat(&mut tracker));
-    }
-
-    /// The ping byte is kept with the frame of its last update; a player without one stays `None`, and a
-    /// ping for a non-player actor or of another type is ignored.
-    #[test]
-    fn the_raw_ping_is_kept_with_its_frame() {
-        let mut tracker = Tracker::default();
-        for actor in [6, 15] {
-            tracker
-                .players
-                .insert(ActorId(actor), TrackedPlayer::default());
+        for k in [MUTATOR_INDEX, MAX_NUM_JUMPS] {
+            let map = BTreeMap::from([(k.into(), vec!["3".into()])]);
+            assert_eq!(nonstandard_notes(Some("Stadium_P"), &map).len(), 1);
         }
-        let ping = |tracker: &mut Tracker, actor: i32, attribute: Attribute, frame: u32| {
-            tracker.observe(
-                ActorId(actor),
-                PLAYER_PING,
-                &attribute,
-                &[],
-                FrameIndex(frame),
-                false,
-                &mut FrameReports::default(),
-            );
-        };
-        let ping_of = |frame: &NetworkFrame, actor: i32| {
-            let player = frame
-                .players
-                .iter()
-                .find(|p| p.actor == ActorId(actor))
-                .unwrap();
-            player.ping_raw.as_ref().map(|p| (p.value, p.frame))
-        };
-        ping(&mut tracker, 6, Attribute::Byte(9), 1);
-        ping(&mut tracker, 99, Attribute::Byte(77), 1);
-        ping(&mut tracker, 15, Attribute::Int(5), 1);
-        let first = tracker.snapshot(FrameIndex(1), 0.0, 0.0, FrameReports::default());
-        assert_eq!(ping_of(&first, 6), Some((9, FrameIndex(1))));
-        assert_eq!(ping_of(&first, 15), None);
-        ping(&mut tracker, 15, Attribute::Byte(0), 5);
-        let later = tracker.snapshot(FrameIndex(6), 0.0, 0.0, FrameReports::default());
-        assert_eq!(ping_of(&later, 15), Some((0, FrameIndex(5))));
     }
-
-    /// On UE3 replay keyframes, exact duplicates of moving rigid bodies, boost, action counters, and controls
-    /// keep their prior update frame; genuinely changed values, stationary bodies, and non-keyframe frames
-    /// advance their frame normally.
-    #[test]
-    fn keyframe_exact_duplicates_do_not_restamp_frames() {
-        let mut tracker = Tracker::default();
-        tracker.announce(
-            ActorId(1),
-            "Archetypes.Car.Car_Default",
-            FrameIndex(0),
-            &no_trajectory(),
-        );
-        tracker.announce(
-            ActorId(2),
-            "Archetypes.Ball.Ball_Default",
-            FrameIndex(0),
-            &no_trajectory(),
-        );
-        tracker.announce(
-            ActorId(10),
-            "TAGame.CarComponent_Boost_TA",
-            FrameIndex(0),
-            &no_trajectory(),
-        );
-        tracker.announce(
-            ActorId(11),
-            "TAGame.CarComponent_Dodge_TA",
-            FrameIndex(0),
-            &no_trajectory(),
-        );
-        for comp in [10, 11] {
-            tracker.link(
-                ActorId(comp),
-                COMPONENT_VEHICLE,
-                &Attribute::ActiveActor(boxcars::ActiveActor {
-                    active: true,
-                    actor: boxcars::ActorId(1),
-                }),
-                FrameIndex(0),
+    #[test] fn a_demolition_reported_again_within_the_window_is_a_repeat() {
+        let mut h = H::default();
+        let snap = |h: &mut H, fr, time, vic| {
+            let d = mk!(NetworkEvent::Demolition =>
+                report = DemolitionReport::Extended; attacker_car = Some(ActorId(1));
+                victim_car = Some(ActorId(vic)); attacker_player = None; self_demolition = false;
+                attacker_velocity_raw = [0.0; 3]; victim_velocity_raw = [0.0; 3]; repeat = false
             );
+            let reps = mk!(FrameReports => events = vec![d]; pad_records = Vec::new());
+            let f = h.0.snapshot(FrameIndex(fr), time, 0.03, reps);
+            matches!(&f.events[0], NetworkEvent::Demolition { repeat: true, .. })
+        };
+        assert!(!snap(&mut h, 0, 10.0, 7) && snap(&mut h, 1, 11.7, 7) && !snap(&mut h, 2, 11.8, 8) && !snap(&mut h, 3, 16.1, 7));
+        h.ann(8, "Archetypes.Car.Car_Default", 3);
+        h.0.delete(ActorId(8));
+        assert!(!snap(&mut h, 4, 12.0, 8));
+    }
+    #[test] fn a_recycled_pad_does_not_inherit_the_pickup_counter() {
+        let mut h = H::default();
+        let a = || Attribute::PickupNew(
+            mk!(boxcars::PickupNew => instigator = Some(boxcars::ActorId(3)); picked_up = 1),
+        );
+        assert!(!h.s(9, PAD_PICKUP, a()).pad_records[0].repeat
+            && h.s(9, PAD_PICKUP, a()).pad_records[0].repeat);
+        h.ann(9, "TAGame.VehiclePickup_Boost_TA_1", 0);
+        h.0.delete(ActorId(9));
+        assert!(!h.s(9, PAD_PICKUP, a()).pad_records[0].repeat);
+    }
+    #[test] fn the_raw_ping_is_kept_with_its_frame() {
+        let mut h = H::default();
+        for a in [6, 15] { h.0.players.insert(ActorId(a), TrackedPlayer::default()); }
+        h.obs(6, PLAYER_PING, Attribute::Byte(9), 1, false);
+        h.obs(99, PLAYER_PING, Attribute::Byte(77), 1, false);
+        h.obs(15, PLAYER_PING, Attribute::Int(5), 1, false);
+        assert_eq!((h.ping(1, 6), h.ping(1, 15)), (Some((9, FrameIndex(1))), None));
+        h.obs(15, PLAYER_PING, Attribute::Byte(0), 5, false);
+        assert_eq!(h.ping(6, 15), Some((0, FrameIndex(5))));
+    }
+    #[test] fn keyframe_exact_duplicates_do_not_restamp_frames() {
+        let mut h = H::default();
+        for (id, cls) in [(1, "Archetypes.Car.Car_Default"), (2, "Archetypes.Ball.Ball_Default"),
+            (10, "TAGame.CarComponent_Boost_TA"), (11, "TAGame.CarComponent_Dodge_TA")] {
+            h.ann(id, cls, 0);
         }
-
-        let make_rb = |x: f32, vx: f32| {
-            Attribute::RigidBody(RigidBody {
-                sleeping: false,
-                location: Vector3f {
-                    x,
-                    y: 100.0,
-                    z: 200.0,
-                },
-                rotation: boxcars::Quaternion {
-                    x: 0.0,
-                    y: 0.0,
-                    z: 0.0,
-                    w: 1.0,
-                },
-                linear_velocity: Some(Vector3f {
-                    x: vx,
-                    y: 0.0,
-                    z: 0.0,
-                }),
-                angular_velocity: Some(Vector3f {
-                    x: 0.0,
-                    y: 1.0,
-                    z: 0.0,
-                }),
-            })
-        };
-        let send =
-            |tracker: &mut Tracker, actor: i32, prop: &str, attr: Attribute, fr: u32, kf: bool| {
-                tracker.observe(
-                    ActorId(actor),
-                    prop,
-                    &attr,
-                    &[],
-                    FrameIndex(fr),
-                    kf,
-                    &mut FrameReports::default(),
-                );
-            };
-
-        // Initial updates on a keyframe (frame 0) are stored normally.
-        send(&mut tracker, 1, RIGID_BODY, make_rb(500.0, 1000.0), 0, true);
-        send(&mut tracker, 2, RIGID_BODY, make_rb(0.0, 500.0), 0, true);
-        send(
-            &mut tracker,
-            10,
-            BOOST_AMOUNT,
-            Attribute::Byte(200),
-            0,
-            true,
-        );
-        send(
-            &mut tracker,
-            10,
-            COMPONENT_ACTIVE,
-            Attribute::Byte(5),
-            0,
-            true,
-        );
-        send(
-            &mut tracker,
-            11,
-            COMPONENT_ACTIVE,
-            Attribute::Byte(3),
-            0,
-            true,
-        );
-        send(&mut tracker, 1, THROTTLE, Attribute::Byte(255), 0, true);
-        send(
-            &mut tracker,
-            11,
-            DODGE_TORQUE,
-            Attribute::Location(Vector3f {
-                x: 0.0,
-                y: 2.24,
-                z: 0.0,
-            }),
-            0,
-            true,
-        );
+        for c in [10, 11] { h.link(c, COMPONENT_VEHICLE, 1, 0); }
+        h.batch((0, true, 500.0, 0.0, 200, 5, 3, 255, Some(2.24)));
+        assert_eq!(h.cpos(), FrameIndex(0));
+        h.batch((10, false, 600.0, 50.0, 180, 7, 5, 200, None));
+        h.batch((15, true, 600.0, 50.0, 180, 7, 5, 200, Some(2.24)));
+        let c = &h.0.cars[&ActorId(1)];
+        let bfr = h.0.ball.as_ref().unwrap().1.position.as_ref().unwrap().frame;
+        let frms = [
+            h.cpos(), bfr, c.boost.as_ref().unwrap().frame, c.boost_raw.as_ref().unwrap().frame,
+            c.inputs.boost_active_raw.as_ref().unwrap().frame,
+            c.inputs.dodge_active_raw.as_ref().unwrap().frame,
+            c.inputs.throttle.as_ref().unwrap().frame,
+        ];
+        assert!(frms.into_iter().all(|f| f == FrameIndex(10))
+            && c.inputs.dodge_torque_raw.as_ref().unwrap().frame == FrameIndex(0));
+        h.obs(1, RIGID_BODY, rb(600.0, 1000.0), 16, false);
+        assert_eq!(h.cpos(), FrameIndex(16));
+        h.obs(1, RIGID_BODY, rb(700.0, 1000.0), 20, true);
+        h.obs(10, BOOST_AMOUNT, Attribute::Byte(150), 20, true);
         assert_eq!(
-            tracker.cars[&ActorId(1)]
-                .body
-                .position
-                .as_ref()
-                .unwrap()
-                .frame,
-            FrameIndex(0)
+            (h.cpos(), h.0.cars[&ActorId(1)].boost.as_ref().unwrap().frame),
+            (FrameIndex(20), FrameIndex(20)),
         );
-
-        // Frame 10 (non-keyframe): real updates advance frames.
-        send(
-            &mut tracker,
-            1,
-            RIGID_BODY,
-            make_rb(600.0, 1000.0),
-            10,
-            false,
-        );
-        send(&mut tracker, 2, RIGID_BODY, make_rb(50.0, 500.0), 10, false);
-        send(
-            &mut tracker,
-            10,
-            BOOST_AMOUNT,
-            Attribute::Byte(180),
-            10,
-            false,
-        );
-        send(
-            &mut tracker,
-            10,
-            COMPONENT_ACTIVE,
-            Attribute::Byte(7),
-            10,
-            false,
-        );
-        send(
-            &mut tracker,
-            11,
-            COMPONENT_ACTIVE,
-            Attribute::Byte(5),
-            10,
-            false,
-        );
-        send(&mut tracker, 1, THROTTLE, Attribute::Byte(200), 10, false);
-
-        // Frame 15 (keyframe): exact duplicates do NOT advance frames.
-        send(
-            &mut tracker,
-            1,
-            RIGID_BODY,
-            make_rb(600.0, 1000.0),
-            15,
-            true,
-        );
-        send(&mut tracker, 2, RIGID_BODY, make_rb(50.0, 500.0), 15, true);
-        send(
-            &mut tracker,
-            10,
-            BOOST_AMOUNT,
-            Attribute::Byte(180),
-            15,
-            true,
-        );
-        send(
-            &mut tracker,
-            10,
-            COMPONENT_ACTIVE,
-            Attribute::Byte(7),
-            15,
-            true,
-        );
-        send(
-            &mut tracker,
-            11,
-            COMPONENT_ACTIVE,
-            Attribute::Byte(5),
-            15,
-            true,
-        );
-        send(&mut tracker, 1, THROTTLE, Attribute::Byte(200), 15, true);
-        send(
-            &mut tracker,
-            11,
-            DODGE_TORQUE,
-            Attribute::Location(Vector3f {
-                x: 0.0,
-                y: 2.24,
-                z: 0.0,
-            }),
-            15,
-            true,
-        );
-        let car = &tracker.cars[&ActorId(1)];
-        assert_eq!(car.body.position.as_ref().unwrap().frame, FrameIndex(10));
-        assert_eq!(
-            tracker
-                .ball
-                .as_ref()
-                .unwrap()
-                .1
-                .position
-                .as_ref()
-                .unwrap()
-                .frame,
-            FrameIndex(10)
-        );
-        assert_eq!(car.boost.as_ref().unwrap().frame, FrameIndex(10));
-        assert_eq!(car.boost_raw.as_ref().unwrap().frame, FrameIndex(10));
-        assert_eq!(
-            car.inputs.boost_active_raw.as_ref().unwrap().frame,
-            FrameIndex(10)
-        );
-        assert_eq!(
-            car.inputs.dodge_active_raw.as_ref().unwrap().frame,
-            FrameIndex(10)
-        );
-        assert_eq!(car.inputs.throttle.as_ref().unwrap().frame, FrameIndex(10));
-        assert_eq!(
-            car.inputs.dodge_torque_raw.as_ref().unwrap().frame,
-            FrameIndex(0)
-        );
-
-        // Frame 16 (non-keyframe): even an identical moving rigid body still advances frame.
-        send(
-            &mut tracker,
-            1,
-            RIGID_BODY,
-            make_rb(600.0, 1000.0),
-            16,
-            false,
-        );
-        assert_eq!(
-            tracker.cars[&ActorId(1)]
-                .body
-                .position
-                .as_ref()
-                .unwrap()
-                .frame,
-            FrameIndex(16)
-        );
-
-        // Frame 20 (keyframe): genuinely changed values DO advance frames.
-        send(
-            &mut tracker,
-            1,
-            RIGID_BODY,
-            make_rb(700.0, 1000.0),
-            20,
-            true,
-        );
-        send(
-            &mut tracker,
-            10,
-            BOOST_AMOUNT,
-            Attribute::Byte(150),
-            20,
-            true,
-        );
-        assert_eq!(
-            tracker.cars[&ActorId(1)]
-                .body
-                .position
-                .as_ref()
-                .unwrap()
-                .frame,
-            FrameIndex(20)
-        );
-        assert_eq!(
-            tracker.cars[&ActorId(1)].boost.as_ref().unwrap().frame,
-            FrameIndex(20)
-        );
-
-        // Stationary car (|v| <= 10) on a keyframe keeps updating normally.
-        send(&mut tracker, 1, RIGID_BODY, make_rb(700.0, 0.0), 25, false);
-        send(&mut tracker, 1, RIGID_BODY, make_rb(700.0, 0.0), 30, true);
-        assert_eq!(
-            tracker.cars[&ActorId(1)]
-                .body
-                .position
-                .as_ref()
-                .unwrap()
-                .frame,
-            FrameIndex(30)
-        );
+        h.obs(1, RIGID_BODY, rb(700.0, 0.0), 25, false);
+        h.obs(1, RIGID_BODY, rb(700.0, 0.0), 30, true);
+        assert_eq!(h.cpos(), FrameIndex(30));
     }
+        }
 }

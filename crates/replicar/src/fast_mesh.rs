@@ -23,9 +23,10 @@ use std::sync::OnceLock;
 
 use glam::{Mat3A, Mat4, U16Vec3, Vec3A, Vec4};
 use rocketsim::consts::BT_TO_UU;
+use rocketsim::fast_support::floor_vec3a;
 use rocketsim::{CarControls, CarState, CollisionMeshFile, GameMode};
 
-use crate::fast_air::{aabb_in_free_air_interior, floor_vec3a};
+use crate::fast_air::aabb_in_free_air_interior;
 use crate::fast_plane::{
     FastCarDynamics, FastPlaneCar, FastPlaneConfig, FlatPlane, WheelRayHit, WheelSurface,
     cast_wheel_rays_plane, chassis_clears_plane, select_plane_for_pos,
@@ -1981,7 +1982,14 @@ impl FastMeshCar {
             prev_normals,
             interior_plane: None,
         };
-        dyn_state.step_tick_impl::<_, false>(state, cfg, &mut surface, controls, None)
+        dyn_state.step_tick_impl::<_, false>(
+            state,
+            cfg.air_params(),
+            Some(cfg),
+            &mut surface,
+            controls,
+            None,
+        )
     }
 
     /// Like [`Self::step_tick`], optionally substituting RocketSim's boost-pad grid
@@ -2013,7 +2021,14 @@ impl FastMeshCar {
             prev_normals,
             interior_plane: None,
         };
-        dyn_state.step_tick_impl::<_, true>(state, cfg, &mut surface, controls, snapped_end_pos)
+        dyn_state.step_tick_impl::<_, true>(
+            state,
+            cfg.air_params(),
+            Some(cfg),
+            &mut surface,
+            controls,
+            snapped_end_pos,
+        )
     }
 
     #[cfg(test)]
@@ -2050,1241 +2065,248 @@ impl FastMeshCar {
 
 #[cfg(test)]
 mod tests {
-    use std::f32::consts::{FRAC_1_SQRT_2, PI, TAU};
-    use std::path::{Path, PathBuf};
+    use std::f32::consts::{FRAC_1_SQRT_2, FRAC_PI_2, PI, TAU};
 
-    use rocketsim::{
-        Arena, ArenaConfig, ArenaMemWeightMode, BallState, BoostPadConfig, CarBodyConfig, DemoMode,
-        Team, WheelPairConfig,
-    };
+    use rocketsim::fast_support::position_uu;
+    use rocketsim::{Arena, CarBodyConfig, GameMode};
 
     use super::*;
-    use crate::fast_air::{STOCK_CAR_CONFIGS, quantize_pos_ue3};
+    use crate::fast_air::STOCK_CAR_CONFIGS;
     use crate::hitbox::Hitbox;
+    use crate::testkit::{
+        ALL_HITBOXES, Lcg, assert_car_bits, assert_vec_bits, basis_from_up_and_fwd,
+        load_soccar_meshes, make_arena, seed_arena_car,
+    };
 
-    const ALL_HITBOXES: [Hitbox; 7] = [
-        Hitbox::Octane,
-        Hitbox::Dominus,
-        Hitbox::Plank,
-        Hitbox::Breakout,
-        Hitbox::Hybrid,
-        Hitbox::Merc,
-        Hitbox::Psyclops,
-    ];
+    macro_rules! tbl { ($($($x:expr),+ $(,)?);* $(;)?) => { [$(($($x),+)),*] }; }
+    macro_rules! push_tbl { ($v:expr; $($($x:expr),+ $(,)?);* $(;)?) => { $($v.push(($($x),+));)* }; }
+    macro_rules! blk { ($($t:tt)*) => {{ $($t)* }}; }
+    macro_rules! cc { ($($f:ident : $v:expr),+ $(,)?) => {{ let mut c = CarControls::DEFAULT; $(c.$f = $v;)+ c }}; }
+    macro_rules! wf { ($w:expr; $($f:ident = $v:expr),+) => {{ let mut w = $w; $(w.$f = $v;)+ w }}; }
+    macro_rules! set { ($s:ident; $($f:ident = $v:expr);* $(;)?) => { $($s.$f = $v;)* }; }
+    macro_rules! bad_cfg { ($($e:expr);* $(;)?) => { $({ let c = $e; assert!(!FastPlaneConfig::new(c).is_valid_mesh_config() && !FastPlaneConfig::for_config(c).is_valid_mesh_config() && !FastPlaneConfig::new(c).within_plane_margin()); })* }; }
+    macro_rules! bad_st { ($v:expr, $c:ident => $($m:expr);* $(;)?) => { $({ let mut $c = $v; $m; assert!(!FastMeshCar::can_start(&$c)); })* }; }
+    macro_rules! m {
+        (v $x:expr, $y:expr, $z:expr) => { Vec3A::new($x, $y, $z) };
+        (b $u:expr, $f:expr) => { basis_from_up_and_fwd($u, $f) };
+        (sel $c:expr, $a:expr, $b:expr) => { if $c { $a } else { $b } };
+        (r0 $c:expr, $r:ident, $a:expr, $b:expr) => { if $c { $r.f32($a, $b) } else { 0. } };
+        (rvs $r:ident, $x:expr, $y:expr, $z0:expr, $z1:expr) => { m!(v $r.f32(-$x, $x), $r.f32(-$y, $y), $r.f32($z0, $z1)) };
+        (env $h:expr, $w:expr) => { Env(make_arena(GameMode::Soccar, $h.config(), false), FastPlaneConfig::for_config($h.config()), $w) };
+        (world) => { load_soccar_meshes().then(|| soccar_static_world().expect("world")) };
+    }
 
-    struct Lcg(u64);
-    impl Lcg {
-        fn next_u32(&mut self) -> u32 {
-            self.0 = self
-                .0
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add(1442695040888963407);
-            (self.0 >> 32) as u32
+    struct Env<'a>(Arena, FastPlaneConfig, &'a SoccarStaticWorld);
+    #[derive(Clone, Copy)]
+    enum SK {
+        B = 0,
+        C = 1,
+        R = 2,
+        G = 3,
+        J = 4,
+    }
+
+    fn rc(r: &mut Lcg, j: bool, b: bool, h: bool) -> CarControls {
+        cc!(throttle: r.f32(-1., 1.), steer: r.f32(-1., 1.), pitch: r.f32(-1., 1.), yaw: r.f32(-1., 1.), roll: r.f32(-1., 1.), jump: j, boost: b, handbrake: h)
+    }
+    fn assert_mesh(fast: &FastMeshCar, rs: &CarState, tag: &str) {
+        blk! { assert_car_bits(fast.state(), rs, tag); let (fnms, rhits) = (fast.world_wheel_normals_prev(), rs.wheels_with_contact()); for w in 0..4 { match (fnms[w], rhits[w]) { (Some(f), Some(r)) => assert_vec_bits(f, r.hit_normal, &format!("{tag} wn[{w}]")), (None, None) => {}, (fo, ro) => panic!("{tag} wn[{w}] mismatch: {fo:?} vs {ro:?}") } } }
+    }
+    fn env_seed(e: &mut Env<'_>, st: CarState) -> FastMeshCar {
+        blk! { seed_arena_car(&mut e.0, st, false); FastMeshCar::new_refreshed(st, &e.1, e.2).expect("new_refreshed") }
+    }
+    fn env_step(
+        e: &mut Env<'_>,
+        f: &mut FastMeshCar,
+        c: CarControls,
+        s: Option<Vec3A>,
+        t: &str,
+    ) -> Option<CarState> {
+        blk! {
+            let ok = if s.is_some() { f.step_tick_with_snap(&e.1, e.2, c, s) } else { f.step_tick(&e.1, e.2, c) };
+            if !ok { return None; } e.0.set_car_controls(0, c); e.0.step_tick(); let rs = e.0.get_car_state(0);
+            assert!(rs.world_contact_normal().is_none()); assert_mesh(f, rs, t); Some(*rs)
         }
-        fn f32(&mut self, lo: f32, hi: f32) -> f32 {
-            let u = (self.next_u32() as f32) / (u32::MAX as f32);
-            lo + (hi - lo) * u
-        }
-        fn bool(&mut self, p: f32) -> bool {
-            self.f32(0.0, 1.0) < p
-        }
     }
-
-    fn load_local_soccar_world() -> Option<&'static SoccarStaticWorld> {
-        let meshes = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../collision_meshes");
-        let alt_meshes = Path::new(r"C:\stainless2\collision_meshes");
-        let mesh_dir: PathBuf = if meshes.join("soccar").is_dir() {
-            meshes
-        } else if alt_meshes.join("soccar").is_dir() {
-            alt_meshes.to_path_buf()
-        } else {
-            eprintln!("skipping fast_mesh test: local meshes missing");
-            return None;
-        };
-        crate::Meshes::load(&mesh_dir).expect("meshes");
-        Some(soccar_static_world().expect("soccar static world"))
-    }
-
-    fn make_single_car_arena(hb: Hitbox) -> Arena {
-        let mut cfg = ArenaConfig::new(GameMode::Soccar);
-        cfg.mem_weight_mode = ArenaMemWeightMode::Light;
-        cfg.mutators.demo_mode = DemoMode::Disabled;
-        cfg.mutators.boost_pads_enabled = false;
-        cfg.custom_boost_pads = Some(vec![BoostPadConfig {
-            pos: Vec3A::new(0.0, 0.0, -10_000.0),
-            is_big: false,
-        }]);
-        let mut arena = Arena::new_with_config(cfg);
-        arena.add_car(Team::Blue, hb.config());
-        let mut ball = BallState::default();
-        ball.phys.pos = Vec3A::new(5200.0, 5600.0, 1800.0);
-        arena.set_ball_state(ball);
-        arena.sleep_ball();
-        arena
-    }
-
-    fn basis_from_up_and_fwd(up: Vec3A, fwd_hint: Vec3A) -> Mat3A {
-        let up = up.normalize();
-        let fwd = (fwd_hint - up * fwd_hint.dot(up)).normalize();
-        let right = up.cross(fwd).normalize();
-        let fwd = right.cross(up).normalize();
-        Mat3A::from_cols(fwd, right, up)
-    }
-
-    fn assert_vec_bits(a: Vec3A, b: Vec3A, label: &str) {
-        assert_eq!(
-            [a.x.to_bits(), a.y.to_bits(), a.z.to_bits()],
-            [b.x.to_bits(), b.y.to_bits(), b.z.to_bits()],
-            "{label}: fast={a:?} vs rocketsim={b:?}"
-        );
-    }
-
-    fn assert_car_bit_exact(fast: &FastMeshCar, rs: &CarState, tag: &str) {
-        let a = fast.state();
-        assert_vec_bits(a.phys.pos, rs.phys.pos, &format!("{tag} pos"));
-        assert_vec_bits(a.phys.vel, rs.phys.vel, &format!("{tag} vel"));
-        assert_vec_bits(a.phys.ang_vel, rs.phys.ang_vel, &format!("{tag} ang_vel"));
-        assert_vec_bits(
-            a.phys.rot_mat.x_axis,
-            rs.phys.rot_mat.x_axis,
-            &format!("{tag} rot.x"),
-        );
-        assert_vec_bits(
-            a.phys.rot_mat.y_axis,
-            rs.phys.rot_mat.y_axis,
-            &format!("{tag} rot.y"),
-        );
-        assert_vec_bits(
-            a.phys.rot_mat.z_axis,
-            rs.phys.rot_mat.z_axis,
-            &format!("{tag} rot.z"),
-        );
-        assert_eq!(a.is_on_ground(), rs.is_on_ground(), "{tag} is_on_ground");
-        assert_eq!(
-            a.wheels_with_contact().map(|w| w.is_some()),
-            rs.wheels_with_contact().map(|w| w.is_some()),
-            "{tag} wheels_with_contact"
-        );
-        let fast_normals = fast.world_wheel_normals_prev();
-        let rs_hits = rs.wheels_with_contact();
-        for w in 0..4 {
-            match (fast_normals[w], rs_hits[w]) {
-                (Some(fnm), Some(rh)) => {
-                    assert_vec_bits(fnm, rh.hit_normal, &format!("{tag} wheel_normal[{w}]"));
-                }
-                (None, None) => {}
-                (f_opt, r_opt) => {
-                    panic!("{tag} wheel_normal[{w}] mismatch: fast={f_opt:?} vs rs={r_opt:?}");
-                }
+    fn sctrl(k: SK, t: usize) -> CarControls {
+        blk! {
+            let (h, m) = (|a: usize, b: usize| (a..b).contains(&t), |d| t.is_multiple_of(d));
+            match k {
+                SK::B => cc!(throttle: m!(sel m(12), 0., 1.), steer: if t < 15 { 0.45 } else { m!(sel t < 30, -0.35, 0.) }, boost: m(3), handbrake: h(18, 24)),
+                SK::C => cc!(throttle: 1., steer: m!(sel t % 16 < 8, 0.25, -0.25), boost: m(2), handbrake: h(10, 14)),
+                SK::R => cc!(throttle: 1., steer: m!(sel t % 20 < 10, 0.05, -0.05), boost: m(4)),
+                SK::G => cc!(throttle: m!(sel m(10), -0.3, 1.), steer: m!(sel t % 14 < 7, 0.2, -0.2), boost: m(5), handbrake: h(12, 15)),
+                SK::J => cc!(throttle: 1., steer: 0.1, pitch: m!(sel h(12, 25), -0.6, 0.2), yaw: m!(sel h(12, 25), 0.3, 0.), roll: m!(sel h(8, 20), 0.4, -0.4), jump: t == 3 || t == 4 || t == 14, boost: h(20, 28)),
             }
         }
-        assert_eq!(a.has_jumped, rs.has_jumped, "{tag} has_jumped");
-        assert_eq!(
-            a.has_double_jumped, rs.has_double_jumped,
-            "{tag} has_double_jumped"
-        );
-        assert_eq!(a.has_flipped, rs.has_flipped, "{tag} has_flipped");
-        assert_vec_bits(
-            a.flip_rel_torque,
-            rs.flip_rel_torque,
-            &format!("{tag} flip_rel_torque"),
-        );
-        assert_eq!(a.jump_ticks, rs.jump_ticks, "{tag} jump_ticks");
-        assert_eq!(
-            a.flip_time.to_bits(),
-            rs.flip_time.to_bits(),
-            "{tag} flip_time"
-        );
-        assert_eq!(a.is_flipping, rs.is_flipping, "{tag} is_flipping");
-        assert_eq!(a.is_jumping, rs.is_jumping, "{tag} is_jumping");
-        assert_eq!(
-            a.jump_hold_broken, rs.jump_hold_broken,
-            "{tag} jump_hold_broken"
-        );
-        assert_eq!(
-            a.air_time.to_bits(),
-            rs.air_time.to_bits(),
-            "{tag} air_time"
-        );
-        assert_eq!(
-            a.air_time_since_jump.to_bits(),
-            rs.air_time_since_jump.to_bits(),
-            "{tag} air_time_since_jump"
-        );
-        assert_eq!(a.boost.to_bits(), rs.boost.to_bits(), "{tag} boost");
-        assert_eq!(
-            a.handbrake_val.to_bits(),
-            rs.handbrake_val.to_bits(),
-            "{tag} handbrake_val"
-        );
-        assert_eq!(a.is_supersonic, rs.is_supersonic, "{tag} is_supersonic");
-        assert_eq!(
-            a.supersonic_grace_timer.to_bits(),
-            rs.supersonic_grace_timer.to_bits(),
-            "{tag} supersonic_grace_timer"
-        );
-        assert_eq!(
-            a.time_since_boosted.to_bits(),
-            rs.time_since_boosted.to_bits(),
-            "{tag} time_since_boosted"
-        );
-        assert_eq!(
-            a.boosting_time.to_bits(),
-            rs.boosting_time.to_bits(),
-            "{tag} boosting_time"
-        );
-        assert_eq!(a.is_boosting, rs.is_boosting, "{tag} is_boosting");
-        assert_eq!(
-            a.is_auto_flipping, rs.is_auto_flipping,
-            "{tag} is_auto_flipping"
-        );
-        assert_eq!(
-            a.auto_flip_timer.to_bits(),
-            rs.auto_flip_timer.to_bits(),
-            "{tag} auto_flip_timer"
-        );
-        assert_eq!(
-            a.bump_cooldown_timer.to_bits(),
-            rs.bump_cooldown_timer.to_bits(),
-            "{tag} bump_cooldown_timer"
-        );
-        assert_eq!(a.prev_controls(), rs.prev_controls(), "{tag} prev_controls");
     }
-
-    fn seed_both(
-        arena: &mut Arena,
-        st: CarState,
-        fast_cfg: &FastPlaneConfig,
-        world: &SoccarStaticWorld,
-    ) -> FastMeshCar {
-        arena.clear_persistent_manifolds();
-        arena.reset_car_transient_contacts(0);
-        arena.seed_car_state(0, st);
-        arena.refresh_car_sticky_gate(0);
-        FastMeshCar::new_refreshed(st, fast_cfg, world).expect("new_refreshed")
+    fn fuzz_pose(r: &mut Lcg, trial: usize) -> (Vec3A, Mat3A, Vec3A) {
+        blk! {
+            let (sx, sy, ang) = (m!(sel r.bool(0.5), 1., -1.), m!(sel r.bool(0.5), 1., -1.), r.f32(-PI, PI)); let (ca, sa) = (ang.cos(), ang.sin());
+            let jit = Mat3A::from_euler(glam::EulerRot::ZYX, r.f32(-0.15, 0.15), r.f32(-0.18, 0.18), r.f32(-0.18, 0.18));
+            let (p, u, f, vel) = match trial % 6 {
+                0 => (m!(v sx * r.f32(1150., 2600.), sy * (5120. - r.f32(18., 38.)), r.f32(360., 1450.)), m!(v 0., -sy, 0.), m!(v ca, 0., sa), m!(rvs r, 1200., 80., -800., 1000.)),
+                1 => { let (u, t, tn) = (m!(v -sx * FRAC_1_SQRT_2, -sy * FRAC_1_SQRT_2, 0.), r.f32(-280., 280.), m!(v -sy * FRAC_1_SQRT_2, sx * FRAC_1_SQRT_2, 0.)); (m!(v sx * (3532. + t), sy * (4532. - t), r.f32(380., 1420.)) + u * r.f32(18., 40.), u, tn * ca + Vec3A::Z * sa, tn * r.f32(-1100., 1100.) + Vec3A::Z * r.f32(-700., 900.) + u * r.f32(-60., 60.)) }
+                2 => { let (th, rd) = (r.f32(0., FRAC_PI_2), 256. - r.f32(20., 42.)); (m!(v sx * (4096. - 256. + rd * th.sin()), r.f32(-2800., 2800.), 256. - rd * th.cos()), m!(v -sx * th.sin(), 0., th.cos()), m!(v sx * th.cos(), 0., th.sin()) * ca + Vec3A::Y * sa, m!(rvs r, 800., 1100., -500., 700.)) }
+                3 => { let (th, rd) = (r.f32(0., FRAC_PI_2), 256. - r.f32(20., 42.)); (m!(v sx * r.f32(1150., 2500.), sy * (5120. - 256. + rd * th.sin()), 256. - rd * th.cos()), m!(v 0., -sy * th.sin(), th.cos()), m!(v 0., sy * th.cos(), th.sin()) * ca + Vec3A::X * sa, m!(rvs r, 900., 800., -500., 700.)) }
+                4 => { let (th, rd) = (r.f32(0., FRAC_PI_2), 512. - r.f32(22., 60.)); (m!(v sx * (4096. - 512. + rd * th.cos()), r.f32(-2600., 2600.), 2048. - 512. + rd * th.sin()), m!(v -sx * th.cos(), 0., -th.sin()), m!(v -sx * th.sin(), 0., th.cos()) * ca + Vec3A::Y * sa, m!(rvs r, 800., 900., -400., 800.)) }
+                _ => {
+                    let (p, u, f) = match trial % 3 {
+                        0 => (m!(v r.f32(-650., 650.), sy * r.f32(5250., 5820.), r.f32(18., 45.)), Vec3A::Z, m!(v ca, sa, 0.)),
+                        1 => (m!(v sx * (896. - r.f32(19., 38.)), sy * r.f32(5300., 5800.), r.f32(180., 480.)), m!(v -sx, 0., 0.), m!(v 0., ca, sa)),
+                        _ => (m!(v r.f32(-550., 550.), sy * r.f32(5200., 5300.), 640. - r.f32(21., 48.)), Vec3A::NEG_Z, m!(v ca, sa, 0.)),
+                    };
+                    (p, u, f, m!(rvs r, 600., 600., -300., 300.))
+                }
+            };
+            (p, m!(b u, f) * jit, vel)
+        }
     }
-
-    #[derive(Clone, Copy)]
-    enum SurfaceKind {
-        Backwall,
-        Corner,
-        Ramp,
-        Goal,
-        JumpLand,
+    fn fuzz_state(r: &mut Lcg, trial: usize) -> CarState {
+        blk! {
+            let (mut st, (p, rm, vel)) = (CarState::DEFAULT, fuzz_pose(r, trial)); (st.phys.pos, st.phys.rot_mat, st.phys.vel, st.phys.ang_vel) = (p, rm, vel, m!(rvs r, 2., 2., -2.5, 2.5));
+            let wf = [r.bool(0.7), r.bool(0.7), r.bool(0.7), r.bool(0.7)]; let gnd = wf.iter().filter(|&&w| w).count() >= 3; st.set_contact_flags(gnd, wf);
+            set! { st; boost = m!(r0 !r.bool(0.15), r, 0., 100.); is_boosting = st.boost > 0. && r.bool(0.4); boosting_time = m!(r0 st.is_boosting, r, 0., 0.2); handbrake_val = r.f32(0., 1.); is_supersonic = r.bool(0.25); supersonic_grace_timer = m!(r0 st.is_supersonic, r, 0., 0.9); has_jumped = r.bool(m!(sel gnd, 0.2, 0.5)); is_jumping = st.has_jumped && r.bool(0.3); jump_ticks = if st.is_jumping { (r.next_u32() % 20) + 1 } else { r.next_u32() % 30 }; jump_hold_broken = r.bool(0.2); has_flipped = st.has_jumped && !st.is_jumping && r.bool(0.3); is_flipping = st.has_flipped && r.bool(0.6); }
+            let zf = !st.has_flipped && !st.is_flipping && r.bool(0.35); st.flip_time = m!(r0 !zf, r, 0., 0.9);
+            if st.has_flipped { let fa = r.f32(0., TAU); st.flip_rel_torque = m!(v fa.cos(), fa.sin(), 0.); }
+            set! { st; air_time = m!(r0 !gnd, r, 0., 1.4); air_time_since_jump = m!(r0 st.has_jumped && !st.is_jumping, r, 0., 1.2); }
+            let (pj, ph) = (r.bool(0.2), r.bool(0.2)); st.set_prev_controls(cc!(jump: pj, boost: st.is_boosting, handbrake: ph)); st
+        }
     }
 
     #[test]
     fn fast_mesh_matches_rocketsim_on_all_soccar_surfaces_bit_exact() {
-        let Some(world) = load_local_soccar_world() else {
-            return;
-        };
-        assert_eq!(world.tri_count(), 8_020);
-        assert!(world.cell_ref_count() >= 8_020);
-        assert!(world.grid_dims().iter().all(|&d| d > 0));
-
-        let mut total_ticks = 0usize;
-        let mut mesh_zone_ticks = 0usize;
-        let mut backwall_ticks = 0usize;
-        let mut corner_ticks = 0usize;
-        let mut ramp_ticks = 0usize;
-        let mut goal_ticks = 0usize;
-        let mut jump_land_ticks = 0usize;
-        let mut handoff_ticks = 0usize;
-
-        for (h_idx, &hb) in ALL_HITBOXES.iter().enumerate() {
-            let mut arena = make_single_car_arena(hb);
-            let fast_cfg = FastPlaneConfig::for_config(hb.config());
-
-            let mut scenarios: Vec<(&'static str, SurfaceKind, Vec3A, Mat3A, Vec3A, usize)> =
-                Vec::new();
-
-            // 1. Blue & Orange backwalls: up, down, sideways, turning, boosting, powersliding.
-            for &sy in &[-1.0f32, 1.0] {
-                let up = Vec3A::new(0.0, -sy, 0.0);
-                let y = sy * 5099.0;
-                scenarios.push((
-                    "backwall_up",
-                    SurfaceKind::Backwall,
-                    Vec3A::new(1750.0 * sy, y, 650.0),
-                    basis_from_up_and_fwd(up, Vec3A::new(0.25, 0.0, 1.0)),
-                    Vec3A::new(200.0, 0.0, 900.0),
-                    45,
-                ));
-                scenarios.push((
-                    "backwall_side",
-                    SurfaceKind::Backwall,
-                    Vec3A::new(-1850.0 * sy, y, 950.0),
-                    basis_from_up_and_fwd(up, Vec3A::new(sy, 0.0, -0.2)),
-                    Vec3A::new(sy * 850.0, 0.0, -180.0),
-                    45,
-                ));
-            }
-
-            // 2. All 4 45-degree corner walls (|x| + |y| = 8064).
-            for &sx in &[-1.0f32, 1.0] {
-                for &sy in &[-1.0f32, 1.0] {
-                    let up = Vec3A::new(-sx * FRAC_1_SQRT_2, -sy * FRAC_1_SQRT_2, 0.0);
-                    let pos = Vec3A::new(sx * 3532.0, sy * 4532.0, 820.0) + up * 21.0;
-                    let tangent = Vec3A::new(-sy * FRAC_1_SQRT_2, sx * FRAC_1_SQRT_2, 0.35);
-                    let rot = basis_from_up_and_fwd(up, tangent);
-                    scenarios.push((
-                        "corner_wall",
-                        SurfaceKind::Corner,
-                        pos,
-                        rot,
-                        rot.x_axis * 900.0,
-                        45,
-                    ));
-                }
-            }
-
-            // 3. Floor-to-sidewall curved ramp (seamless Floor interior -> ramp -> wall).
-            for &sx in &[-1.0f32, 1.0] {
-                let fwd = Vec3A::new(sx, 0.0, 0.0);
-                scenarios.push((
-                    "floor_to_sidewall_ramp",
-                    SurfaceKind::Ramp,
-                    Vec3A::new(sx * 3560.0, 200.0 * sx, 20.0),
-                    basis_from_up_and_fwd(Vec3A::Z, fwd),
-                    fwd * 1200.0,
-                    55,
-                ));
-            }
-
-            // 4. Floor-to-backwall curved ramp (seamless Floor interior -> ramp -> backwall).
-            for &sy in &[-1.0f32, 1.0] {
-                let fwd = Vec3A::new(0.0, sy, 0.0);
-                scenarios.push((
-                    "floor_to_backwall_ramp",
-                    SurfaceKind::Ramp,
-                    Vec3A::new(1800.0 * sy, sy * 4670.0, 20.0),
-                    basis_from_up_and_fwd(Vec3A::Z, fwd),
-                    fwd * 1200.0,
-                    55,
-                ));
-            }
-
-            // 5. Sidewall-to-ceiling curved ramp (seamless sidewall -> curve -> Ceiling).
-            for &sx in &[-1.0f32, 1.0] {
-                let up = Vec3A::new(-sx, 0.0, 0.0);
-                scenarios.push((
-                    "sidewall_to_ceiling_ramp",
-                    SurfaceKind::Ramp,
-                    Vec3A::new(sx * 4075.0, -300.0 * sx, 1280.0),
-                    basis_from_up_and_fwd(up, Vec3A::Z),
-                    Vec3A::new(0.0, 0.0, 1450.0),
-                    55,
-                ));
-            }
-
-            // 6. Corner floor-to-corner-wall transition.
-            for &(sx, sy) in &[(1.0f32, 1.0f32), (-1.0, -1.0)] {
-                let fwd = Vec3A::new(sx * FRAC_1_SQRT_2, sy * FRAC_1_SQRT_2, 0.0);
-                scenarios.push((
-                    "corner_floor_ramp",
-                    SurfaceKind::Ramp,
-                    Vec3A::new(sx * 3180.0, sy * 4180.0, 20.0),
-                    basis_from_up_and_fwd(Vec3A::Z, fwd),
-                    fwd * 1100.0,
-                    50,
-                ));
-            }
-
-            // 7. Goal mouth & deep inside Blue / Orange goals (exercises goal `local_frame` &
-            //    `soccar_goal_floors`).
-            for &sy in &[-1.0f32, 1.0] {
-                let into_goal = Vec3A::new(0.0, sy, 0.0);
-                scenarios.push((
-                    "goal_mouth",
-                    SurfaceKind::Goal,
-                    Vec3A::new(150.0 * sy, sy * 5110.0, 20.0),
-                    basis_from_up_and_fwd(Vec3A::Z, into_goal),
-                    into_goal * 850.0,
-                    50,
-                ));
-                scenarios.push((
-                    "goal_floor_deep",
-                    SurfaceKind::Goal,
-                    Vec3A::new(-180.0 * sy, sy * 5450.0, 25.0),
-                    basis_from_up_and_fwd(
-                        Vec3A::new(0.0, -sy * 0.039, 0.999),
-                        Vec3A::new(sy * 0.4, sy * 0.9, 0.0),
-                    ),
-                    Vec3A::new(sy * 250.0, sy * 550.0, 0.0),
-                    45,
-                ));
-                scenarios.push((
-                    "goal_sidewall",
-                    SurfaceKind::Goal,
-                    Vec3A::new(sy * 875.0, sy * 5480.0, 320.0),
-                    basis_from_up_and_fwd(Vec3A::new(-sy, 0.0, 0.0), Vec3A::new(0.0, sy, 0.2)),
-                    Vec3A::new(0.0, sy * 500.0, 100.0),
-                    40,
-                ));
-                scenarios.push((
-                    "goal_ceiling",
-                    SurfaceKind::Goal,
-                    Vec3A::new(0.0, sy * 5460.0, 581.0),
-                    basis_from_up_and_fwd(
-                        Vec3A::new(0.0, -sy * 0.305, -0.952),
-                        Vec3A::new(0.25, -sy, 0.0),
-                    ),
-                    Vec3A::new(120.0, -sy * 450.0, 0.0),
-                    40,
-                ));
-                scenarios.push((
-                    "goal_backwall",
-                    SurfaceKind::Goal,
-                    Vec3A::new(-220.0, sy * 5969.0, 320.0),
-                    basis_from_up_and_fwd(
-                        Vec3A::new(0.0, -sy * 0.955, -0.297),
-                        Vec3A::new(1.0, 0.0, 0.15),
-                    ),
-                    Vec3A::new(520.0, 0.0, 80.0),
-                    40,
-                ));
-            }
-
-            // 8. Jump off backwall/ramp, flip/air-roll, and land back on backwall/ramp.
-            scenarios.push((
-                "backwall_jump_flip_land",
-                SurfaceKind::JumpLand,
-                Vec3A::new(1800.0, 5099.0, 800.0),
-                basis_from_up_and_fwd(Vec3A::NEG_Y, Vec3A::Z),
-                Vec3A::new(0.0, 120.0, 500.0),
-                55,
-            ));
-            scenarios.push((
-                "ramp_jump_airroll_land",
-                SurfaceKind::JumpLand,
-                Vec3A::new(3920.0, 0.0, 36.0),
-                basis_from_up_and_fwd(
-                    Vec3A::new(-0.297, 0.0, 0.955),
-                    Vec3A::new(0.955, 0.0, 0.297),
-                ),
-                Vec3A::new(700.0, 0.0, 220.0),
-                55,
-            ));
-
-            for (name, kind, pos, rot, vel, max_ticks) in scenarios {
-                let mut st = CarState::DEFAULT;
-                st.phys.pos = pos;
-                st.phys.rot_mat = rot;
-                st.phys.vel = vel;
-                st.phys.ang_vel = Vec3A::ZERO;
-                st.set_contact_flags(true, [true; 4]);
-                st.boost = 80.0;
-                st.flip_time = 0.0;
-
-                let mut fast = seed_both(&mut arena, st, &fast_cfg, world);
-
-                for tick in 0..max_ticks {
-                    let ctrl = match kind {
-                        SurfaceKind::Backwall => CarControls {
-                            throttle: if tick.is_multiple_of(12) { 0.0 } else { 1.0 },
-                            steer: if tick < 15 {
-                                0.45
-                            } else if tick < 30 {
-                                -0.35
-                            } else {
-                                0.0
-                            },
-                            boost: tick.is_multiple_of(3),
-                            handbrake: (18..24).contains(&tick),
-                            ..CarControls::default()
-                        },
-                        SurfaceKind::Corner => CarControls {
-                            throttle: 1.0,
-                            steer: if tick % 16 < 8 { 0.25 } else { -0.25 },
-                            boost: tick.is_multiple_of(2),
-                            handbrake: (10..14).contains(&tick),
-                            ..CarControls::default()
-                        },
-                        SurfaceKind::Ramp => CarControls {
-                            throttle: 1.0,
-                            steer: if tick % 20 < 10 { 0.05 } else { -0.05 },
-                            boost: tick.is_multiple_of(4),
-                            ..CarControls::default()
-                        },
-                        SurfaceKind::Goal => CarControls {
-                            throttle: if tick.is_multiple_of(10) { -0.3 } else { 1.0 },
-                            steer: if tick % 14 < 7 { 0.2 } else { -0.2 },
-                            boost: tick.is_multiple_of(5),
-                            handbrake: (12..15).contains(&tick),
-                            ..CarControls::default()
-                        },
-                        SurfaceKind::JumpLand => CarControls {
-                            throttle: 1.0,
-                            steer: 0.1,
-                            pitch: if (12..25).contains(&tick) { -0.6 } else { 0.2 },
-                            yaw: if (12..25).contains(&tick) { 0.3 } else { 0.0 },
-                            roll: if (8..20).contains(&tick) { 0.4 } else { -0.4 },
-                            jump: tick == 3 || tick == 4 || tick == 14,
-                            boost: (20..28).contains(&tick),
-                            handbrake: false,
-                        },
-                    };
-
-                    // Also exercise `step_tick_with_snap` with the exact quantized end pos on
-                    // alternating ticks.
-                    let snapped =
-                        (tick % 2 == 1).then(|| quantize_pos_ue3(fast.world_pos_bt() * BT_TO_UU));
-                    let ok = if snapped.is_some() {
-                        fast.step_tick_with_snap(&fast_cfg, world, ctrl, snapped)
-                    } else {
-                        fast.step_tick(&fast_cfg, world, ctrl)
-                    };
-                    if !ok {
-                        break;
-                    }
-                    arena.set_car_controls(0, ctrl);
-                    arena.step_tick();
-                    let rs = arena.get_car_state(0);
-                    assert!(
-                        rs.world_contact_normal().is_none(),
-                        "unexpected chassis contact hb={h_idx} {name} tick={tick} pos={:?}",
-                        rs.phys.pos
-                    );
-                    let tag = format!("hb={h_idx} {name} tick={tick}");
-                    assert_car_bit_exact(&fast, rs, &tag);
-                    total_ticks += 1;
-                    if select_plane_for_pos(rs.phys.pos).is_none() {
-                        mesh_zone_ticks += 1;
-                    }
-                    match kind {
-                        SurfaceKind::Backwall => backwall_ticks += 1,
-                        SurfaceKind::Corner => corner_ticks += 1,
-                        SurfaceKind::Ramp => ramp_ticks += 1,
-                        SurfaceKind::Goal => goal_ticks += 1,
-                        SurfaceKind::JumpLand => jump_land_ticks += 1,
+        blk! {
+            let Some(world) = m!(world) else { return };
+            assert!(world.tri_count() == 8_020 && world.cell_ref_count() >= 8_020 && world.grid_dims().iter().all(|&d| d > 0));
+            let (mut cnt, mut handoff) = ([0usize; 7], 0usize);
+            for (hi, &hb) in ALL_HITBOXES.iter().enumerate() {
+                let (mut e, mut sc) = (m!(env hb, world), Vec::new());
+                for &sy in &[-1.0f32, 1.] { let (up, y) = (m!(v 0., -sy, 0.), sy * 5099.); push_tbl! { sc; "backwall_up", SK::B, m!(v 1750. * sy, y, 650.), m!(b up, m!(v 0.25, 0., 1.)), m!(v 200., 0., 900.), 45; "backwall_side", SK::B, m!(v -1850. * sy, y, 950.), m!(b up, m!(v sy, 0., -0.2)), m!(v sy * 850., 0., -180.), 45; } }
+                for &(sx, sy) in &[(-1.0f32, -1.0f32), (-1., 1.), (1., -1.), (1., 1.)] { let up = m!(v -sx * FRAC_1_SQRT_2, -sy * FRAC_1_SQRT_2, 0.); let rot = m!(b up, m!(v -sy * FRAC_1_SQRT_2, sx * FRAC_1_SQRT_2, 0.35)); sc.push(("corner_wall", SK::C, m!(v sx * 3532., sy * 4532., 820.) + up * 21., rot, rot.x_axis * 900., 45)); }
+                for &s in &[-1.0f32, 1.] {
+                    let (fx, fy, fc) = (m!(v s, 0., 0.), m!(v 0., s, 0.), m!(v s * FRAC_1_SQRT_2, s * FRAC_1_SQRT_2, 0.));
+                    push_tbl! { sc;
+                        "floor_to_sidewall_ramp", SK::R, m!(v s * 3560., 200. * s, 20.), m!(b Vec3A::Z, fx), fx * 1200., 55; "floor_to_backwall_ramp", SK::R, m!(v 1800. * s, s * 4670., 20.), m!(b Vec3A::Z, fy), fy * 1200., 55;
+                        "sidewall_to_ceiling_ramp", SK::R, m!(v s * 4075., -300. * s, 1280.), m!(b m!(v -s, 0., 0.), Vec3A::Z), m!(v 0., 0., 1450.), 55; "corner_floor_ramp", SK::R, m!(v s * 3180., s * 4180., 20.), m!(b Vec3A::Z, fc), fc * 1100., 50;
+                        "goal_mouth", SK::G, m!(v 150. * s, s * 5110., 20.), m!(b Vec3A::Z, fy), fy * 850., 50; "goal_floor_deep", SK::G, m!(v -180. * s, s * 5450., 25.), m!(b m!(v 0., -s * 0.039, 0.999), m!(v s * 0.4, s * 0.9, 0.)), m!(v s * 250., s * 550., 0.), 45;
+                        "goal_sidewall", SK::G, m!(v s * 875., s * 5480., 320.), m!(b m!(v -s, 0., 0.), m!(v 0., s, 0.2)), m!(v 0., s * 500., 100.), 40; "goal_ceiling", SK::G, m!(v 0., s * 5460., 581.), m!(b m!(v 0., -s * 0.305, -0.952), m!(v 0.25, -s, 0.)), m!(v 120., -s * 450., 0.), 40;
+                        "goal_backwall", SK::G, m!(v -220., s * 5969., 320.), m!(b m!(v 0., -s * 0.955, -0.297), m!(v 1., 0., 0.15)), m!(v 520., 0., 80.), 40;
                     }
                 }
-            }
-
-            // 9. Mid-rollout promotion from `FastPlaneCar` -> `FastMeshCar` crossing onto ramp.
-            let mut st = CarState::DEFAULT;
-            st.phys.pos = Vec3A::new(3540.0, 0.0, 20.0);
-            st.phys.rot_mat = Mat3A::IDENTITY;
-            st.phys.vel = Vec3A::new(1150.0, 0.0, 0.0);
-            st.set_contact_flags(true, [true; 4]);
-            st.boost = 50.0;
-            arena.clear_persistent_manifolds();
-            arena.reset_car_transient_contacts(0);
-            arena.seed_car_state(0, st);
-            arena.refresh_car_sticky_gate(0);
-            let mut plane_car = FastPlaneCar::new(st, &fast_cfg, FlatPlane::Floor);
-            let ctrl = CarControls {
-                throttle: 1.0,
-                ..CarControls::default()
-            };
-            assert!(plane_car.step_tick(&fast_cfg, ctrl));
-            arena.set_car_controls(0, ctrl);
-            arena.step_tick();
-            let mut mesh_car = FastMeshCar::new_from_plane(plane_car);
-            for tick in 1..40 {
-                if !mesh_car.step_tick(&fast_cfg, world, ctrl) {
-                    break;
+                push_tbl! { sc; "backwall_jump_flip_land", SK::J, m!(v 1800., 5099., 800.), m!(b Vec3A::NEG_Y, Vec3A::Z), m!(v 0., 120., 500.), 55; "ramp_jump_airroll_land", SK::J, m!(v 3920., 0., 36.), m!(b m!(v -0.297, 0., 0.955), m!(v 0.955, 0., 0.297)), m!(v 700., 0., 220.), 55; }
+                for (name, kind, pos, rot, vel, max_t) in sc {
+                    let mut st = CarState::DEFAULT; (st.phys.pos, st.phys.rot_mat, st.phys.vel, st.boost) = (pos, rot, vel, 80.); st.set_contact_flags(true, [true; 4]); let mut fast = env_seed(&mut e, st);
+                    for t in 0..max_t {
+                        let snap = (t % 2 == 1).then(|| position_uu(fast.world_pos_bt() * BT_TO_UU));
+                        let Some(rs) = env_step(&mut e, &mut fast, sctrl(kind, t), snap, &format!("hb={hi} {name} t={t}")) else { break; };
+                        cnt[5] += 1; cnt[6] += usize::from(select_plane_for_pos(rs.phys.pos).is_none()); cnt[kind as usize] += 1;
+                    }
                 }
-                arena.set_car_controls(0, ctrl);
-                arena.step_tick();
-                let rs = arena.get_car_state(0);
-                assert_car_bit_exact(&mesh_car, rs, &format!("handoff hb={h_idx} tick={tick}"));
-                handoff_ticks += 1;
+                let mut st = CarState::DEFAULT; (st.phys.pos, st.phys.vel, st.boost) = (m!(v 3540., 0., 20.), m!(v 1150., 0., 0.), 50.); st.set_contact_flags(true, [true; 4]);
+                seed_arena_car(&mut e.0, st, false); let (mut plane, c) = (FastPlaneCar::new(st, &e.1, FlatPlane::Floor), cc!(throttle: 1.));
+                assert!(plane.step_tick(&e.1, c)); e.0.set_car_controls(0, c); e.0.step_tick(); let mut mesh = FastMeshCar::new_from_plane(plane);
+                for t in 1..40 { if !mesh.step_tick(&e.1, world, c) { break; } e.0.set_car_controls(0, c); e.0.step_tick(); assert_mesh(&mesh, e.0.get_car_state(0), &format!("ho={hi} t={t}")); handoff += 1; }
             }
+            let [bw, co, ra, go, jl, tot, mz] = cnt; assert!(tot > 2_000 && mz > 1_000 && bw > 200 && co > 300 && ra > 150 && go > 300 && jl > 100 && handoff > 50);
         }
-
-        assert!(total_ticks > 2_000, "too few total ticks: {total_ticks}");
-        assert!(
-            mesh_zone_ticks > 1_000,
-            "too few non-interior mesh ticks: {mesh_zone_ticks}"
-        );
-        assert!(
-            backwall_ticks > 200,
-            "too few backwall ticks: {backwall_ticks}"
-        );
-        assert!(corner_ticks > 300, "too few corner ticks: {corner_ticks}");
-        assert!(ramp_ticks > 150, "too few ramp ticks: {ramp_ticks}");
-        assert!(goal_ticks > 300, "too few goal ticks: {goal_ticks}");
-        assert!(
-            jump_land_ticks > 100,
-            "too few jump/land ticks: {jump_land_ticks}"
-        );
-        assert!(handoff_ticks > 50, "too few handoff ticks: {handoff_ticks}");
     }
 
     #[test]
     fn fast_mesh_falls_back_cleanly_on_chassis_contact() {
-        let Some(world) = load_local_soccar_world() else {
-            return;
-        };
-
-        let crash_cases: &[(&str, Vec3A, Mat3A, Vec3A)] = &[
-            // Upside-down car sliding into flat floor.
-            (
-                "upside_down_floor",
-                Vec3A::new(0.0, 0.0, 50.0),
-                basis_from_up_and_fwd(Vec3A::NEG_Z, Vec3A::X),
-                Vec3A::new(400.0, 0.0, -250.0),
-            ),
-            // Upside-down car falling onto curved floor-to-sidewall ramp.
-            (
-                "upside_down_ramp",
-                Vec3A::new(3920.0, 0.0, 100.0),
-                basis_from_up_and_fwd(Vec3A::NEG_Z, Vec3A::X),
-                Vec3A::new(500.0, 0.0, -350.0),
-            ),
-            // Nose-diving straight into Orange backwall mesh.
-            (
-                "nose_into_backwall",
-                Vec3A::new(1800.0, 4950.0, 700.0),
-                basis_from_up_and_fwd(Vec3A::Z, Vec3A::Y),
-                Vec3A::new(0.0, 1800.0, 0.0),
-            ),
-            // Nose-diving into 45-degree corner wall mesh.
-            (
-                "nose_into_corner",
-                Vec3A::new(3380.0, 4380.0, 750.0),
-                basis_from_up_and_fwd(Vec3A::Z, Vec3A::new(1.0, 1.0, 0.0)),
-                Vec3A::new(1200.0, 1200.0, 0.0),
-            ),
-            // Slamming into Orange goalpost.
-            (
-                "nose_into_goalpost",
-                Vec3A::new(925.0, 4970.0, 300.0),
-                basis_from_up_and_fwd(Vec3A::Z, Vec3A::Y),
-                Vec3A::new(0.0, 1800.0, 0.0),
-            ),
-            // Upside-down drop onto bounded goal floor (`soccar_goal_floors`).
-            (
-                "upside_down_goal_floor",
-                Vec3A::new(0.0, 5300.0, 50.0),
-                basis_from_up_and_fwd(Vec3A::NEG_Z, Vec3A::Y),
-                Vec3A::new(0.0, 150.0, -250.0),
-            ),
-            // Upside-down drop onto sloped deep goal floor mesh.
-            (
-                "upside_down_goal_floor_mesh",
-                Vec3A::new(0.0, 5550.0, 55.0),
-                basis_from_up_and_fwd(Vec3A::NEG_Z, Vec3A::Y),
-                Vec3A::new(0.0, 150.0, -250.0),
-            ),
-        ];
-
-        for &hb in &[Hitbox::Octane, Hitbox::Breakout] {
-            let mut arena = make_single_car_arena(hb);
-            let fast_cfg = FastPlaneConfig::for_config(hb.config());
-
-            for &(name, pos, rot, vel) in crash_cases {
-                let mut st = CarState::DEFAULT;
-                st.phys.pos = pos;
-                st.phys.rot_mat = rot;
-                st.phys.vel = vel;
-                st.set_contact_flags(false, [false; 4]);
-
-                let mut fast = seed_both(&mut arena, st, &fast_cfg, world);
-                let mut fell_back = false;
-                let mut arena_hit_world = false;
-
-                for tick in 0..40 {
-                    let ctrl = CarControls {
-                        throttle: 1.0,
-                        ..CarControls::default()
-                    };
-                    let ok = if fell_back {
-                        false
-                    } else {
-                        fast.step_tick(&fast_cfg, world, ctrl)
-                    };
-                    arena.set_car_controls(0, ctrl);
-                    arena.step_tick();
-                    let rs = arena.get_car_state(0);
-
-                    if rs.world_contact_normal().is_some() {
-                        arena_hit_world = true;
-                        assert!(
-                            !ok,
-                            "{hb:?} {name} tick={tick}: FastMeshCar returned true on chassis contact!"
-                        );
+        blk! {
+            let Some(world) = m!(world) else { return };
+            let crash = tbl! {
+                "upside_down_floor", m!(v 0., 0., 50.), m!(b Vec3A::NEG_Z, Vec3A::X), m!(v 400., 0., -250.); "upside_down_ramp", m!(v 3920., 0., 100.), m!(b Vec3A::NEG_Z, Vec3A::X), m!(v 500., 0., -350.);
+                "nose_into_backwall", m!(v 1800., 4950., 700.), m!(b Vec3A::Z, Vec3A::Y), m!(v 0., 1800., 0.); "nose_into_corner", m!(v 3380., 4380., 750.), m!(b Vec3A::Z, m!(v 1., 1., 0.)), m!(v 1200., 1200., 0.);
+                "nose_into_goalpost", m!(v 925., 4970., 300.), m!(b Vec3A::Z, Vec3A::Y), m!(v 0., 1800., 0.); "upside_down_goal_floor", m!(v 0., 5300., 50.), m!(b Vec3A::NEG_Z, Vec3A::Y), m!(v 0., 150., -250.);
+                "upside_down_goal_floor_mesh", m!(v 0., 5550., 55.), m!(b Vec3A::NEG_Z, Vec3A::Y), m!(v 0., 150., -250.);
+            };
+            let ct = cc!(throttle: 1.);
+            for &hb in &[Hitbox::Octane, Hitbox::Breakout] {
+                let mut e = m!(env hb, world);
+                for &(nm, pos, rot, vel) in &crash {
+                    let mut st = CarState::DEFAULT; (st.phys.pos, st.phys.rot_mat, st.phys.vel) = (pos, rot, vel); st.set_contact_flags(false, [false; 4]);
+                    let (mut fast, mut fell, mut hit) = (env_seed(&mut e, st), false, false);
+                    for t in 0..40 {
+                        let ok = !fell && fast.step_tick(&e.1, world, ct); e.0.set_car_controls(0, ct); e.0.step_tick(); let rs = e.0.get_car_state(0);
+                        if rs.world_contact_normal().is_some() { hit = true; assert!(!ok, "{hb:?} {nm} t={t}"); }
+                        if ok { assert_mesh(&fast, rs, &format!("crash {hb:?} {nm} t={t}")); } else { fell = true; }
                     }
-                    if ok {
-                        assert_car_bit_exact(
-                            &fast,
-                            rs,
-                            &format!("crash {hb:?} {name} tick={tick}"),
-                        );
-                    } else {
-                        fell_back = true;
-                    }
+                    assert!(hit && fell, "{hb:?} {nm}");
                 }
-                assert!(
-                    arena_hit_world,
-                    "{hb:?} {name}: test case failed to trigger an actual RocketSim contact"
-                );
-                assert!(
-                    fell_back,
-                    "{hb:?} {name}: FastMeshCar must fall back before/on chassis contact"
-                );
             }
         }
     }
 
     #[test]
     fn fast_mesh_randomized_fuzz_near_curves_is_bit_exact() {
-        let Some(world) = load_local_soccar_world() else {
-            return;
-        };
-
-        let mut rng = Lcg(0x50cc_a43e_5412_9876);
-        let mut total_checked = 0usize;
-        let mut mesh_zone_checked = 0usize;
-
-        for (h_idx, &hb) in ALL_HITBOXES.iter().enumerate() {
-            let mut arena = make_single_car_arena(hb);
-            let fast_cfg = FastPlaneConfig::for_config(hb.config());
-
-            for trial in 0..30 {
-                let sx = if rng.bool(0.5) { 1.0 } else { -1.0 };
-                let sy = if rng.bool(0.5) { 1.0 } else { -1.0 };
-                let ang = rng.f32(-PI, PI);
-                let jitter = Mat3A::from_euler(
-                    glam::EulerRot::ZYX,
-                    rng.f32(-0.15, 0.15),
-                    rng.f32(-0.18, 0.18),
-                    rng.f32(-0.18, 0.18),
-                );
-
-                let (pos, rot, vel) = match trial % 6 {
-                    // Backwall
-                    0 => {
-                        let up = Vec3A::new(0.0, -sy, 0.0);
-                        let fwd = Vec3A::new(ang.cos(), 0.0, ang.sin());
-                        (
-                            Vec3A::new(
-                                sx * rng.f32(1150.0, 2600.0),
-                                sy * (5120.0 - rng.f32(18.0, 38.0)),
-                                rng.f32(360.0, 1450.0),
-                            ),
-                            basis_from_up_and_fwd(up, fwd) * jitter,
-                            Vec3A::new(
-                                rng.f32(-1200.0, 1200.0),
-                                rng.f32(-80.0, 80.0),
-                                rng.f32(-800.0, 1000.0),
-                            ),
-                        )
-                    }
-                    // 45-degree corner wall
-                    1 => {
-                        let up = Vec3A::new(-sx * FRAC_1_SQRT_2, -sy * FRAC_1_SQRT_2, 0.0);
-                        let t = rng.f32(-280.0, 280.0);
-                        let bx = sx * (3532.0 + t);
-                        let by = sy * (4532.0 - t);
-                        let tang = Vec3A::new(-sy * FRAC_1_SQRT_2, sx * FRAC_1_SQRT_2, 0.0);
-                        let fwd = tang * ang.cos() + Vec3A::Z * ang.sin();
-                        (
-                            Vec3A::new(bx, by, rng.f32(380.0, 1420.0)) + up * rng.f32(18.0, 40.0),
-                            basis_from_up_and_fwd(up, fwd) * jitter,
-                            tang * rng.f32(-1100.0, 1100.0)
-                                + Vec3A::Z * rng.f32(-700.0, 900.0)
-                                + up * rng.f32(-60.0, 60.0),
-                        )
-                    }
-                    // Floor-to-sidewall curved ramp zone
-                    2 => {
-                        let theta = rng.f32(0.0, std::f32::consts::FRAC_PI_2);
-                        let up = Vec3A::new(-sx * theta.sin(), 0.0, theta.cos());
-                        let fwd = Vec3A::new(sx * theta.cos(), 0.0, theta.sin()) * ang.cos()
-                            + Vec3A::Y * ang.sin();
-                        let r = 256.0 - rng.f32(20.0, 42.0);
-                        (
-                            Vec3A::new(
-                                sx * (4096.0 - 256.0 + r * theta.sin()),
-                                rng.f32(-2800.0, 2800.0),
-                                256.0 - r * theta.cos(),
-                            ),
-                            basis_from_up_and_fwd(up, fwd) * jitter,
-                            Vec3A::new(
-                                rng.f32(-800.0, 800.0),
-                                rng.f32(-1100.0, 1100.0),
-                                rng.f32(-500.0, 700.0),
-                            ),
-                        )
-                    }
-                    // Floor-to-backwall curved ramp zone
-                    3 => {
-                        let theta = rng.f32(0.0, std::f32::consts::FRAC_PI_2);
-                        let up = Vec3A::new(0.0, -sy * theta.sin(), theta.cos());
-                        let fwd = Vec3A::new(0.0, sy * theta.cos(), theta.sin()) * ang.cos()
-                            + Vec3A::X * ang.sin();
-                        let r = 256.0 - rng.f32(20.0, 42.0);
-                        (
-                            Vec3A::new(
-                                sx * rng.f32(1150.0, 2500.0),
-                                sy * (5120.0 - 256.0 + r * theta.sin()),
-                                256.0 - r * theta.cos(),
-                            ),
-                            basis_from_up_and_fwd(up, fwd) * jitter,
-                            Vec3A::new(
-                                rng.f32(-900.0, 900.0),
-                                rng.f32(-800.0, 800.0),
-                                rng.f32(-500.0, 700.0),
-                            ),
-                        )
-                    }
-                    // Sidewall-to-ceiling curve zone
-                    4 => {
-                        let theta = rng.f32(0.0, std::f32::consts::FRAC_PI_2);
-                        let up = Vec3A::new(-sx * theta.cos(), 0.0, -theta.sin());
-                        let fwd = Vec3A::new(-sx * theta.sin(), 0.0, theta.cos()) * ang.cos()
-                            + Vec3A::Y * ang.sin();
-                        let r = 512.0 - rng.f32(22.0, 60.0);
-                        (
-                            Vec3A::new(
-                                sx * (4096.0 - 512.0 + r * theta.cos()),
-                                rng.f32(-2600.0, 2600.0),
-                                2048.0 - 512.0 + r * theta.sin(),
-                            ),
-                            basis_from_up_and_fwd(up, fwd) * jitter,
-                            Vec3A::new(
-                                rng.f32(-800.0, 800.0),
-                                rng.f32(-900.0, 900.0),
-                                rng.f32(-400.0, 800.0),
-                            ),
-                        )
-                    }
-                    // Deep goal pocket (floor / sidewall / ceiling / air)
-                    _ => {
-                        let mode = trial % 3;
-                        let (p, u, f) = match mode {
-                            0 => (
-                                Vec3A::new(
-                                    rng.f32(-650.0, 650.0),
-                                    sy * rng.f32(5250.0, 5820.0),
-                                    rng.f32(18.0, 45.0),
-                                ),
-                                Vec3A::Z,
-                                Vec3A::new(ang.cos(), ang.sin(), 0.0),
-                            ),
-                            1 => (
-                                Vec3A::new(
-                                    sx * (896.0 - rng.f32(19.0, 38.0)),
-                                    sy * rng.f32(5300.0, 5800.0),
-                                    rng.f32(180.0, 480.0),
-                                ),
-                                Vec3A::new(-sx, 0.0, 0.0),
-                                Vec3A::new(0.0, ang.cos(), ang.sin()),
-                            ),
-                            _ => (
-                                Vec3A::new(
-                                    rng.f32(-550.0, 550.0),
-                                    sy * rng.f32(5200.0, 5300.0),
-                                    640.0 - rng.f32(21.0, 48.0),
-                                ),
-                                Vec3A::NEG_Z,
-                                Vec3A::new(ang.cos(), ang.sin(), 0.0),
-                            ),
-                        };
-                        (
-                            p,
-                            basis_from_up_and_fwd(u, f) * jitter,
-                            Vec3A::new(
-                                rng.f32(-600.0, 600.0),
-                                rng.f32(-600.0, 600.0),
-                                rng.f32(-300.0, 300.0),
-                            ),
-                        )
-                    }
-                };
-
-                let mut st = CarState::DEFAULT;
-                st.phys.pos = pos;
-                st.phys.rot_mat = rot;
-                st.phys.vel = vel;
-                st.phys.ang_vel =
-                    Vec3A::new(rng.f32(-2.0, 2.0), rng.f32(-2.0, 2.0), rng.f32(-2.5, 2.5));
-                let wf = [rng.bool(0.7), rng.bool(0.7), rng.bool(0.7), rng.bool(0.7)];
-                let gnd = wf.iter().filter(|&&w| w).count() >= 3;
-                st.set_contact_flags(gnd, wf);
-                st.boost = if rng.bool(0.15) {
-                    0.0
-                } else {
-                    rng.f32(0.0, 100.0)
-                };
-                st.is_boosting = st.boost > 0.0 && rng.bool(0.4);
-                st.boosting_time = if st.is_boosting {
-                    rng.f32(0.0, 0.2)
-                } else {
-                    0.0
-                };
-                st.handbrake_val = rng.f32(0.0, 1.0);
-                st.is_supersonic = rng.bool(0.25);
-                st.supersonic_grace_timer = if st.is_supersonic {
-                    rng.f32(0.0, 0.9)
-                } else {
-                    0.0
-                };
-                st.has_jumped = if gnd { rng.bool(0.2) } else { rng.bool(0.5) };
-                st.is_jumping = st.has_jumped && rng.bool(0.3);
-                st.jump_ticks = if st.is_jumping {
-                    (rng.next_u32() % 20) + 1
-                } else {
-                    rng.next_u32() % 30
-                };
-                st.jump_hold_broken = rng.bool(0.2);
-                st.has_flipped = st.has_jumped && !st.is_jumping && rng.bool(0.3);
-                st.is_flipping = st.has_flipped && rng.bool(0.6);
-                st.flip_time = if !st.has_flipped && !st.is_flipping && rng.bool(0.35) {
-                    0.0
-                } else {
-                    rng.f32(0.0, 0.9)
-                };
-                if st.has_flipped {
-                    let fa = rng.f32(0.0, TAU);
-                    st.flip_rel_torque = Vec3A::new(fa.cos(), fa.sin(), 0.0);
-                }
-                st.air_time = if gnd { 0.0 } else { rng.f32(0.0, 1.4) };
-                st.air_time_since_jump = if st.has_jumped && !st.is_jumping {
-                    rng.f32(0.0, 1.2)
-                } else {
-                    0.0
-                };
-                st.set_prev_controls(CarControls {
-                    jump: rng.bool(0.2),
-                    boost: st.is_boosting,
-                    handbrake: rng.bool(0.2),
-                    ..CarControls::default()
-                });
-
-                arena.clear_persistent_manifolds();
-                arena.reset_car_transient_contacts(0);
-                arena.seed_car_state(0, st);
-                arena.refresh_car_sticky_gate(0);
-                let Some(mut fast) = FastMeshCar::new_refreshed(st, &fast_cfg, world) else {
-                    continue;
-                };
-
-                let mut ctrl = CarControls {
-                    throttle: rng.f32(-1.0, 1.0),
-                    steer: rng.f32(-1.0, 1.0),
-                    pitch: rng.f32(-1.0, 1.0),
-                    yaw: rng.f32(-1.0, 1.0),
-                    roll: rng.f32(-1.0, 1.0),
-                    jump: false,
-                    boost: rng.bool(0.4),
-                    handbrake: rng.bool(0.25),
-                };
-                for tick in 0..15 {
-                    if rng.bool(0.25) {
-                        ctrl.throttle = if rng.bool(0.2) {
-                            0.0
-                        } else {
-                            rng.f32(-1.0, 1.0)
-                        };
-                        ctrl.steer = rng.f32(-1.0, 1.0);
-                        ctrl.pitch = rng.f32(-1.0, 1.0);
-                        ctrl.yaw = rng.f32(-1.0, 1.0);
-                        ctrl.roll = rng.f32(-1.0, 1.0);
-                        ctrl.boost = rng.bool(0.4);
-                        ctrl.handbrake = rng.bool(0.25);
-                    }
-                    if rng.bool(0.1) {
-                        ctrl.jump = !ctrl.jump;
-                    }
-                    if !fast.step_tick(&fast_cfg, world, ctrl) {
-                        break;
-                    }
-                    arena.set_car_controls(0, ctrl);
-                    arena.step_tick();
-                    let rs = arena.get_car_state(0);
-                    assert!(
-                        rs.world_contact_normal().is_none(),
-                        "fuzz unexpected contact hb={h_idx} trial={trial} tick={tick} pos={:?}",
-                        rs.phys.pos
-                    );
-                    let tag = format!("fuzz hb={h_idx} trial={trial} tick={tick}");
-                    assert_car_bit_exact(&fast, rs, &tag);
-                    total_checked += 1;
-                    if select_plane_for_pos(rs.phys.pos).is_none() {
-                        mesh_zone_checked += 1;
+        blk! {
+            let Some(world) = m!(world) else { return };
+            let (mut rng, mut tot, mut mz) = (Lcg(0x50cc_a43e_5412_9876), 0usize, 0usize);
+            for (hi, &hb) in ALL_HITBOXES.iter().enumerate() {
+                let mut e = m!(env hb, world);
+                for tr in 0..30 {
+                    let st = fuzz_state(&mut rng, tr); seed_arena_car(&mut e.0, st, false); let Some(mut fast) = FastMeshCar::new_refreshed(st, &e.1, world) else { continue; };
+                    let (b, h) = (rng.bool(0.4), rng.bool(0.25)); let mut c = rc(&mut rng, false, b, h);
+                    for t in 0..15 {
+                        if rng.bool(0.25) { c.throttle = m!(r0 !rng.bool(0.2), rng, -1., 1.); (c.steer, c.boost, c.handbrake) = (rng.f32(-1., 1.), rng.bool(0.4), rng.bool(0.25)); }
+                        if rng.bool(0.1) { c.jump = !c.jump; }
+                        let Some(rs) = env_step(&mut e, &mut fast, c, None, &format!("fuzz hb={hi} tr={tr} t={t}")) else { break; };
+                        tot += 1; mz += usize::from(select_plane_for_pos(rs.phys.pos).is_none());
                     }
                 }
             }
+            assert!(tot > 500 && mz > 400);
         }
-
-        assert!(
-            total_checked > 500,
-            "too few fuzz ticks verified: {total_checked}"
-        );
-        assert!(
-            mesh_zone_checked > 400,
-            "too few non-interior fuzz ticks verified: {mesh_zone_checked}"
-        );
     }
 
     #[test]
     fn fast_mesh_rejects_invalid_and_non_finite_configs() {
-        if !rocketsim::is_initialized() {
-            assert!(soccar_static_world().is_none());
+        blk! {
+            if !rocketsim::is_initialized() { assert!(soccar_static_world().is_none()); }
+            for c in STOCK_CAR_CONFIGS { assert!(FastPlaneConfig::new(c).is_valid_mesh_config() && FastPlaneConfig::for_config(c).is_valid_mesh_config()); }
+            let giant = FastPlaneConfig::for_config(CarBodyConfig::OCTANE.with_hitbox_size(Vec3A::splat(300.))); assert!(!giant.within_plane_margin() && giant.is_valid_mesh_config());
+            let b = CarBodyConfig::OCTANE; let (sz, off, fw, bw) = (b.hitbox_size(), b.hitbox_pos_offset(), b.front_wheels(), b.back_wheels());
+            bad_cfg! {
+                b.with_hitbox_size(Vec3A::NAN); b.with_hitbox_size(m!(v f32::INFINITY, sz.y, sz.z)); b.with_hitbox_size(m!(v -1., sz.y, sz.z)); b.with_hitbox_size(m!(v 0., sz.y, sz.z));
+                b.with_hitbox_size(m!(v sz.x, 0., sz.z)); b.with_hitbox_size(m!(v sz.x, sz.y, 0.)); b.with_hitbox_size(Vec3A::splat(1.0e30));
+                b.with_hitbox_pos_offset(m!(v f32::NAN, off.y, off.z)); b.with_hitbox_pos_offset(m!(v off.x, f32::NEG_INFINITY, off.z)); b.with_dodge_deadzone(f32::NAN); b.with_dodge_deadzone(f32::INFINITY);
+                b.with_front_wheels(wf!(fw; wheel_radius = f32::NAN)); b.with_back_wheels(wf!(bw; wheel_radius = -0.5)); b.with_front_wheels(wf!(fw; suspension_rest_length = f32::NAN));
+                b.with_back_wheels(wf!(bw; suspension_rest_length = -1.)); b.with_front_wheels(wf!(fw; suspension_rest_length = f32::MAX, wheel_radius = f32::MAX));
+                b.with_front_wheels(wf!(fw; connection_point_offset = m!(v f32::NAN, 0., 0.)));
+                b.with_front_wheels(wf!(fw; connection_point_offset = m!(v 0., fw.connection_point_offset.y, fw.connection_point_offset.z))).with_back_wheels(wf!(bw; connection_point_offset = m!(v 0., bw.connection_point_offset.y, bw.connection_point_offset.z)));
+            }
+            let valid = CarState::DEFAULT; assert!(FastMeshCar::can_start(&valid));
+            bad_st! { valid, c => c.is_demoed = true; c.set_world_contact_normal(Some(Vec3A::Z)); c.phys.pos.x = f32::NAN; c.phys.vel.y = f32::INFINITY; c.phys.ang_vel.z = f32::NEG_INFINITY; c.phys.rot_mat.z_axis.z = f32::NAN; c.boost = f32::NAN; c.handbrake_val = f32::INFINITY; }
         }
-
-        for (idx, cfg) in STOCK_CAR_CONFIGS.into_iter().enumerate() {
-            let direct = FastPlaneConfig::new(cfg);
-            let cached = FastPlaneConfig::for_config(cfg);
-            assert!(direct.is_valid_mesh_config(), "stock {idx} direct");
-            assert!(cached.is_valid_mesh_config(), "stock {idx} cached");
-        }
-
-        // Oversized valid body fails `within_plane_margin` (122 UU) but stays valid for mesh OBB SAT.
-        let giant = FastPlaneConfig::for_config(
-            CarBodyConfig::OCTANE.with_hitbox_size(Vec3A::splat(300.0)),
-        );
-        assert!(!giant.within_plane_margin());
-        assert!(giant.is_valid_mesh_config());
-
-        let base = CarBodyConfig::OCTANE;
-        let sz = base.hitbox_size();
-        let off = base.hitbox_pos_offset();
-        let fw = base.front_wheels();
-        let bw = base.back_wheels();
-
-        let bad_configs = [
-            base.with_hitbox_size(Vec3A::NAN),
-            base.with_hitbox_size(Vec3A::new(f32::INFINITY, sz.y, sz.z)),
-            base.with_hitbox_size(Vec3A::new(-1.0, sz.y, sz.z)),
-            base.with_hitbox_size(Vec3A::new(0.0, sz.y, sz.z)),
-            base.with_hitbox_size(Vec3A::new(sz.x, 0.0, sz.z)),
-            base.with_hitbox_size(Vec3A::new(sz.x, sz.y, 0.0)),
-            base.with_hitbox_size(Vec3A::splat(1.0e30)),
-            base.with_hitbox_pos_offset(Vec3A::new(f32::NAN, off.y, off.z)),
-            base.with_hitbox_pos_offset(Vec3A::new(off.x, f32::NEG_INFINITY, off.z)),
-            base.with_dodge_deadzone(f32::NAN),
-            base.with_dodge_deadzone(f32::INFINITY),
-            base.with_front_wheels(WheelPairConfig {
-                wheel_radius: f32::NAN,
-                ..fw
-            }),
-            base.with_back_wheels(WheelPairConfig {
-                wheel_radius: -0.5,
-                ..bw
-            }),
-            base.with_front_wheels(WheelPairConfig {
-                suspension_rest_length: f32::NAN,
-                ..fw
-            }),
-            base.with_back_wheels(WheelPairConfig {
-                suspension_rest_length: -1.0,
-                ..bw
-            }),
-            base.with_front_wheels(WheelPairConfig {
-                suspension_rest_length: f32::MAX,
-                wheel_radius: f32::MAX,
-                ..fw
-            }),
-            base.with_front_wheels(WheelPairConfig {
-                connection_point_offset: Vec3A::new(f32::NAN, 0.0, 0.0),
-                ..fw
-            }),
-            // Zero total wheelbase yields `0.0 / 0.0 = NaN` in `suspension_strengths`.
-            base.with_front_wheels(WheelPairConfig {
-                connection_point_offset: Vec3A::new(
-                    0.0,
-                    fw.connection_point_offset.y,
-                    fw.connection_point_offset.z,
-                ),
-                ..fw
-            })
-            .with_back_wheels(WheelPairConfig {
-                connection_point_offset: Vec3A::new(
-                    0.0,
-                    bw.connection_point_offset.y,
-                    bw.connection_point_offset.z,
-                ),
-                ..bw
-            }),
-        ];
-        for (idx, cfg) in bad_configs.into_iter().enumerate() {
-            assert!(
-                !FastPlaneConfig::new(cfg).is_valid_mesh_config(),
-                "bad config {idx} must be rejected by FastPlaneConfig::new"
-            );
-            assert!(
-                !FastPlaneConfig::for_config(cfg).is_valid_mesh_config(),
-                "bad config {idx} must be rejected by FastPlaneConfig::for_config"
-            );
-            assert!(
-                !FastPlaneConfig::new(cfg).within_plane_margin(),
-                "bad config {idx} must also fail within_plane_margin"
-            );
-        }
-
-        // `can_start` rejects demoed, prior world contact, and non-finite state fields.
-        let valid = CarState::DEFAULT;
-        assert!(FastMeshCar::can_start(&valid));
-
-        let mut demoed = valid;
-        demoed.is_demoed = true;
-        assert!(!FastMeshCar::can_start(&demoed));
-
-        let mut contacted = valid;
-        contacted.set_world_contact_normal(Some(Vec3A::Z));
-        assert!(!FastMeshCar::can_start(&contacted));
-
-        let mut bad_pos = valid;
-        bad_pos.phys.pos.x = f32::NAN;
-        assert!(!FastMeshCar::can_start(&bad_pos));
-
-        let mut bad_vel = valid;
-        bad_vel.phys.vel.y = f32::INFINITY;
-        assert!(!FastMeshCar::can_start(&bad_vel));
-
-        let mut bad_ang = valid;
-        bad_ang.phys.ang_vel.z = f32::NEG_INFINITY;
-        assert!(!FastMeshCar::can_start(&bad_ang));
-
-        let mut bad_rot = valid;
-        bad_rot.phys.rot_mat.z_axis.z = f32::NAN;
-        assert!(!FastMeshCar::can_start(&bad_rot));
-
-        let mut bad_boost = valid;
-        bad_boost.boost = f32::NAN;
-        assert!(!FastMeshCar::can_start(&bad_boost));
-
-        let mut bad_hb = valid;
-        bad_hb.handbrake_val = f32::INFINITY;
-        assert!(!FastMeshCar::can_start(&bad_hb));
     }
 
     #[test]
     fn fast_mesh_step_tick_probe_tracks_step_tick() {
-        let Some(world) = load_local_soccar_world() else {
-            return;
-        };
-        let fast_cfg = FastPlaneConfig::for_config(Hitbox::Octane.config());
-
-        let corner_up = Vec3A::new(-FRAC_1_SQRT_2, -FRAC_1_SQRT_2, 0.0);
-        let corner_rot =
-            basis_from_up_and_fwd(corner_up, Vec3A::new(-FRAC_1_SQRT_2, FRAC_1_SQRT_2, 0.35));
-        let cases = [
-            (
-                "flat_floor",
-                false,
-                Vec3A::new(0.0, 0.0, 17.01),
-                Mat3A::IDENTITY,
-                Vec3A::new(1100.0, 0.0, 0.0),
-                CarControls {
-                    throttle: 1.0,
-                    steer: 0.35,
-                    boost: true,
-                    ..CarControls::default()
-                },
-            ),
-            (
-                "backwall",
-                true,
-                Vec3A::new(1750.0, 5099.0, 650.0),
-                basis_from_up_and_fwd(Vec3A::NEG_Y, Vec3A::new(0.25, 0.0, 1.0)),
-                Vec3A::new(200.0, 0.0, 900.0),
-                CarControls {
-                    throttle: 1.0,
-                    steer: 0.15,
-                    boost: true,
-                    ..CarControls::default()
-                },
-            ),
-            (
-                "corner_wall",
-                true,
-                Vec3A::new(3532.0, 4532.0, 820.0) + corner_up * 21.0,
-                corner_rot,
-                corner_rot.x_axis * 900.0,
-                CarControls {
-                    throttle: 1.0,
-                    steer: -0.15,
-                    boost: true,
-                    ..CarControls::default()
-                },
-            ),
-            (
-                "goal_sidewall",
-                true,
-                Vec3A::new(875.0, 5480.0, 320.0),
-                basis_from_up_and_fwd(Vec3A::NEG_X, Vec3A::new(0.0, 1.0, 0.2)),
-                Vec3A::new(0.0, 500.0, 100.0),
-                CarControls {
-                    throttle: 1.0,
-                    ..CarControls::default()
-                },
-            ),
-            (
-                "floor_to_sidewall_ramp",
-                true,
-                Vec3A::new(3800.0, 0.0, 18.0),
-                Mat3A::IDENTITY,
-                Vec3A::new(850.0, 0.0, 0.0),
-                CarControls {
-                    throttle: 1.0,
-                    steer: 0.1,
-                    ..CarControls::default()
-                },
-            ),
-            (
-                "sidewall_to_ceiling_ramp",
-                true,
-                Vec3A::new(4075.0, -300.0, 1480.0),
-                basis_from_up_and_fwd(Vec3A::NEG_X, Vec3A::Z),
-                Vec3A::new(0.0, 0.0, 1000.0),
-                CarControls {
-                    throttle: 1.0,
-                    ..CarControls::default()
-                },
-            ),
-        ];
-
-        for (label, expect_mesh_zone, pos, rot, vel, ctrl) in cases {
-            let mut st = CarState::DEFAULT;
-            st.phys.pos = pos;
-            st.phys.rot_mat = rot;
-            st.phys.vel = vel;
-            st.boost = 100.0;
-            st.set_contact_flags(true, [true; 4]);
-
-            let mut exact = FastMeshCar::new_refreshed(st, &fast_cfg, world)
-                .unwrap_or_else(|| panic!("{label}: new_refreshed returned None"));
-            let mut probe = exact;
-            let mut saw_mesh_zone = false;
-            for tick in 0..15usize {
-                if select_plane_for_pos(exact.state().phys.pos).is_none() {
-                    saw_mesh_zone = true;
+        blk! {
+            let Some(world) = m!(world) else { return };
+            let (cfg, cup) = (FastPlaneConfig::for_config(Hitbox::Octane.config()), m!(v -FRAC_1_SQRT_2, -FRAC_1_SQRT_2, 0.)); let crot = m!(b cup, m!(v -FRAC_1_SQRT_2, FRAC_1_SQRT_2, 0.35));
+            for (lbl, want_mz, pos, rot, vel, c) in tbl! {
+                "flat_floor", false, m!(v 0., 0., 17.01), Mat3A::IDENTITY, m!(v 1100., 0., 0.), cc!(throttle: 1., steer: 0.35, boost: true);
+                "backwall", true, m!(v 1750., 5099., 650.), m!(b Vec3A::NEG_Y, m!(v 0.25, 0., 1.)), m!(v 200., 0., 900.), cc!(throttle: 1., steer: 0.15, boost: true);
+                "corner_wall", true, m!(v 3532., 4532., 820.) + cup * 21., crot, crot.x_axis * 900., cc!(throttle: 1., steer: -0.15, boost: true);
+                "goal_sidewall", true, m!(v 875., 5480., 320.), m!(b Vec3A::NEG_X, m!(v 0., 1., 0.2)), m!(v 0., 500., 100.), cc!(throttle: 1.);
+                "floor_to_sidewall_ramp", true, m!(v 3800., 0., 18.), Mat3A::IDENTITY, m!(v 850., 0., 0.), cc!(throttle: 1., steer: 0.1);
+                "sidewall_to_ceiling_ramp", true, m!(v 4075., -300., 1480.), m!(b Vec3A::NEG_X, Vec3A::Z), m!(v 0., 0., 1000.), cc!(throttle: 1.);
+            } {
+                let mut st = CarState::DEFAULT; (st.phys.pos, st.phys.rot_mat, st.phys.vel, st.boost) = (pos, rot, vel, 100.); st.set_contact_flags(true, [true; 4]);
+                let mut ex = FastMeshCar::new_refreshed(st, &cfg, world).expect("new_refreshed"); let (mut pr, mut saw_mz) = (ex, false);
+                for t in 0..15usize {
+                    saw_mz |= select_plane_for_pos(ex.state().phys.pos).is_none(); assert!(ex.step_tick(&cfg, world, c), "{lbl} exact t={t}");
+                    assert!(pr.step_tick_probe(&cfg, world, c), "{lbl} probe t={t}"); let d = (pr.state().phys.pos - ex.state().phys.pos).length(); assert!(d < 0.5, "{lbl}: probe drifted {d:.4} UU at t={t}");
                 }
-                assert!(
-                    exact.step_tick(&fast_cfg, world, ctrl),
-                    "{label}: exact step_tick returned false at tick {tick} pos={:?}",
-                    exact.state().phys.pos
-                );
-                assert!(
-                    probe.step_tick_probe(&fast_cfg, world, ctrl),
-                    "{label}: step_tick_probe returned false at tick {tick} pos={:?}",
-                    probe.state().phys.pos
-                );
-                let dist = (probe.state().phys.pos - exact.state().phys.pos).length();
-                assert!(
-                    dist < 0.5,
-                    "{label}: probe drifted {dist:.4} UU at tick {tick}"
-                );
+                assert!(!want_mz || saw_mz, "{lbl}: expected non-interior mesh ticks");
             }
-            if expect_mesh_zone {
-                assert!(saw_mesh_zone, "{label}: expected non-interior mesh ticks");
+            for (ok, p) in tbl! { true, m!(v 0., 0., 500.); true, m!(v 3700., 0., 20.); false, m!(v 0., 0., -5.); false, m!(v 1750., 5119., 650.); } {
+                assert_eq!(world.chassis_clears_world(p * (1. / BT_TO_UU), Mat3A::IDENTITY, &cfg), ok);
             }
+            assert!(select_plane_for_pos(m!(v 3700., 0., 20.)).is_none());
         }
-
-        // Verify direct `chassis_clears_world` accepts open interior poses and rejects floor scrape.
-        let clear_pos = Vec3A::new(0.0, 0.0, 500.0) * (1.0 / BT_TO_UU);
-        assert!(world.chassis_clears_world(clear_pos, Mat3A::IDENTITY, &fast_cfg));
-        let floor_margin_pos = Vec3A::new(3700.0, 0.0, 20.0) * (1.0 / BT_TO_UU);
-        assert!(select_plane_for_pos(floor_margin_pos * BT_TO_UU).is_none());
-        assert!(world.chassis_clears_world(floor_margin_pos, Mat3A::IDENTITY, &fast_cfg));
-        let underground = Vec3A::new(0.0, 0.0, -5.0) * (1.0 / BT_TO_UU);
-        assert!(!world.chassis_clears_world(underground, Mat3A::IDENTITY, &fast_cfg));
-        let backwall_scrape = Vec3A::new(1750.0, 5119.0, 650.0) * (1.0 / BT_TO_UU);
-        assert!(!world.chassis_clears_world(backwall_scrape, Mat3A::IDENTITY, &fast_cfg));
     }
 }

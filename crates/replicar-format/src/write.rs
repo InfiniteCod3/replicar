@@ -4,97 +4,75 @@
 use std::collections::BTreeSet;
 use std::fs::File;
 use std::io;
-use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::ops::Range;
+use std::path::Path;
 
-use arrow_array::RecordBatch;
-use arrow_schema::{DataType, Schema};
+use arrow_array::{RecordBatch, UInt32Array};
+use arrow_schema::{DataType, Field, SchemaRef};
+use arrow_select::take::take;
 use parquet::arrow::ArrowWriter;
 use parquet::basic::{Compression, Encoding, ZstdLevel};
 use parquet::file::metadata::KeyValue;
 use parquet::file::properties::WriterProperties;
 use parquet::schema::types::ColumnPath;
 
-use crate::columns::{Columns, child_bool, child_f32, child_str, child_u8, child_u16, child_u64};
+use crate::columns::*;
 use crate::header::{HEADER_KEY, Header};
-use crate::record::{
-    BallContact, Body, BoostPickup, Car, CarInternals, Controls, Event, Frame, StatEvent,
-};
+use crate::record::{BallContact, BoostPickup, Event, Frame, StatEvent};
 use crate::resimulation::Resimulation;
 
-/// A column group (docs/glossary.md, "Column group"); the frame columns are always written.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum Group {
-    State,
-    Game,
-    Updates,
-    Future,
-    /// Opt-in: what the fitted inference chose, to resimulate without fitting.
-    Resimulation,
-    /// Opt-in: the replay's network feed as replicar decodes it.
-    Network,
-    /// Opt-in: what the reconstruction measured about itself.
-    Diagnostics,
+macro_rules! push_cols {
+    ($cols:expr, $rows:expr, $group:expr => $($spec:tt)*) => {{ push_cols!(@step $cols, $rows, $group; $($spec)*); }};
+    (@step $c:expr, $r:expr, $g:expr;) => {};
+    (@step $c:expr, $r:expr, $g:expr; bool_it($n:expr, $it:expr) $(, $($rest:tt)*)?) => {
+        $c.bool($n, $g, $it); $(push_cols!(@step $c, $r, $g; $($rest)*);)?
+    };
+    (@step $c:expr, $r:expr, $g:expr; $k:ident($n:expr, |$x:pat_param| $e:expr) $(, $($rest:tt)*)?) => {
+        $c.$k($n, $g, $r.iter().map(|$x| $e)); $(push_cols!(@step $c, $r, $g; $($rest)*);)?
+    };
+    (@step $c:expr, $r:expr, $g:expr; $k:ident($n:expr, $u:expr, |$x:pat_param| $e:expr) $(, $($rest:tt)*)?) => {
+        $c.$k($n, $g, $u, $r.iter().map(|$x| $e)); $(push_cols!(@step $c, $r, $g; $($rest)*);)?
+    };
 }
 
-impl Group {
+macro_rules! named_enum {
+    ($(#[$m:meta])* $vis:vis enum $t:ident { $($(#[$vm:meta])* $v:ident => $s:literal),* $(,)? } $($extra:tt)*) => {
+        $(#[$m])* $vis enum $t { $($(#[$vm])* $v),* }
+        impl $t {
+            #[must_use] pub fn name(self) -> &'static str { match self { $(Self::$v => $s),* } }
+            #[must_use] pub fn from_name(name: &str) -> Option<Self> { match name { $($s => Some(Self::$v),)* _ => None } }
+            $($extra)*
+        }
+    };
+}
+
+named_enum! {
+    /// A column group (docs/glossary.md, "Column group"); the frame columns are always written.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+    pub enum Group {
+        State => "state", Game => "game", Updates => "updates", Future => "future",
+        /// Opt-in: what the fitted inference chose, to resimulate without fitting.
+        Resimulation => "resimulation",
+        /// Opt-in: the replay's network feed as replicar decodes it.
+        Network => "network",
+        /// Opt-in: what the reconstruction measured about itself.
+        Diagnostics => "diagnostics",
+    }
     /// The groups written by default.
     pub const DEFAULT: [Self; 4] = [Self::State, Self::Game, Self::Updates, Self::Future];
     /// Every group.
-    pub const ALL: [Self; 7] = [
-        Self::State,
-        Self::Game,
-        Self::Updates,
-        Self::Future,
-        Self::Resimulation,
-        Self::Network,
-        Self::Diagnostics,
-    ];
-
-    #[must_use]
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::State => "state",
-            Self::Game => "game",
-            Self::Updates => "updates",
-            Self::Future => "future",
-            Self::Resimulation => "resimulation",
-            Self::Network => "network",
-            Self::Diagnostics => "diagnostics",
-        }
-    }
-
-    #[must_use]
-    pub fn from_name(name: &str) -> Option<Self> {
-        Self::ALL.into_iter().find(|g| g.name() == name)
-    }
+    pub const ALL: [Self; 7] = [Self::State, Self::Game, Self::Updates, Self::Future, Self::Resimulation, Self::Network, Self::Diagnostics];
 }
 
-/// How the state's bodies are stored (docs/glossary.md, "Precision").
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum Precision {
-    /// As RocketSim has them.
-    #[default]
-    Float32,
-    /// Integers of 0.01 UU, 0.01 UU/s, 1e-4 rad/s and 1/32767 per quaternion component; the scale is in each
-    /// field's metadata (`scale`).
-    Quantized,
-}
-
-impl Precision {
-    #[must_use]
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::Float32 => "float32",
-            Self::Quantized => "quantized",
-        }
-    }
-
-    #[must_use]
-    pub fn from_name(name: &str) -> Option<Self> {
-        [Self::Float32, Self::Quantized]
-            .into_iter()
-            .find(|p| p.name() == name)
+named_enum! {
+    /// How the state's bodies are stored (docs/glossary.md, "Precision").
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+    pub enum Precision {
+        /// As RocketSim has them.
+        #[default] Float32 => "float32",
+        /// Integers of 0.01 UU, 0.01 UU/s, 1e-4 rad/s and 1/32767 per quaternion component; the scale is in each
+        /// field's metadata (`scale`).
+        Quantized => "quantized",
     }
 }
 
@@ -149,8 +127,6 @@ pub enum WriteError {
     Missing(&'static str),
 }
 
-/// Writes `frames` to `path` with `header` (its group list and frame setting are taken from `options`).
-/// The file appears only when complete.
 /// What a conversion has for a file: every frame's row, and the opt-in groups.
 #[derive(Debug, Clone, Copy)]
 pub struct Content<'a> {
@@ -161,7 +137,6 @@ pub struct Content<'a> {
     pub diagnostics: Option<&'a RecordBatch>,
 }
 
-/// What the left-out rows pass on to the written ones: their records and whether a body got an update.
 struct Carried<'a> {
     events: Vec<Vec<&'a Event>>,
     stat_events: Vec<Vec<&'a StatEvent>>,
@@ -171,92 +146,85 @@ struct Carried<'a> {
     car_updated: Vec<Vec<Option<bool>>>,
 }
 
-/// The part of `Carried` of a range of written rows.
-struct CarriedSlice<'s, 'a> {
-    events: &'s [Vec<&'a Event>],
-    stat_events: &'s [Vec<&'a StatEvent>],
-    ball_contacts: &'s [Vec<&'a BallContact>],
-    boost_pickups: &'s [Vec<&'a BoostPickup>],
-    ball_updated: &'s [bool],
-    car_updated: &'s [Vec<Option<bool>>],
-}
-
 impl<'a> Carried<'a> {
-    fn slice(&self, range: std::ops::Range<usize>) -> CarriedSlice<'_, 'a> {
-        CarriedSlice {
-            events: &self.events[range.clone()],
-            stat_events: &self.stat_events[range.clone()],
-            ball_contacts: &self.ball_contacts[range.clone()],
-            boost_pickups: &self.boost_pickups[range.clone()],
-            ball_updated: &self.ball_updated[range.clone()],
-            car_updated: &self.car_updated[range],
+    fn new(fs: &'a [Frame], written: &[bool], n: usize) -> Self {
+        let mut c = mk! { Self => events: vec![vec![]; n], stat_events: vec![vec![]; n], ball_contacts: vec![vec![]; n], boost_pickups: vec![vec![]; n], ball_updated: vec![false; n], car_updated: vec![vec![]; n] };
+        if n == 0 {
+            return c;
         }
-    }
-
-    /// A left-out row in play passes everything on to the next written row of its segment, else to the last
-    /// written row before it (a segment's end left out by the tick step). A left-out row outside play (a goal
-    /// pause) passes on only its stat events (an assist credited during the pause), to the last written row before
-    /// it, else the first. Each record keeps its own frame or tick.
-    fn new(frames: &'a [Frame], written: &[bool], count: usize) -> Self {
-        let mut carried = Self {
-            events: vec![Vec::new(); count],
-            stat_events: vec![Vec::new(); count],
-            ball_contacts: vec![Vec::new(); count],
-            boost_pickups: vec![Vec::new(); count],
-            ball_updated: vec![false; count],
-            car_updated: vec![Vec::new(); count],
-        };
-        if count == 0 {
-            return carried;
-        }
-        // The written row index of each row, and the next written row (index, row) from each row on.
-        let mut index = vec![None; frames.len()];
-        let mut k = 0;
-        for (i, &w) in written.iter().enumerate() {
+        let (mut idx, mut k) = (vec![None; written.len()], 0);
+        for (d, &w) in idx.iter_mut().zip(written) {
             if w {
-                index[i] = Some(k);
-                k += 1;
+                (*d, k) = (Some(k), k + 1);
             }
         }
-        let mut next = vec![None; frames.len() + 1];
-        for i in (0..frames.len()).rev() {
-            next[i] = index[i].map_or(next[i + 1], |k| Some((k, i)));
+        let mut next = vec![None; fs.len() + 1];
+        for i in (0..fs.len()).rev() {
+            next[i] = idx[i].map(|k| (k, i)).or(next[i + 1]);
         }
-        let mut previous: Option<usize> = None;
-        for (i, f) in frames.iter().enumerate() {
-            if let Some(k) = index[i] {
-                previous = Some(k);
-            }
-            let in_play_target = match next[i] {
-                Some((k, j)) if frames[j].segment == f.segment => Some(k),
-                _ => previous,
+        let mut prev = None;
+        for (i, f) in fs.iter().enumerate() {
+            prev = idx[i].or(prev);
+            let k = match (idx[i], f.segment.is_some(), next[i]) {
+                (Some(k), _, _) => Some(k),
+                (None, true, Some((k, j))) if fs[j].segment == f.segment => Some(k),
+                (None, true, _) => prev,
+                (None, false, _) => {
+                    c.stat_events[prev.unwrap_or(0)].extend(&f.game.stat_events);
+                    continue;
+                }
             };
-            let (all, stats) = match (index[i], f.segment.is_some()) {
-                (Some(k), _) => (Some(k), Some(k)),
-                (None, true) => (in_play_target, in_play_target),
-                (None, false) => (None, Some(previous.unwrap_or(0))),
-            };
-            if let Some(k) = stats {
-                carried.stat_events[k].extend(&f.game.stat_events);
-            }
-            let Some(k) = all else { continue };
-            carried.events[k].extend(&f.game.events);
-            carried.ball_contacts[k].extend(&f.game.ball_contacts);
-            carried.boost_pickups[k].extend(&f.game.boost_pickups);
-            carried.ball_updated[k] |= f.updates.ball_updated;
-            let cars = &mut carried.car_updated[k];
+            let Some(k) = k else { continue };
+            c.stat_events[k].extend(&f.game.stat_events);
+            c.events[k].extend(&f.game.events);
+            c.ball_contacts[k].extend(&f.game.ball_contacts);
+            c.boost_pickups[k].extend(&f.game.boost_pickups);
+            c.ball_updated[k] |= f.updates.ball_updated;
+            let cars = &mut c.car_updated[k];
             if cars.len() < f.updates.car_updated.len() {
                 cars.resize(f.updates.car_updated.len(), None);
             }
-            for (to, from) in cars.iter_mut().zip(&f.updates.car_updated) {
-                *to = match (*to, *from) {
-                    (Some(a), Some(b)) => Some(a || b),
-                    (a, b) => a.or(b),
-                };
+            for (d, v) in cars.iter_mut().zip(&f.updates.car_updated) {
+                if let Some(v) = *v {
+                    *d = Some(d.unwrap_or(false) || v);
+                }
             }
         }
-        carried
+        c
     }
+}
+
+const ROW_GROUP_ROWS: usize = 1 << 14;
+type Res<T = ()> = Result<T, WriteError>;
+type W = ArrowWriter<File>;
+
+fn new_w(p: &Path, s: SchemaRef, l: i32, m: Option<usize>) -> Res<W> {
+    let z = ZstdLevel::try_new(l)?;
+    let mut b = WriterProperties::builder().set_compression(Compression::ZSTD(z));
+    if m.is_some() {
+        b = b.set_max_row_group_row_count(m);
+    }
+    let mut encs = vec![];
+    for f in s.fields() {
+        leaf_encodings(vec![], f, &mut encs);
+    }
+    for (c, enc) in encs {
+        b = b
+            .set_column_dictionary_enabled(c.clone(), false)
+            .set_column_encoding(c, enc);
+    }
+    Ok(ArrowWriter::try_new(File::create(p)?, s, Some(b.build()))?)
+}
+
+fn write_atomic(p: &Path, f: impl FnOnce(&Path) -> Res) -> Res {
+    let mut n = p.file_name().unwrap_or_default().to_os_string();
+    n.push(".partial");
+    let tmp = p.with_file_name(n);
+    let res = f(&tmp).and_then(|()| Ok(std::fs::rename(&tmp, p)?));
+    if res.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    res
 }
 
 /// Writes `content` to `path` with `header` (its group list, precision and frame setting are taken from
@@ -267,1147 +235,372 @@ pub fn write(
     content: &Content,
     options: &WriteOptions,
 ) -> Result<(), WriteError> {
-    let frames = content.frames;
-    let written: Vec<bool> = frames
-        .iter()
-        .map(|f| match (options.rows, f.segment.is_some()) {
-            (RowRate::Ticks(step), true) => f.sim_tick.is_multiple_of(u64::from(step.max(1))),
-            (RowRate::Frames, true) => f.frame_row,
-            (_, false) => f.frame_row && options.all_frames,
-        })
-        .collect();
-    let rows: Vec<&Frame> = frames
+    let fs = content.frames;
+    let row_ok = |f: &Frame| match (options.rows, f.segment.is_some()) {
+        (RowRate::Ticks(s), true) => f.sim_tick.is_multiple_of(u64::from(s.max(1))),
+        (RowRate::Frames, true) => f.frame_row,
+        (_, false) => f.frame_row && options.all_frames,
+    };
+    let written: Vec<bool> = fs.iter().map(row_ok).collect();
+    let rows: Vec<&Frame> = fs
         .iter()
         .zip(&written)
         .filter_map(|(f, &w)| w.then_some(f))
         .collect();
-    let carried = Carried::new(frames, &written, rows.len());
-    let mut header = header.clone();
-    header.groups = options.groups.iter().map(|g| g.name().to_owned()).collect();
-    header.all_frames = options.all_frames;
-    (header.rows, header.tick_step) = match options.rows {
-        RowRate::Ticks(step) => ("ticks".to_owned(), step.max(1)),
+    let carried = Carried::new(fs, &written, rows.len());
+    let mut hdr = header.clone();
+    hdr.groups = options.groups.iter().map(|g| g.name().to_owned()).collect();
+    (hdr.all_frames, hdr.precision) = (options.all_frames, options.precision.name().to_owned());
+    (hdr.rows, hdr.tick_step) = match options.rows {
+        RowRate::Ticks(s) => ("ticks".to_owned(), s.max(1)),
         RowRate::Frames => ("frames".to_owned(), 1),
     };
-    header.precision = options.precision.name().to_owned();
-    let temporary = temporary_path(path);
-    let result = (|| -> Result<(), WriteError> {
-        // A row group at a time, so that only one group's columns are in memory.
-        let mut writer: Option<ArrowWriter<File>> = None;
-        let mut start = 0;
-        loop {
-            let end = (start + ROW_GROUP_ROWS).min(rows.len());
-            let batch = row_group(content, options, &header, &rows, &carried, start..end)?;
-            let writer = match &mut writer {
-                Some(writer) => writer,
-                None => {
-                    let mut properties = WriterProperties::builder()
-                        .set_compression(Compression::ZSTD(ZstdLevel::try_new(
-                            options.compression_level,
-                        )?))
-                        .set_max_row_group_row_count(Some(ROW_GROUP_ROWS));
-                    for field in batch.schema().fields() {
-                        for (column, encoding) in leaf_encodings(Vec::new(), field) {
-                            properties = properties
-                                .set_column_dictionary_enabled(column.clone(), false)
-                                .set_column_encoding(column, encoding);
-                        }
-                    }
-                    writer.insert(ArrowWriter::try_new(
-                        File::create(&temporary)?,
-                        batch.schema(),
-                        Some(properties.build()),
-                    )?)
-                }
-            };
-            writer.write(&batch)?;
-            writer.flush()?;
-            start = end;
-            if start >= rows.len() {
-                break;
+    let (pl, pd, lvl) = (hdr.players.len(), hdr.pads.len(), options.compression_level);
+    let mut wr: Option<W> = None;
+    write_atomic(path, |tmp| {
+        for start in (0..rows.len().max(1)).step_by(ROW_GROUP_ROWS) {
+            let rg = start..(start + ROW_GROUP_ROWS).min(rows.len());
+            let sub = &rows[rg.clone()];
+            let mut cols = Columns::default();
+            push_cols! { cols, sub, "frame" =>
+                u32("frame", None, |r| Some(r.frame.0)), bool("frame_row", |r| Some(r.frame_row)), u32("segment", None, |r| r.segment),
+                f32("replay_time", Some("s"), |r| Some(r.replay_time)), u32("replay_tick", Some("tick"), |r| Some(r.replay_tick)),
+                u64("sim_tick", Some("tick"), |r| Some(r.sim_tick)),
             }
+            for &g in &options.groups {
+                match g {
+                    Group::State => state_columns(&mut cols, sub, pl, pd, options.precision),
+                    Group::Game => game_columns(&mut cols, sub, &carried, rg.clone()),
+                    Group::Updates => update_columns(&mut cols, sub, &carried, rg.clone(), pl),
+                    Group::Future => push_cols! { cols, sub, "future" =>
+                        names("future_segment_end", |r| r.future.map(|f| f.segment_end.name())),
+                        f32("future_seconds_until_segment_end", Some("s"), |r| r.future.map(|f| f.seconds_until_segment_end)),
+                    },
+                    Group::Network => tb(&mut cols, sub, content.network, "network")?,
+                    Group::Diagnostics => tb(&mut cols, sub, content.diagnostics, "diagnostics")?,
+                    Group::Resimulation => {
+                        let res = content
+                            .resimulation
+                            .ok_or(WriteError::Missing("resimulation"))?;
+                        let fns: Vec<u32> = sub.iter().map(|r| r.frame.0).collect();
+                        let after = rg.start.checked_sub(1).map(|i| rows[i].frame.0);
+                        let thru = (rg.end < rows.len()).then(|| fns.last().copied()).flatten();
+                        crate::resimulation::columns(&mut cols, &fns, res, after, thru);
+                    }
+                }
+            }
+            let b = cols.finish()?;
+            if wr.is_none() {
+                wr = Some(new_w(tmp, b.schema(), lvl, Some(ROW_GROUP_ROWS))?);
+            }
+            let w = wr.as_mut().unwrap();
+            w.write(&b)?;
+            w.flush()?;
         }
-        let mut writer = writer.expect("one row group is always written");
-        writer.append_key_value_metadata(KeyValue::new(
-            HEADER_KEY.to_owned(),
-            serde_json::to_string(&header)?,
-        ));
-        writer.close()?;
-        std::fs::rename(&temporary, path)?;
-        Ok(())
-    })();
-    if result.is_err() {
-        let _ = std::fs::remove_file(&temporary);
-    }
-    result
+        let mut w = wr.expect("one row group is always written");
+        let kv = KeyValue::new(HEADER_KEY.to_owned(), serde_json::to_string(&hdr)?);
+        w.append_key_value_metadata(kv);
+        Ok(w.close().map(|_| ())?)
+    })
 }
 
-/// Rows per row group: the writer builds and encodes one at a time.
-const ROW_GROUP_ROWS: usize = 1 << 14;
-
-/// The columns of the written rows `range`.
-fn row_group(
-    content: &Content,
-    options: &WriteOptions,
-    header: &Header,
-    all_rows: &[&Frame],
-    all_carried: &Carried,
-    range: std::ops::Range<usize>,
-) -> Result<RecordBatch, WriteError> {
-    let rows = &all_rows[range.clone()];
-    let carried = all_carried.slice(range.clone());
-    let players = header.players.len();
-    let pads = header.pads.len();
-    let mut columns = Columns::default();
-    frame_columns(&mut columns, rows);
-    for group in &options.groups {
-        match group {
-            Group::State => state_columns(&mut columns, rows, players, pads, options.precision),
-            Group::Game => game_columns(&mut columns, rows, &carried),
-            Group::Updates => update_columns(&mut columns, rows, &carried, players),
-            Group::Future => future_columns(&mut columns, rows),
-            Group::Network | Group::Diagnostics => {
-                let batch = if *group == Group::Network {
-                    content.network
-                } else {
-                    content.diagnostics
-                };
-                let batch = batch.ok_or(WriteError::Missing(group.name()))?;
-                // One row per frame: on the frame rows, null on the tick rows.
-                let take = arrow_array::UInt32Array::from(
-                    rows.iter()
-                        .map(|r| r.frame_row.then_some(r.frame.0))
-                        .collect::<Vec<_>>(),
-                );
-                let taken = RecordBatch::try_new(
-                    batch.schema(),
-                    batch
-                        .columns()
-                        .iter()
-                        .map(|c| arrow_select::take::take(c, &take, None))
-                        .collect::<Result<Vec<_>, _>>()?,
-                )?;
-                columns
-                    .fields
-                    .extend(taken.schema().fields().iter().map(|f| (**f).clone()));
-                columns.arrays.extend(taken.columns().iter().cloned());
-            }
-            Group::Resimulation => {
-                let group = content
-                    .resimulation
-                    .ok_or(WriteError::Missing("resimulation"))?;
-                let frames: Vec<u32> = rows.iter().map(|r| r.frame.0).collect();
-                // The entries of this group's frames: after the previous group's last frame, through this one's
-                // (the first group takes the earlier ones, the last the later).
-                let after = range.start.checked_sub(1).map(|i| all_rows[i].frame.0);
-                let through = (range.end < all_rows.len())
-                    .then(|| frames.last().copied())
-                    .flatten();
-                crate::resimulation::columns(&mut columns, &frames, group, after, through);
-            }
-        }
+fn tb(cols: &mut Columns, sub: &[&Frame], b: Option<&RecordBatch>, n: &'static str) -> Res {
+    let b = b.ok_or(WriteError::Missing(n))?;
+    let idx: UInt32Array = sub
+        .iter()
+        .map(|r| r.frame_row.then_some(r.frame.0))
+        .collect();
+    for a in b.columns() {
+        cols.arrays.push(take(a, &idx, None)?);
     }
-    let schema = Arc::new(Schema::new(columns.fields));
-    Ok(RecordBatch::try_new(schema, columns.arrays)?)
+    cols.fields
+        .extend(b.schema().fields().iter().map(|f| (**f).clone()));
+    Ok(())
 }
 
 /// Writes a plain table (one row group, zstd, float columns byte-split) to `path`, with `metadata` as key-value
-/// pairs; the file appears only when complete. For files beside the replicar files, such as a corpus index.
+/// pairs; the file appears only when complete.
 pub fn write_table(
     path: &Path,
     batch: &RecordBatch,
     metadata: &[(&str, String)],
 ) -> Result<(), WriteError> {
-    let mut properties =
-        WriterProperties::builder().set_compression(Compression::ZSTD(ZstdLevel::try_new(9)?));
-    for field in batch.schema().fields() {
-        for (column, encoding) in leaf_encodings(Vec::new(), field) {
-            properties = properties
-                .set_column_dictionary_enabled(column.clone(), false)
-                .set_column_encoding(column, encoding);
+    write_atomic(path, |tmp| {
+        let mut w = new_w(tmp, batch.schema(), 9, None)?;
+        w.write(batch)?;
+        for (k, v) in metadata {
+            w.append_key_value_metadata(KeyValue::new((*k).to_owned(), v.clone()));
         }
-    }
-    let temporary = temporary_path(path);
-    let result = (|| -> Result<(), WriteError> {
-        let mut writer = ArrowWriter::try_new(
-            File::create(&temporary)?,
-            batch.schema(),
-            Some(properties.build()),
-        )?;
-        writer.write(batch)?;
-        for (key, value) in metadata {
-            writer.append_key_value_metadata(KeyValue::new((*key).to_owned(), value.clone()));
-        }
-        writer.close()?;
-        std::fs::rename(&temporary, path)?;
-        Ok(())
-    })();
-    if result.is_err() {
-        let _ = std::fs::remove_file(&temporary);
-    }
-    result
+        Ok(w.close().map(|_| ())?)
+    })
 }
 
-/// The encoding of every leaf column under `field` that is not the writer's default: floats split into byte
-/// streams compress about twice as well (RESULTS.md, "Output size and conversion cost"); quantized bodies change
-/// little from frame to frame, so their deltas pack 12-23% better than plain integers (RESULTS.md, "v2
-/// encodings"), and so do the frames, ticks and ordinals of the record lists, which mostly increase.
-fn leaf_encodings(
-    mut path: Vec<String>,
-    field: &arrow_schema::Field,
-) -> Vec<(ColumnPath, Encoding)> {
-    path.push(field.name().clone());
-    match field.data_type() {
-        DataType::List(item) => {
-            path.push("list".to_owned());
-            leaf_encodings(path, item)
+fn leaf_encodings(mut p: Vec<String>, f: &Field, out: &mut Vec<(ColumnPath, Encoding)>) {
+    use {DataType as D, Encoding as E};
+    p.push(f.name().clone());
+    let sc = f.metadata().contains_key("scale");
+    let enc = match f.data_type() {
+        D::List(it) => {
+            p.push("list".to_owned());
+            return leaf_encodings(p, it, out);
         }
-        DataType::Struct(children) => children
-            .iter()
-            .flat_map(|child| leaf_encodings(path.clone(), child))
-            .collect(),
-        DataType::Float32 => vec![(ColumnPath::new(path), Encoding::BYTE_STREAM_SPLIT)],
-        DataType::Int16 | DataType::Int32 if field.metadata().contains_key("scale") => {
-            vec![(ColumnPath::new(path), Encoding::DELTA_BINARY_PACKED)]
-        }
-        DataType::UInt32 | DataType::UInt64 | DataType::Int64 if path.len() > 1 => {
-            vec![(ColumnPath::new(path), Encoding::DELTA_BINARY_PACKED)]
-        }
-        _ => Vec::new(),
-    }
+        D::Struct(cs) => return cs.iter().for_each(|c| leaf_encodings(p.clone(), c, out)),
+        D::Float32 => E::BYTE_STREAM_SPLIT,
+        D::Int16 | D::Int32 if sc => E::DELTA_BINARY_PACKED,
+        D::UInt32 | D::UInt64 | D::Int64 if p.len() > 1 => E::DELTA_BINARY_PACKED,
+        _ => return,
+    };
+    out.push((ColumnPath::new(p), enc));
 }
 
-/// `x.parquet` becomes `x.parquet.partial`, in the same directory so that the rename is atomic.
-fn temporary_path(path: &Path) -> PathBuf {
-    let mut name = path.file_name().unwrap_or_default().to_os_string();
-    name.push(".partial");
-    path.with_file_name(name)
-}
-
-const ALWAYS: &str = "frame";
 const STATE: &str = "state";
-const GAME: &str = "game";
-const UPDATES: &str = "updates";
-const FUTURE: &str = "future";
 const XYZ: [&str; 3] = ["x", "y", "z"];
 const XYZW: [&str; 4] = ["x", "y", "z", "w"];
 
-/// A named value of a record.
-type Named<T, R> = (&'static str, fn(&T) -> R);
-/// A quantity of a body: name, components, unit, values.
-type BodyPart = (
-    &'static str,
-    &'static [&'static str],
-    &'static str,
-    fn(&Body) -> &[f32],
-);
-
-fn frame_columns(columns: &mut Columns, rows: &[&Frame]) {
-    columns.u32("frame", ALWAYS, None, rows.iter().map(|r| Some(r.frame.0)));
-    columns.bool("frame_row", ALWAYS, rows.iter().map(|r| Some(r.frame_row)));
-    columns.u32("segment", ALWAYS, None, rows.iter().map(|r| r.segment));
-    columns.f32(
-        "replay_time",
-        ALWAYS,
-        Some("s"),
-        rows.iter().map(|r| Some(r.replay_time)),
-    );
-    columns.u32(
-        "replay_tick",
-        ALWAYS,
-        Some("tick"),
-        rows.iter().map(|r| Some(r.replay_tick)),
-    );
-    columns.u64(
-        "sim_tick",
-        ALWAYS,
-        Some("tick"),
-        rows.iter().map(|r| Some(r.sim_tick)),
-    );
+fn body_columns(c: &mut Columns, r: &[&Frame], pfx: &str, prec: Precision, car: Option<usize>) {
+    macro_rules! push { ($($k:expr, $q:literal, $ax:expr, $u:literal => $f:ident);* $(;)?) => { $(
+        for (i, a) in $ax.iter().enumerate() {
+            let n = format!("{pfx}_{}_{a}", $q);
+            let vals = r.iter().map(|x| car.map_or_else(|| Some(x.state.ball.body), |p| at(&x.state.cars, p).map(|c| c.body)).map(|b| b.$f[i]));
+            match prec {
+                Precision::Float32 => c.f32(n, STATE, Some($u), vals),
+                Precision::Quantized => c.quantized(n, STATE, Some($u), QUANTA[$k], $k == 3, vals),
+            }
+        }
+    )* }; }
+    push! {
+        0, "position", XYZ, "UU" => position; 1, "velocity", XYZ, "UU/s" => velocity;
+        2, "angular_velocity", XYZ, "rad/s" => angular_velocity; 3, "rotation", XYZW, "quaternion" => rotation;
+    }
 }
 
-/// Position, velocity, angular velocity and rotation of a body, `prefix` naming it.
-fn body_columns(
-    columns: &mut Columns,
-    rows: &[&Frame],
-    prefix: &str,
-    precision: Precision,
-    body: impl Fn(&Frame) -> Option<Body>,
-) {
-    let parts: [BodyPart; 4] = [
-        ("position", &XYZ, "UU", |b| &b.position),
-        ("velocity", &XYZ, "UU/s", |b| &b.velocity),
-        ("angular_velocity", &XYZ, "rad/s", |b| &b.angular_velocity),
-        ("rotation", &XYZW, "quaternion", |b| &b.rotation),
-    ];
-    for (k, (quantity, components, unit, values)) in parts.into_iter().enumerate() {
-        for (i, component) in components.iter().enumerate() {
-            let name = format!("{prefix}_{quantity}_{component}");
-            let values = rows.iter().map(|r| body(r).map(|b| values(&b)[i]));
-            match precision {
-                Precision::Float32 => columns.f32(name, STATE, Some(unit), values),
-                // The rotation fits 16 bits; the rest needs 32.
-                Precision::Quantized => {
-                    columns.quantized(name, STATE, Some(unit), QUANTA[k], k == 3, values);
-                }
+fn state_columns(cols: &mut Columns, rows: &[&Frame], pl: usize, pd: usize, prec: Precision) {
+    body_columns(cols, rows, "ball", prec, None);
+    push_cols! { cols, rows, STATE => u64("ball_ticks_since_kickoff", Some("tick"), |r| Some(r.state.ball.ticks_since_kickoff)) }
+    macro_rules! push_ctrl {
+        ($p:expr, $sub:expr, $f:ident => axes: [$($a:ident),*], btns: [$($b:ident),*]) => {{
+            let get = |r: &Frame| at(&r.state.cars, $p).map(|c| c.$f);
+            $(cols.f32(format!("car_{}_{}_{}", $p, $sub, stringify!($a)), STATE, None, rows.iter().map(|x| get(x).map(|v| v.$a)));)*
+            $(cols.bool(format!("car_{}_{}_{}", $p, $sub, stringify!($b)), STATE, rows.iter().map(|x| get(x).map(|v| v.$b)));)*
+        }};
+    }
+    macro_rules! int_cols {
+        ($pfx:expr, $car:expr; $($b:ident),*; $($f:ident),*) => {{
+            let int = |r: &Frame| $car(r).map(|c| c.internals);
+            $(cols.bool(format!("{}_{}", $pfx, stringify!($b)), STATE, rows.iter().map(|r| int(r).map(|c| c.$b)));)*
+            (0..4).for_each(|w| cols.bool(format!("{}_wheel_{w}_contact", $pfx), STATE, rows.iter().map(|r| int(r).map(|c| c.wheels_with_contact[w]))));
+            $(cols.f32(format!("{}_{}", $pfx, stringify!($f)), STATE, None, rows.iter().map(|r| int(r).map(|c| c.$f)));)*
+            cols.u32(format!("{}_jump_ticks", $pfx), STATE, Some("tick"), rows.iter().map(|r| int(r).map(|c| c.jump_ticks)));
+            for (i, a) in XYZ.iter().enumerate() {
+                cols.f32(format!("{}_flip_relative_torque_{a}", $pfx), STATE, None, rows.iter().map(|r| int(r).map(|c| c.flip_relative_torque[i])));
+                cols.f32(format!("{}_world_contact_normal_{a}", $pfx), STATE, None, rows.iter().map(|r| int(r).and_then(|c| c.world_contact_normal.map(|n| n[i]))));
             }
+            cols.u64(format!("{}_last_extra_hit_tick", $pfx), STATE, Some("tick"), rows.iter().map(|r| int(r).and_then(|c| c.last_extra_hit_tick)));
+        }};
+    }
+    for p in 0..pl {
+        let car = |r: &Frame| at(&r.state.cars, p);
+        let pfx = format!("car_{p}");
+        push_cols! { cols, rows, STATE =>
+            names(format!("{pfx}_status"), |r| r.state.car_status.get(p).map(|s| s.name())),
+            bool(format!("{pfx}_status_inferred"), |r| r.state.car_status_inferred.get(p).copied()),
+        }
+        body_columns(cols, rows, &pfx, prec, Some(p));
+        push_cols! { cols, rows, STATE =>
+            names(format!("{pfx}_air_controls_source"), |r| at(&r.state.air_controls_source, p).map(|s| s.name())),
+            names(format!("{pfx}_ground_controls_source"), |r| at(&r.state.ground_controls_source, p).map(|s| s.name())),
+            f32(format!("{pfx}_boost"), Some("0-100"), |r| car(r).map(|c| c.boost)),
+        }
+        push_ctrl!(p, "controls", controls => axes: [throttle, steer, pitch, yaw, roll], btns: [jump, boost, handbrake]);
+        push_ctrl!(p, "previous_controls", previous_controls => axes: [throttle, steer, pitch, yaw, roll], btns: [jump, boost, handbrake]);
+        int_cols!(&pfx, car;
+            is_on_ground, has_jumped, has_double_jumped, has_flipped, is_flipping, is_jumping, is_boosting, is_supersonic, is_auto_flipping, is_demoed;
+            flip_time, air_time, air_time_since_jump, time_since_boosted, boosting_time, supersonic_grace_timer, handbrake_value, auto_flip_timer, auto_flip_torque_scale, bump_cooldown_timer, demo_respawn_timer
+        );
+    }
+    for pad in 0..pd {
+        push_cols! { cols, rows, STATE => f32(format!("pad_{pad}_cooldown"), Some("s"), |r| r.state.pad_cooldowns.get(pad).copied()) }
+    }
+}
+
+fn game_columns(cols: &mut Columns, rows: &[&Frame], carried: &Carried, range: Range<usize>) {
+    push_cols! { cols, rows, "game" =>
+        names("period", |r| Some(r.game.period.name())), names("clock_phase", |r| Some(r.game.clock_phase.name())),
+        f32("seconds_remaining", Some("s"), |r| r.game.seconds_remaining), f32("overtime_seconds", Some("s"), |r| r.game.overtime_seconds),
+        i32("blue_score", |r| r.game.scores[0]), i32("orange_score", |r| r.game.scores[1]),
+    }
+    macro_rules! record_col {
+        ($slice:expr, $name:literal => $($builder:ident($col:literal, |$it:pat_param| $expr:expr)),* $(,)?) => {{
+            let slice = &$slice[range.clone()];
+            let items: Vec<_> = slice.iter().flatten().copied().collect();
+            let lens: Vec<usize> = slice.iter().map(Vec::len).collect();
+            cols.records($name, "game", &lens, vec![$($builder($col, items.iter().map(|$it| $expr).collect())),*]);
+        }};
+    }
+    record_col! { carried.events, "events" =>
+        child_str("kind", |e| Some(match e { Event::Goal { .. } => "goal", Event::Demolition { .. } => "demolition", Event::FlipReset { .. } => "flip_reset" })),
+        child_u8("scoring_team", |e| match e { Event::Goal { scoring_team, .. } => Some(*scoring_team), _ => None }),
+        child_u8("scorer", |e| match e { Event::Goal { scorer, .. } => *scorer, _ => None }),
+        child_u8("assister", |e| match e { Event::Goal { assister, .. } => *assister, _ => None }),
+        child_u8("attacker", |e| match e { Event::Demolition { attacker, .. } => *attacker, _ => None }),
+        child_u8("victim", |e| match e { Event::Demolition { victim, .. } => *victim, _ => None }),
+        child_bool("repeat", |e| match e { Event::Demolition { repeat, .. } => Some(*repeat), _ => None }),
+        child_bool("goal_explosion", |e| match e { Event::Demolition { goal_explosion, .. } => Some(*goal_explosion), _ => None }),
+        child_u8("player", |e| match e { Event::FlipReset { player } => *player, _ => None }),
+    }
+    record_col! { carried.stat_events, "stat_events" => child_u64("updated_frame", |e| Some(u64::from(e.updated_frame))), child_str("kind", |e| Some(e.kind.name())), child_u8("player", |e| Some(e.player)), child_i32("total", |e| Some(e.total)) }
+    record_col! { carried.ball_contacts, "ball_contacts" => child_u64("replay_tick", |c| Some(c.replay_tick)), child_u64("from_tick", |c| Some(c.from_tick)), child_u64("to_tick", |c| Some(c.to_tick)), child_u8("player", |c| c.player), child_f32("gap", |c| c.gap), child_f32("velocity_residual", |c| Some(c.velocity_residual)) }
+    record_col! { carried.boost_pickups, "boost_pickups" => child_u16("pad", |p| p.pad), child_bool("is_big", |p| p.is_big), child_u8("player", |p| p.player), child_bool("verified", |p| Some(p.verified)), child_u8("suggested_player", |p| p.suggested_player), child_u64("replay_tick", |p| Some(p.replay_tick)) }
+}
+
+fn update_columns(cols: &mut Columns, r: &[&Frame], cr: &Carried, rg: Range<usize>, pl: usize) {
+    push_cols! { cols, r, "updates" =>
+        bool_it("ball_updated", cr.ball_updated[rg.clone()].iter().map(|&u| Some(u))),
+        u32("ball_update_tick", Some("tick"), |r| r.updates.ball_update_tick),
+        u32("ball_ticks_since_update", Some("ticks"), |r| r.updates.ball_ticks_since_update),
+        f32("ball_seconds_since_update", Some("s"), |r| r.updates.ball_seconds_since_update),
+    }
+    for p in 0..pl {
+        push_cols! { cols, r, "updates" =>
+            bool_it(format!("car_{p}_updated"), cr.car_updated[rg.clone()].iter().map(|u| at(u, p))),
+            u32(format!("car_{p}_update_tick"), Some("tick"), |r| at(&r.updates.car_update_tick, p)),
+            u32(format!("car_{p}_ticks_since_update"), Some("ticks"), |r| at(&r.updates.car_ticks_since_update, p)),
+            f32(format!("car_{p}_seconds_since_update"), Some("s"), |r| at(&r.updates.car_seconds_since_update, p)),
+            u8(format!("player_{p}_ping_raw"), None, |r| at(&r.updates.ping_raw, p)),
         }
     }
 }
 
-fn controls_columns(
-    columns: &mut Columns,
-    rows: &[&Frame],
-    prefix: &str,
-    controls: impl Fn(&Frame) -> Option<Controls>,
-) {
-    let axes: [Named<Controls, f32>; 5] = [
-        ("throttle", |c| c.throttle),
-        ("steer", |c| c.steer),
-        ("pitch", |c| c.pitch),
-        ("yaw", |c| c.yaw),
-        ("roll", |c| c.roll),
-    ];
-    for (name, value) in axes {
-        columns.f32(
-            format!("{prefix}_{name}"),
-            STATE,
-            None,
-            rows.iter().map(|r| controls(r).map(|c| value(&c))),
-        );
-    }
-    let buttons: [Named<Controls, bool>; 3] = [
-        ("jump", |c| c.jump),
-        ("boost", |c| c.boost),
-        ("handbrake", |c| c.handbrake),
-    ];
-    for (name, value) in buttons {
-        columns.bool(
-            format!("{prefix}_{name}"),
-            STATE,
-            rows.iter().map(|r| controls(r).map(|c| value(&c))),
-        );
-    }
-}
-
-fn state_columns(
-    columns: &mut Columns,
-    rows: &[&Frame],
-    players: usize,
-    pads: usize,
-    precision: Precision,
-) {
-    body_columns(columns, rows, "ball", precision, |r| {
-        Some(r.state.ball.body)
-    });
-    columns.u64(
-        "ball_ticks_since_kickoff",
-        STATE,
-        Some("tick"),
-        rows.iter().map(|r| Some(r.state.ball.ticks_since_kickoff)),
-    );
-    for p in 0..players {
-        let car = |r: &Frame| -> Option<Car> { r.state.cars.get(p).copied().flatten() };
-        let prefix = format!("car_{p}");
-        columns.names(
-            format!("{prefix}_status"),
-            STATE,
-            rows.iter()
-                .map(|r| r.state.car_status.get(p).map(|s| s.name())),
-        );
-        columns.bool(
-            format!("{prefix}_status_inferred"),
-            STATE,
-            rows.iter()
-                .map(|r| r.state.car_status_inferred.get(p).copied()),
-        );
-        body_columns(columns, rows, &prefix, precision, |r| {
-            car(r).map(|c| c.body)
-        });
-        columns.names(
-            format!("{prefix}_air_controls_source"),
-            STATE,
-            rows.iter().map(|r| {
-                r.state
-                    .air_controls_source
-                    .get(p)
-                    .copied()
-                    .flatten()
-                    .map(|s| s.name())
-            }),
-        );
-        columns.names(
-            format!("{prefix}_ground_controls_source"),
-            STATE,
-            rows.iter().map(|r| {
-                r.state
-                    .ground_controls_source
-                    .get(p)
-                    .copied()
-                    .flatten()
-                    .map(|s| s.name())
-            }),
-        );
-        columns.f32(
-            format!("{prefix}_boost"),
-            STATE,
-            Some("0-100"),
-            rows.iter().map(|r| car(r).map(|c| c.boost)),
-        );
-        controls_columns(columns, rows, &format!("{prefix}_controls"), |r| {
-            car(r).map(|c| c.controls)
-        });
-        controls_columns(columns, rows, &format!("{prefix}_previous_controls"), |r| {
-            car(r).map(|c| c.previous_controls)
-        });
-        internal_columns(columns, rows, &prefix, &car);
-    }
-    for pad in 0..pads {
-        columns.f32(
-            format!("pad_{pad}_cooldown"),
-            STATE,
-            Some("s"),
-            rows.iter().map(|r| r.state.pad_cooldowns.get(pad).copied()),
-        );
-    }
-}
-
-fn internal_columns(
-    columns: &mut Columns,
-    rows: &[&Frame],
-    prefix: &str,
-    car: &impl Fn(&Frame) -> Option<Car>,
-) {
-    let internals = |r: &Frame| car(r).map(|c| c.internals);
-    let flags: [Named<CarInternals, bool>; 9] = [
-        ("is_on_ground", |c| c.is_on_ground),
-        ("has_jumped", |c| c.has_jumped),
-        ("has_double_jumped", |c| c.has_double_jumped),
-        ("has_flipped", |c| c.has_flipped),
-        ("is_flipping", |c| c.is_flipping),
-        ("is_jumping", |c| c.is_jumping),
-        ("is_boosting", |c| c.is_boosting),
-        ("is_supersonic", |c| c.is_supersonic),
-        ("is_auto_flipping", |c| c.is_auto_flipping),
-    ];
-    for (name, value) in flags {
-        columns.bool(
-            format!("{prefix}_{name}"),
-            STATE,
-            rows.iter().map(|r| internals(r).map(|c| value(&c))),
-        );
-    }
-    columns.bool(
-        format!("{prefix}_is_demoed"),
-        STATE,
-        rows.iter().map(|r| internals(r).map(|c| c.is_demoed)),
-    );
-    for wheel in 0..4 {
-        columns.bool(
-            format!("{prefix}_wheel_{wheel}_contact"),
-            STATE,
-            rows.iter()
-                .map(|r| internals(r).map(|c| c.wheels_with_contact[wheel])),
-        );
-    }
-    let timers: [Named<CarInternals, f32>; 11] = [
-        ("flip_time", |c| c.flip_time),
-        ("air_time", |c| c.air_time),
-        ("air_time_since_jump", |c| c.air_time_since_jump),
-        ("time_since_boosted", |c| c.time_since_boosted),
-        ("boosting_time", |c| c.boosting_time),
-        ("supersonic_grace_timer", |c| c.supersonic_grace_timer),
-        ("handbrake_value", |c| c.handbrake_value),
-        ("auto_flip_timer", |c| c.auto_flip_timer),
-        ("auto_flip_torque_scale", |c| c.auto_flip_torque_scale),
-        ("bump_cooldown_timer", |c| c.bump_cooldown_timer),
-        ("demo_respawn_timer", |c| c.demo_respawn_timer),
-    ];
-    for (name, value) in timers {
-        columns.f32(
-            format!("{prefix}_{name}"),
-            STATE,
-            None,
-            rows.iter().map(|r| internals(r).map(|c| value(&c))),
-        );
-    }
-    columns.u32(
-        format!("{prefix}_jump_ticks"),
-        STATE,
-        Some("tick"),
-        rows.iter().map(|r| internals(r).map(|c| c.jump_ticks)),
-    );
-    for (i, axis) in XYZ.iter().enumerate() {
-        columns.f32(
-            format!("{prefix}_flip_relative_torque_{axis}"),
-            STATE,
-            None,
-            rows.iter()
-                .map(|r| internals(r).map(|c| c.flip_relative_torque[i])),
-        );
-    }
-    for (i, axis) in XYZ.iter().enumerate() {
-        columns.f32(
-            format!("{prefix}_world_contact_normal_{axis}"),
-            STATE,
-            None,
-            rows.iter().map(|r| {
-                internals(r)
-                    .and_then(|c| c.world_contact_normal)
-                    .map(|n| n[i])
-            }),
-        );
-    }
-    columns.u64(
-        format!("{prefix}_last_extra_hit_tick"),
-        STATE,
-        Some("tick"),
-        rows.iter()
-            .map(|r| internals(r).and_then(|c| c.last_extra_hit_tick)),
-    );
-}
-
-fn game_columns(columns: &mut Columns, rows: &[&Frame], carried: &CarriedSlice) {
-    columns.names(
-        "period",
-        GAME,
-        rows.iter().map(|r| Some(r.game.period.name())),
-    );
-    columns.names(
-        "clock_phase",
-        GAME,
-        rows.iter().map(|r| Some(r.game.clock_phase.name())),
-    );
-    columns.f32(
-        "seconds_remaining",
-        GAME,
-        Some("s"),
-        rows.iter().map(|r| r.game.seconds_remaining),
-    );
-    columns.f32(
-        "overtime_seconds",
-        GAME,
-        Some("s"),
-        rows.iter().map(|r| r.game.overtime_seconds),
-    );
-    columns.i32("blue_score", GAME, rows.iter().map(|r| r.game.scores[0]));
-    columns.i32("orange_score", GAME, rows.iter().map(|r| r.game.scores[1]));
-
-    let events: Vec<&Event> = carried.events.iter().flatten().copied().collect();
-    let lengths: Vec<usize> = carried.events.iter().map(Vec::len).collect();
-    columns.records(
-        "events",
-        GAME,
-        &lengths,
-        vec![
-            child_str(
-                "kind",
-                events
-                    .iter()
-                    .map(|e| {
-                        Some(match e {
-                            Event::Goal { .. } => "goal",
-                            Event::Demolition { .. } => "demolition",
-                            Event::FlipReset { .. } => "flip_reset",
-                        })
-                    })
-                    .collect(),
-            ),
-            child_u8(
-                "scoring_team",
-                events
-                    .iter()
-                    .map(|e| match e {
-                        Event::Goal { scoring_team, .. } => Some(*scoring_team),
-                        _ => None,
-                    })
-                    .collect(),
-            ),
-            child_u8(
-                "scorer",
-                events
-                    .iter()
-                    .map(|e| match e {
-                        Event::Goal { scorer, .. } => *scorer,
-                        _ => None,
-                    })
-                    .collect(),
-            ),
-            child_u8(
-                "assister",
-                events
-                    .iter()
-                    .map(|e| match e {
-                        Event::Goal { assister, .. } => *assister,
-                        _ => None,
-                    })
-                    .collect(),
-            ),
-            child_u8(
-                "attacker",
-                events
-                    .iter()
-                    .map(|e| match e {
-                        Event::Demolition { attacker, .. } => *attacker,
-                        _ => None,
-                    })
-                    .collect(),
-            ),
-            child_u8(
-                "victim",
-                events
-                    .iter()
-                    .map(|e| match e {
-                        Event::Demolition { victim, .. } => *victim,
-                        _ => None,
-                    })
-                    .collect(),
-            ),
-            child_bool(
-                "repeat",
-                events
-                    .iter()
-                    .map(|e| match e {
-                        Event::Demolition { repeat, .. } => Some(*repeat),
-                        _ => None,
-                    })
-                    .collect(),
-            ),
-            child_bool(
-                "goal_explosion",
-                events
-                    .iter()
-                    .map(|e| match e {
-                        Event::Demolition { goal_explosion, .. } => Some(*goal_explosion),
-                        _ => None,
-                    })
-                    .collect(),
-            ),
-            child_u8(
-                "player",
-                events
-                    .iter()
-                    .map(|e| match e {
-                        Event::FlipReset { player } => *player,
-                        _ => None,
-                    })
-                    .collect(),
-            ),
-        ],
-    );
-
-    let stats: Vec<_> = carried.stat_events.iter().flatten().collect();
-    let lengths: Vec<usize> = carried.stat_events.iter().map(Vec::len).collect();
-    columns.records(
-        "stat_events",
-        GAME,
-        &lengths,
-        vec![
-            child_u64(
-                "updated_frame",
-                stats
-                    .iter()
-                    .map(|e| Some(u64::from(e.updated_frame)))
-                    .collect(),
-            ),
-            child_str("kind", stats.iter().map(|e| Some(e.kind.name())).collect()),
-            child_u8("player", stats.iter().map(|e| Some(e.player)).collect()),
-            crate::columns::child_i32("total", stats.iter().map(|e| Some(e.total)).collect()),
-        ],
-    );
-
-    let contacts: Vec<_> = carried.ball_contacts.iter().flatten().collect();
-    let lengths: Vec<usize> = carried.ball_contacts.iter().map(Vec::len).collect();
-    columns.records(
-        "ball_contacts",
-        GAME,
-        &lengths,
-        vec![
-            child_u64(
-                "replay_tick",
-                contacts.iter().map(|c| Some(c.replay_tick)).collect(),
-            ),
-            child_u64(
-                "from_tick",
-                contacts.iter().map(|c| Some(c.from_tick)).collect(),
-            ),
-            child_u64(
-                "to_tick",
-                contacts.iter().map(|c| Some(c.to_tick)).collect(),
-            ),
-            child_u8("player", contacts.iter().map(|c| c.player).collect()),
-            child_f32("gap", contacts.iter().map(|c| c.gap).collect()),
-            child_f32(
-                "velocity_residual",
-                contacts.iter().map(|c| Some(c.velocity_residual)).collect(),
-            ),
-        ],
-    );
-
-    let pickups: Vec<_> = carried.boost_pickups.iter().flatten().collect();
-    let lengths: Vec<usize> = carried.boost_pickups.iter().map(Vec::len).collect();
-    columns.records(
-        "boost_pickups",
-        GAME,
-        &lengths,
-        vec![
-            child_u16("pad", pickups.iter().map(|p| p.pad).collect()),
-            child_bool("is_big", pickups.iter().map(|p| p.is_big).collect()),
-            child_u8("player", pickups.iter().map(|p| p.player).collect()),
-            child_bool(
-                "verified",
-                pickups.iter().map(|p| Some(p.verified)).collect(),
-            ),
-            child_u8(
-                "suggested_player",
-                pickups.iter().map(|p| p.suggested_player).collect(),
-            ),
-            child_u64(
-                "replay_tick",
-                pickups.iter().map(|p| Some(p.replay_tick)).collect(),
-            ),
-        ],
-    );
-}
-
-fn update_columns(columns: &mut Columns, rows: &[&Frame], carried: &CarriedSlice, players: usize) {
-    columns.bool(
-        "ball_updated",
-        UPDATES,
-        carried.ball_updated.iter().map(|&u| Some(u)),
-    );
-    columns.u32(
-        "ball_update_tick",
-        UPDATES,
-        Some("tick"),
-        rows.iter().map(|r| r.updates.ball_update_tick),
-    );
-    columns.u32(
-        "ball_ticks_since_update",
-        UPDATES,
-        Some("ticks"),
-        rows.iter().map(|r| r.updates.ball_ticks_since_update),
-    );
-    columns.f32(
-        "ball_seconds_since_update",
-        UPDATES,
-        Some("s"),
-        rows.iter().map(|r| r.updates.ball_seconds_since_update),
-    );
-    for p in 0..players {
-        columns.bool(
-            format!("car_{p}_updated"),
-            UPDATES,
-            carried.car_updated.iter().map(|u| at(u, p)),
-        );
-        columns.u32(
-            format!("car_{p}_update_tick"),
-            UPDATES,
-            Some("tick"),
-            rows.iter().map(|r| at(&r.updates.car_update_tick, p)),
-        );
-        columns.u32(
-            format!("car_{p}_ticks_since_update"),
-            UPDATES,
-            Some("ticks"),
-            rows.iter()
-                .map(|r| at(&r.updates.car_ticks_since_update, p)),
-        );
-        columns.f32(
-            format!("car_{p}_seconds_since_update"),
-            UPDATES,
-            Some("s"),
-            rows.iter()
-                .map(|r| at(&r.updates.car_seconds_since_update, p)),
-        );
-        columns.u8(
-            format!("player_{p}_ping_raw"),
-            UPDATES,
-            None,
-            rows.iter().map(|r| at(&r.updates.ping_raw, p)),
-        );
-    }
-}
-
-/// Player `p`'s value of a per-player list; `None` past its end.
 fn at<T: Copy>(values: &[Option<T>], p: usize) -> Option<T> {
     values.get(p).copied().flatten()
-}
-
-fn future_columns(columns: &mut Columns, rows: &[&Frame]) {
-    columns.names(
-        "future_segment_end",
-        FUTURE,
-        rows.iter().map(|r| r.future.map(|f| f.segment_end.name())),
-    );
-    columns.f32(
-        "future_seconds_until_segment_end",
-        FUTURE,
-        Some("s"),
-        rows.iter()
-            .map(|r| r.future.map(|f| f.seconds_until_segment_end)),
-    );
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::header::{PadInfo, PlayerInfo};
-    use crate::record::{Ball, BoostPickup, Future, Game, State, Updates};
+    use crate::record::*;
     use crate::{CarStatus, ClockPhase, FrameIndex, Period, SegmentEnd, StatKind};
+    use arrow_array::*;
     use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 
+    macro_rules! chk { ($($l:expr => $r:expr);* $(;)?) => { $(assert_eq!($l, $r);)* }; }
+    macro_rules! frs { ($($i:expr => $s:expr, $a:expr);* $(;)?) => { vec![$(fr($i, $s, $a)),*] }; }
+    fn dn<T: 'static>(a: &dyn Array) -> &T {
+        a.as_any().downcast_ref().unwrap()
+    }
+    fn col<'a, T: 'static>(b: &'a RecordBatch, n: &str) -> &'a T {
+        dn(b.column_by_name(n).unwrap().as_ref())
+    }
+
     fn header() -> Header {
-        Header {
-            format_version: crate::header::FORMAT_VERSION,
-            replay_sha256: "00".to_owned(),
-            replicar_version: "test".to_owned(),
-            rocketsim_version: "test".to_owned(),
-            platform: String::new(),
-            groups: Vec::new(),
-            precision: "float32".to_owned(),
-            all_frames: false,
-            rows: "frames".to_owned(),
-            tick_step: 1,
-            players: vec![PlayerInfo {
-                index: 0,
-                key: "a".to_owned(),
-                name: None,
-                team: 0,
-                body_product_id: None,
-                hitbox: "octane".to_owned(),
-                final_stats: Default::default(),
-            }],
-            pads: vec![PadInfo {
-                position: [0.0; 3],
-                is_big: true,
-            }],
-            segments: Vec::new(),
-            final_scores: [Some(1), Some(0)],
-            counted_stats: Vec::new(),
-            state_sha256: String::new(),
-            configuration: serde_json::Value::Null,
-            diagnostics: serde_json::Value::Null,
-        }
+        serde_json::from_str(r#"{"format_version":1,"replay_sha256":"00","replicar_version":"test","rocketsim_version":"test","groups":[],"precision":"float32","all_frames":false,"players":[{"index":0,"key":"a","name":null,"team":0,"body_product_id":null,"hitbox":"octane"}],"pads":[{"position":[0,0,0],"is_big":true}],"segments":[],"final_scores":[1,0],"configuration":null,"diagnostics":null}"#).unwrap()
     }
 
-    /// A frame in segment `segment`, its car absent when `absent`.
-    fn frame(index: u32, segment: Option<u32>, absent: bool) -> Frame {
-        Frame {
-            frame: FrameIndex(index),
-            frame_row: true,
-            segment,
-            replay_time: index as f32 / 30.0,
-            replay_tick: index * 4,
-            sim_tick: u64::from(index) * 4,
-            state: State {
-                ball: Ball::default(),
-                car_status: vec![if absent {
-                    CarStatus::Absent
-                } else {
-                    CarStatus::Active
-                }],
-                car_status_inferred: vec![false],
-                cars: vec![(!absent).then(Car::default)],
-                air_controls_source: vec![None],
-                ground_controls_source: vec![None],
-                pad_cooldowns: vec![0.0],
-            },
-            game: Game {
-                period: Period::Regulation,
-                clock_phase: ClockPhase::Running,
-                seconds_remaining: Some(100.0),
-                overtime_seconds: None,
-                scores: [Some(0), None],
-                events: if index == 2 {
-                    vec![Event::Goal {
-                        scoring_team: 0,
-                        scorer: Some(0),
-                        assister: None,
-                    }]
-                } else {
-                    Vec::new()
-                },
-                stat_events: Vec::new(),
-                ball_contacts: Vec::new(),
-                boost_pickups: Vec::new(),
-            },
-            updates: Updates::default(),
-            future: segment.map(|_| Future {
-                segment_end: SegmentEnd::BlueGoal,
-                seconds_until_segment_end: 0.0,
-            }),
-        }
+    fn fr(i: u32, seg: Option<u32>, absent: bool) -> Frame {
+        let s = [CarStatus::Active, CarStatus::Absent][usize::from(absent)];
+        let state = mk! { State => ball: Ball::default(), car_status: vec![s], car_status_inferred: vec![false], cars: vec![(!absent).then(Car::default)], air_controls_source: vec![None], ground_controls_source: vec![None], pad_cooldowns: vec![0.0] };
+        let game = mk! { Game => period: Period::Regulation, clock_phase: ClockPhase::Running, seconds_remaining: Some(100.0), overtime_seconds: None, scores: [Some(0), None], events: (i == 2).then_some(mk! { Event::Goal => scoring_team: 0, scorer: Some(0), assister: None }).into_iter().collect(), stat_events: vec![], ball_contacts: vec![], boost_pickups: vec![] };
+        mk! { Frame => frame: FrameIndex(i), frame_row: true, segment: seg, replay_time: i as f32 / 30.0, replay_tick: i * 4, sim_tick: u64::from(i) * 4, state, game, updates: Updates::default(), future: seg.map(|_| mk! { Future => segment_end: SegmentEnd::BlueGoal, seconds_until_segment_end: 0.0 }) }
     }
 
-    fn content(frames: &[Frame]) -> Content<'_> {
-        Content {
-            frames,
-            resimulation: None,
-            network: None,
-            diagnostics: None,
-        }
-    }
-
-    fn read(path: &Path) -> (RecordBatch, Header) {
-        let builder = ParquetRecordBatchReaderBuilder::try_new(File::open(path).unwrap()).unwrap();
-        let header = builder
-            .metadata()
-            .file_metadata()
-            .key_value_metadata()
-            .and_then(|kv| kv.iter().find(|kv| kv.key == HEADER_KEY))
-            .and_then(|kv| kv.value.clone())
-            .unwrap();
-        let batch = builder.build().unwrap().next().unwrap().unwrap();
-        (batch, serde_json::from_str(&header).unwrap())
+    fn run(t: &str, frames: &[Frame], cfg: fn(&mut WriteOptions)) -> (RecordBatch, Header) {
+        let p = std::env::temp_dir().join(format!("rf-{t}-{}.parquet", std::process::id()));
+        let mut o = WriteOptions::default();
+        cfg(&mut o);
+        let c = mk! { Content => frames, resimulation: None, network: None, diagnostics: None };
+        write(&p, &header(), &c, &o).unwrap();
+        assert!(!p.with_extension("parquet.partial").exists());
+        let b = ParquetRecordBatchReaderBuilder::try_new(File::open(&p).unwrap()).unwrap();
+        let kv = b.metadata().file_metadata().key_value_metadata().unwrap();
+        let h = kv.iter().find(|k| k.key == HEADER_KEY).unwrap();
+        let hdr = serde_json::from_str(h.value.as_deref().unwrap()).unwrap();
+        let batch = b.build().unwrap().next().unwrap().unwrap();
+        std::fs::remove_file(&p).unwrap();
+        (batch, hdr)
     }
 
     #[test]
     fn a_file_holds_the_play_frames_the_groups_and_the_header() {
-        let directory =
-            std::env::temp_dir().join(format!("replicar-format-{}", std::process::id()));
-        std::fs::create_dir_all(&directory).unwrap();
-        let path = directory.join("x.parquet");
-        let frames = vec![
-            frame(0, None, true),
-            frame(1, Some(0), false),
-            frame(2, Some(0), false),
-        ];
-        write(
-            &path,
-            &header(),
-            &content(&frames),
-            &WriteOptions::default(),
-        )
-        .unwrap();
-        assert!(!directory.join("x.parquet.partial").exists());
-        let (batch, header) = read(&path);
-        // The frame outside play is left out; the header lists the groups written.
-        assert_eq!(batch.num_rows(), 2);
-        assert_eq!(header.groups, ["state", "game", "updates", "future"]);
-        assert_eq!(header.final_scores, [Some(1), Some(0)]);
-        let schema = batch.schema();
-        for name in [
-            "car_0_position_x",
-            "pad_0_cooldown",
-            "events",
-            "future_segment_end",
-        ] {
-            assert!(schema.field_with_name(name).is_ok(), "{name}");
+        let fs = frs! { 0 => None, true; 1 => Some(0), false; 2 => Some(0), false };
+        let (b, h) = run("x", &fs, |_| {});
+        let s = b.schema();
+        chk! {
+            b.num_rows() => 2; h.groups => ["state", "game", "updates", "future"]; h.final_scores => [Some(1), Some(0)];
+            s.field_with_name("car_0_position_x").unwrap().metadata()["unit"] => "UU";
+            b.column_by_name("orange_score").unwrap().null_count() => 2;
+            s.field_with_name("pad_0_cooldown").is_ok() && s.field_with_name("events").is_ok() => true;
+            s.field_with_name("future_segment_end").is_ok() => true;
         }
-        assert_eq!(
-            schema
-                .field_with_name("car_0_position_x")
-                .unwrap()
-                .metadata()["unit"],
-            "UU"
-        );
-        // An unknown value is null, not zero.
-        let orange = batch.column_by_name("orange_score").unwrap();
-        assert_eq!(orange.null_count(), 2);
-
-        // Every frame, and only the groups asked for.
-        let options = WriteOptions {
-            groups: [Group::Game].into_iter().collect(),
-            all_frames: true,
-            ..WriteOptions::default()
-        };
-        write(&path, &header, &content(&frames), &options).unwrap();
-        let (batch, header) = read(&path);
-        assert_eq!(batch.num_rows(), 3);
-        assert_eq!(header.groups, ["game"]);
-        assert!(batch.column_by_name("car_0_position_x").is_none());
-        let segment = batch.column_by_name("segment").unwrap();
-        assert!(segment.is_null(0) && !segment.is_null(1));
-        std::fs::remove_dir_all(&directory).unwrap();
+        let (b, h) = run("x2", &fs, |o| {
+            (o.groups, o.all_frames) = ([Group::Game].into(), true)
+        });
+        let seg = b.column_by_name("segment").unwrap();
+        chk! { b.num_rows() => 3; h.groups => ["game"]; b.column_by_name("car_0_position_x").is_none() => true; seg.is_null(0) && !seg.is_null(1) => true; }
     }
 
     #[test]
     fn tick_rows_follow_the_step_and_pass_on_what_they_leave_out() {
-        let directory =
-            std::env::temp_dir().join(format!("replicar-format-t-{}", std::process::id()));
-        std::fs::create_dir_all(&directory).unwrap();
-        let path = directory.join("t.parquet");
-        // Frame 1's row at tick 4, the ticks 5-7 between, and frame 2's row at tick 8 (with its goal).
-        let between = |tick: u64| {
-            let mut row = frame(2, Some(0), false);
-            row.frame_row = false;
-            row.sim_tick = tick;
-            row.replay_tick = tick as u32;
-            row.game.events.clear();
-            row
+        let bt = |t| {
+            let mut r = fr(2, Some(0), false);
+            (r.frame_row, r.sim_tick, r.replay_tick) = (false, t, t as u32);
+            r.game.events.clear();
+            r
         };
-        let mut frames = vec![frame(1, Some(0), false), between(5), between(6), between(7)];
-        frames.push(frame(2, Some(0), false));
-        frames[1].game.boost_pickups.push(BoostPickup {
-            pad: Some(0),
-            is_big: Some(true),
-            player: Some(0),
-            verified: true,
-            suggested_player: None,
-            replay_tick: 5,
-        });
-        frames[2].updates.car_updated = vec![Some(true)];
-        frames[3].updates.ball_updated = true;
-        let lengths = |batch: &RecordBatch, name: &str| -> Vec<i32> {
-            let list = batch
-                .column_by_name(name)
-                .unwrap()
-                .as_any()
-                .downcast_ref::<arrow_array::ListArray>()
-                .unwrap()
-                .clone();
-            (0..arrow_array::Array::len(&list))
-                .map(|i| list.value_length(i))
-                .collect()
+        let mut fs = frs! { 1 => Some(0), false; 2 => Some(0), false };
+        fs.splice(1..1, [5, 6, 7].map(bt));
+        fs[1].game.boost_pickups.push(mk! { BoostPickup => pad: Some(0), is_big: Some(true), player: Some(0), verified: true, suggested_player: None, replay_tick: 5 });
+        fs[2].updates.car_updated = vec![Some(true)];
+        fs[3].updates.ball_updated = true;
+        let lens = |b: &RecordBatch, n| {
+            (0..b.num_rows())
+                .map(|i| col::<ListArray>(b, n).value_length(i))
+                .collect::<Vec<_>>()
         };
-        let bools = |batch: &RecordBatch, name: &str| -> Vec<Option<bool>> {
-            let column = batch.column_by_name(name).unwrap();
-            let column = column
-                .as_any()
-                .downcast_ref::<arrow_array::BooleanArray>()
-                .unwrap();
-            column.iter().collect()
-        };
-        let ticks = |batch: &RecordBatch| -> Vec<u64> {
-            let column = batch.column_by_name("sim_tick").unwrap();
-            let column = column
-                .as_any()
-                .downcast_ref::<arrow_array::UInt64Array>()
-                .unwrap();
-            column.values().to_vec()
-        };
+        let bools = |b: &RecordBatch, n| col::<BooleanArray>(b, n).iter().collect::<Vec<_>>();
+        let ticks = |b: &RecordBatch| col::<UInt64Array>(b, "sim_tick").values().to_vec();
 
-        // Every other tick: 4, 6, 8. Tick 5's pickup is on tick 6, tick 7's ball update on tick 8.
-        let options = WriteOptions {
-            rows: RowRate::Ticks(2),
-            ..WriteOptions::default()
-        };
-        write(&path, &header(), &content(&frames), &options).unwrap();
-        let (batch, written) = read(&path);
-        assert_eq!((written.rows.as_str(), written.tick_step), ("ticks", 2));
-        assert_eq!(ticks(&batch), [4, 6, 8]);
-        assert_eq!(
-            bools(&batch, "frame_row"),
-            [Some(true), Some(false), Some(true)]
-        );
-        assert_eq!(lengths(&batch, "boost_pickups"), [0, 1, 0]);
-        assert_eq!(lengths(&batch, "events"), [0, 0, 1]);
-        assert_eq!(
-            bools(&batch, "ball_updated"),
-            [Some(false), Some(false), Some(true)]
-        );
-        assert_eq!(bools(&batch, "car_0_updated")[1], Some(true));
-
-        // A row per frame: the ticks between pass everything on to frame 2's row.
-        let options = WriteOptions {
-            rows: RowRate::Frames,
-            ..WriteOptions::default()
-        };
-        write(&path, &header(), &content(&frames), &options).unwrap();
-        let (batch, written) = read(&path);
-        assert_eq!(written.rows, "frames");
-        assert_eq!(ticks(&batch), [4, 8]);
-        assert_eq!(lengths(&batch, "boost_pickups"), [0, 1]);
-        assert_eq!(bools(&batch, "ball_updated"), [Some(false), Some(true)]);
-        assert_eq!(bools(&batch, "car_0_updated")[1], Some(true));
-        std::fs::remove_dir_all(&directory).unwrap();
+        let (b, w) = run("t1", &fs, |o| o.rows = RowRate::Ticks(2));
+        chk! {
+            w.rows => "ticks"; w.tick_step => 2; ticks(&b) => [4, 6, 8]; bools(&b, "frame_row") => [true, false, true].map(Some);
+            lens(&b, "boost_pickups") => [0, 1, 0]; lens(&b, "events") => [0, 0, 1];
+            bools(&b, "ball_updated") => [false, false, true].map(Some); bools(&b, "car_0_updated")[1] => Some(true);
+        }
+        let (b, w) = run("t2", &fs, |o| o.rows = RowRate::Frames);
+        chk! { w.rows => "frames"; ticks(&b) => [4, 8]; lens(&b, "boost_pickups") => [0, 1]; bools(&b, "ball_updated") => [false, true].map(Some); bools(&b, "car_0_updated")[1] => Some(true); }
     }
 
     #[test]
     fn stat_events_of_left_out_frames_go_on_the_row_before() {
-        let directory =
-            std::env::temp_dir().join(format!("replicar-format-s-{}", std::process::id()));
-        std::fs::create_dir_all(&directory).unwrap();
-        let path = directory.join("s.parquet");
-        let stat = |frame: u32, kind: StatKind| StatEvent {
-            updated_frame: frame,
-            kind,
-            player: 0,
-            total: 1,
+        let st = |f, kind| mk! { StatEvent => updated_frame: f, kind, player: 0, total: 1 };
+        let mut f =
+            frs! { 0 => None, true; 1 => Some(0), false; 2 => Some(0), false; 3 => None, false };
+        f[0].game.stat_events.push(st(0, StatKind::Shot));
+        f[2].game.stat_events.push(st(2, StatKind::Goal));
+        f[3].game.stat_events.push(st(3, StatKind::Assist));
+        let (b, _) = run("s", &f, |_| {});
+        let l = col::<ListArray>(&b, "stat_events");
+        let up = |r| {
+            let lv = l.value(r);
+            let s: &StructArray = dn(&lv);
+            let u = s.column_by_name("updated_frame").unwrap();
+            dn::<UInt64Array>(u.as_ref()).values().to_vec()
         };
-        // A shot before play, a goal in it, and the assist in the goal pause after it.
-        let mut frames = vec![
-            frame(0, None, true),
-            frame(1, Some(0), false),
-            frame(2, Some(0), false),
-            frame(3, None, false),
-        ];
-        frames[0].game.stat_events = vec![stat(0, StatKind::Shot)];
-        frames[2].game.stat_events = vec![stat(2, StatKind::Goal)];
-        frames[3].game.stat_events = vec![stat(3, StatKind::Assist)];
-        write(
-            &path,
-            &header(),
-            &content(&frames),
-            &WriteOptions::default(),
-        )
-        .unwrap();
-        let (batch, _) = read(&path);
-        let lists = batch
-            .column_by_name("stat_events")
-            .unwrap()
-            .as_any()
-            .downcast_ref::<arrow_array::ListArray>()
-            .unwrap()
-            .clone();
-        let updated = |row: usize| -> Vec<u64> {
-            let list = lists.value(row);
-            let records = list
-                .as_any()
-                .downcast_ref::<arrow_array::StructArray>()
-                .unwrap();
-            let frames = records
-                .column_by_name("updated_frame")
-                .unwrap()
-                .as_any()
-                .downcast_ref::<arrow_array::UInt64Array>()
-                .unwrap();
-            frames.values().to_vec()
-        };
-        assert_eq!(updated(0), [0]);
-        assert_eq!(updated(1), [2, 3]);
-        std::fs::remove_dir_all(&directory).unwrap();
+        chk! { up(0) => [0]; up(1) => [2, 3]; }
     }
 
     #[test]
     fn quantized_bodies_are_integers_with_their_scale() {
-        let directory =
-            std::env::temp_dir().join(format!("replicar-format-q-{}", std::process::id()));
-        std::fs::create_dir_all(&directory).unwrap();
-        let path = directory.join("q.parquet");
-        let mut row = frame(1, Some(0), false);
+        let mut row = fr(1, Some(0), false);
         row.state.ball.body.position = [1.234_56, -2.0, 92.75];
         row.state.ball.body.rotation = [0.0, 0.0, 0.707_106_77, 0.707_106_77];
-        let options = WriteOptions {
-            precision: Precision::Quantized,
-            ..WriteOptions::default()
-        };
-        write(&path, &header(), &content(&[row]), &options).unwrap();
-        let (batch, header) = read(&path);
-        assert_eq!(header.precision, "quantized");
-        let schema = batch.schema();
-        let field = schema.field_with_name("ball_position_x").unwrap();
-        assert_eq!(field.data_type(), &DataType::Int32);
-        assert_eq!(field.metadata()["scale"].parse::<f64>().unwrap(), 0.01);
-        let x = batch.column_by_name("ball_position_x").unwrap();
-        let x = x
-            .as_any()
-            .downcast_ref::<arrow_array::Int32Array>()
-            .unwrap();
-        assert_eq!(x.value(0), 123);
-        let w = batch.column_by_name("ball_rotation_w").unwrap();
-        assert_eq!(w.data_type(), &DataType::Int16);
-        let w = w
-            .as_any()
-            .downcast_ref::<arrow_array::Int16Array>()
-            .unwrap();
-        assert_eq!(w.value(0), 23170);
-        // Everything else keeps its type.
-        assert_eq!(
-            schema.field_with_name("car_0_boost").unwrap().data_type(),
-            &DataType::Float32
-        );
-        std::fs::remove_dir_all(&directory).unwrap();
+        let (b, h) = run("q", &[row], |o| o.precision = Precision::Quantized);
+        let s = b.schema();
+        let f = s.field_with_name("ball_position_x").unwrap();
+        let w = col::<Int16Array>(&b, "ball_rotation_w");
+        chk! {
+            h.precision => "quantized"; f.data_type() => &DataType::Int32; f.metadata()["scale"].parse::<f64>().unwrap() => 0.01;
+            col::<Int32Array>(&b, "ball_position_x").value(0) => 123; w.data_type() => &DataType::Int16; w.value(0) => 23170;
+            s.field_with_name("car_0_boost").unwrap().data_type() => &DataType::Float32;
+        }
     }
 }

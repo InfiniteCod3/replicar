@@ -1,6 +1,6 @@
 //! Wheel raycast update and chassis impulse phases.
 
-mod steering;
+pub(crate) mod steering;
 
 use std::array::from_fn;
 
@@ -13,10 +13,7 @@ use super::{
 };
 use crate::{
     RaycastHitInfo,
-    bullet::{
-        collision::broadphase::CollisionFilterGroups,
-        dynamics::{discrete_dynamics_world::DiscreteDynamicsWorld, rigid_body::RigidBody},
-    },
+    bullet::dynamics::{discrete_dynamics_world::DiscreteDynamicsWorld, rigid_body::RigidBody},
     consts::BT_TO_UU,
     sim::UserInfoType,
 };
@@ -35,10 +32,7 @@ impl VehicleRL {
         min_hit_dist_sq: f32,
     ) -> Self {
         Self {
-            raycaster: VehicleRaycaster::new(
-                CollisionFilterGroups::DropshotFloor as u8,
-                min_hit_dist_sq,
-            ),
+            raycaster: VehicleRaycaster::new(0, min_hit_dist_sq),
             chassis_body_idx,
             wheels,
         }

@@ -10,7 +10,7 @@ use super::{Rotator, rotator_from_axes};
 /// conversions use different addition orders.
 #[inline]
 #[must_use]
-pub(crate) fn axes(q: Quat) -> (Vec3A, Vec3A, Vec3A) {
+pub fn axes(q: Quat) -> (Vec3A, Vec3A, Vec3A) {
     let z2 = q.z + q.z;
     let y2 = q.y + q.y;
     let x2x = (q.x + q.x) * q.x;
@@ -29,7 +29,7 @@ pub(crate) fn axes(q: Quat) -> (Vec3A, Vec3A, Vec3A) {
 /// Rotate `v` by the unit quaternion `q` without fusing arithmetic.
 #[inline]
 #[must_use]
-pub(crate) fn rotate(q: Quat, v: Vec3A) -> Vec3A {
+pub fn rotate(q: Quat, v: Vec3A) -> Vec3A {
     let qq = (q.y * q.y + q.x * q.x) + q.z * q.z;
     let d = q.w * q.w - qq;
     let w2 = q.w + q.w;

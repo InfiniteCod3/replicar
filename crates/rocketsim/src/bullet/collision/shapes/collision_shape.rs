@@ -5,7 +5,6 @@ use glam::{Affine3A, Vec3A};
 use super::{
     bvh_triangle_mesh_shape::BvhTriangleMeshShape,
     compound_shape::CompoundShape,
-    convex_hull_shape::ConvexHullShape,
     sphere_shape::{SPHERE_RADIUS_MARGIN, SphereShape},
     static_plane_shape::StaticPlaneShape,
     triangle_shape::TriangleShape,
@@ -21,7 +20,6 @@ use crate::{
 pub enum CollisionShapes {
     Compound(CompoundShape),
     Sphere(SphereShape),
-    ConvexHull(ConvexHullShape),
     StaticPlane(StaticPlaneShape),
     TriangleMesh(Arc<BvhTriangleMeshShape>),
     Triangle(TriangleShape),
@@ -39,7 +37,6 @@ impl CollisionShapes {
         match self {
             Self::Sphere(shape) => shape.get_aabb(t.translation),
             Self::Compound(shape) => shape.get_aabb(t),
-            Self::ConvexHull(shape) => shape.get_aabb(t),
             Self::StaticPlane(shape) => {
                 #[cfg(debug_assertions)]
                 debug_assert!(fast_compare_trans(t, &shape.aabb_cache_trans));
@@ -61,7 +58,6 @@ impl CollisionShapes {
             Self::Compound(compound) => compound.get_ident_aabb(),
             Self::StaticPlane(shape) => &shape.aabb_ident_cache,
             Self::TriangleMesh(shape) => &shape.aabb_ident_cache,
-            Self::ConvexHull(shape) => shape.get_ident_aabb(),
             Self::Triangle(shape) => {
                 let aabb = shape.aabb();
                 let center = (aabb.min + aabb.max) * 0.5;
@@ -89,7 +85,6 @@ impl CollisionShapes {
         match self {
             Self::Sphere(shape) => shape.get_margin(),
             Self::Compound(shape) => shape.get_margin(),
-            Self::ConvexHull(shape) => shape.get_margin(),
             Self::StaticPlane(_) | Self::TriangleMesh(_) | Self::Triangle(_) => 0.0,
         }
     }
@@ -98,7 +93,6 @@ impl CollisionShapes {
         match self {
             Self::Sphere(shape) => shape.local_get_supporting_vertex(vec),
             Self::Compound(shape) => shape.child_shape.local_get_supporting_vertex(vec),
-            Self::ConvexHull(shape) => shape.local_get_supporting_vertex(vec),
             Self::Triangle(shape) => shape.local_get_supporting_vertex(vec),
             _ => unreachable!(),
         }
@@ -110,7 +104,6 @@ impl CollisionShapes {
             Self::Compound(shape) => shape
                 .child_shape
                 .local_get_supporting_vertex_without_margin(vec),
-            Self::ConvexHull(shape) => shape.local_get_supporting_vertex_without_margin(vec),
             Self::Triangle(shape) => shape.local_get_supporting_vertex_without_margin(vec),
             _ => unreachable!(),
         }
@@ -122,22 +115,13 @@ impl CollisionShapes {
         ray_info: &mut QuadRayInfo,
     ) {
         match self {
-            Self::Compound(compound) => {
-                compound.perform_quad_raycast(result_callback, ray_info);
-            }
-            Self::Sphere(sphere) => {
-                sphere.perform_quad_raycast(result_callback, ray_info);
-            }
             Self::StaticPlane(plane) => {
                 plane.perform_quad_raycast(result_callback, ray_info);
             }
             Self::TriangleMesh(mesh) => {
                 mesh.perform_quad_raycast(result_callback, ray_info);
             }
-            Self::ConvexHull(hull) => {
-                hull.perform_quad_raycast(result_callback, ray_info);
-            }
-            Self::Triangle(_) => unreachable!(),
+            Self::Compound(_) | Self::Sphere(_) | Self::Triangle(_) => unreachable!(),
         }
     }
 }

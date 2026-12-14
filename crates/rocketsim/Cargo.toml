@@ -36,33 +36,11 @@ license = "MIT"
 repository = "https://github.com/ZealanL/RocketSim"
 
 [features]
-default = ["rlbot"]
-parallel = ["dep:rayon"]
-rlbot = []
-serde = [
-    "dep:serde",
-    "glam/serde",
-]
+default = []
 
 [lib]
 name = "rocketsim"
 path = "src/lib.rs"
-
-[[example]]
-name = "basic_match"
-path = "examples/basic_match.rs"
-
-[[example]]
-name = "custom_mutators"
-path = "examples/custom_mutators.rs"
-
-[[example]]
-name = "game_modes"
-path = "examples/game_modes.rs"
-
-[[example]]
-name = "snapshot_raycast"
-path = "examples/snapshot_raycast.rs"
 
 [dependencies.arrayvec]
 version = "0.7.6"
@@ -83,17 +61,8 @@ features = ["debug-glam-assert"]
 [dependencies.log]
 version = "0.4.29"
 
-[dependencies.rayon]
-version = "1.11.0"
-optional = true
-
 [dependencies.rustc-hash]
 version = "2.1.2"
-
-[dependencies.serde]
-version = "1"
-features = ["derive"]
-optional = true
 
 [lints.clippy]
 all = "warn"

@@ -1,21 +1,15 @@
-//! Recording an inference's answers and answering from the recording (docs/v2-plan.md, section 4.2, "One trait
-//! with two implementations"). The simulator asks the same questions in the same order whenever it gets the
-//! same answers, so a run answered from its own recording is the same run, without fitting.
-//!
-//! An answer is keyed by the car life it is about, the question, and how many times that question was asked
-//! about that car life before. Only answers that change something are kept: a question whose answer is "no
-//! choice" (`None`, `false`) is absent from the recording and answered so again.
+//! Recording an inference's answers and replaying them without fitting (docs/v2-plan.md, §4.2).
+//! Only non-empty answers (`Some` / `true`) are stored, keyed by `(car_life, question, ordinal)`.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap};
 
+use replicar_format::AirControlSource;
 use rocketsim::CarControls;
 
 use super::{
     AirSchedule, AirScheduleQuery, DodgePlan, FitQuery, GroundChoice, Inference, PressInFlight,
 };
-use replicar_format::AirControlSource;
-
 use crate::air::AirControls;
 use crate::decode::{CarLife, NetworkCar};
 
@@ -39,7 +33,7 @@ pub enum Choice {
     AirControls(AirControls, AirControlSource),
     FlipPitch(f32),
     DodgeStart(DodgePlan),
-    /// The schedule and the shift of the flip's start it chose.
+    /// The schedule and the flip-start shift it chose.
     AirSchedule(AirSchedule, i32),
     GroundSchedule(GroundChoice),
     TicksOverride(u64),
@@ -47,11 +41,10 @@ pub enum Choice {
     ControlShift(i64),
 }
 
-/// What identifies an answer: the car life, the question, and how many times it was asked before about
-/// that car life.
+/// Key of one answer: car life, question, and prior ask count for that car life.
 pub type Key = (CarLife, Question, u32);
 
-/// The answers of one run, with the replay frame each was given in.
+/// Recorded answers of a run, with the replay frame each was given in.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Recording {
     pub choices: BTreeMap<Key, (u32, Choice)>,
@@ -59,27 +52,24 @@ pub struct Recording {
     pub asked: BTreeMap<Question, usize>,
 }
 
-/// Counts the questions per car life.
 #[derive(Debug, Default)]
 struct Counter(RefCell<HashMap<(CarLife, Question), u32>>);
 
 impl Counter {
-    /// The key of the next question `question` about `life`.
-    fn next(&self, life: CarLife, question: Question) -> Key {
+    fn next(&self, life: CarLife, q: Question) -> Key {
         let mut counts = self.0.borrow_mut();
-        let count = counts.entry((life, question)).or_default();
-        let key = (life, question, *count);
-        *count += 1;
+        let c = counts.entry((life, q)).or_default();
+        let key = (life, q, *c);
+        *c += 1;
         key
     }
 }
 
-/// Answers with `inner` and records the answers.
+/// Answers with `inner` and records non-empty answers.
 pub struct Recorder<'i> {
     inner: &'i mut dyn Inference,
     counter: Counter,
-    /// The frame of the latest question that names one (`control_shift` does not).
-    frame: std::cell::Cell<u32>,
+    frame: Cell<u32>,
     recording: RefCell<Recording>,
 }
 
@@ -88,7 +78,7 @@ impl<'i> Recorder<'i> {
         Self {
             inner,
             counter: Counter::default(),
-            frame: std::cell::Cell::new(0),
+            frame: Cell::new(0),
             recording: RefCell::new(Recording::default()),
         }
     }
@@ -98,112 +88,29 @@ impl<'i> Recorder<'i> {
         self.recording.into_inner()
     }
 
-    /// Records the answer to the next question `question` about `life`, asked in frame `frame` (`None`: the
-    /// latest frame named); `None` is not kept.
-    fn record<T>(
+    fn save(&self, life: CarLife, q: Question, frame: Option<usize>, choice: Option<Choice>) {
+        if let Some(f) = frame {
+            self.frame.set(u32::try_from(f).unwrap_or(u32::MAX));
+        }
+        let key = self.counter.next(life, q);
+        let mut rec = self.recording.borrow_mut();
+        *rec.asked.entry(q).or_default() += 1;
+        if let Some(c) = choice {
+            rec.choices.insert(key, (self.frame.get(), c));
+        }
+    }
+
+    fn rec<T>(
         &self,
         life: CarLife,
-        question: Question,
-        frame: Option<usize>,
-        answer: T,
-        choice: impl FnOnce(&T) -> Option<Choice>,
-    ) -> T {
-        if let Some(frame) = frame {
-            self.frame.set(u32::try_from(frame).unwrap_or(u32::MAX));
-        }
-        let key = self.counter.next(life, question);
-        let mut recording = self.recording.borrow_mut();
-        *recording.asked.entry(question).or_default() += 1;
-        if let Some(choice) = choice(&answer) {
-            recording.choices.insert(key, (self.frame.get(), choice));
-        }
-        answer
-    }
-}
-
-impl Inference for Recorder<'_> {
-    fn air_controls(
-        &mut self,
-        index: usize,
-        car: &NetworkCar,
-        controls: &CarControls,
-    ) -> Option<(AirControls, AirControlSource)> {
-        let answer = self.inner.air_controls(index, car, controls);
-        self.record(car.life, Question::AirControls, Some(index), answer, |a| {
-            a.map(|(c, s)| Choice::AirControls(c, s))
-        })
-    }
-
-    fn flip_pitch(&mut self, query: &FitQuery, airborne: bool, pressing: bool) -> Option<f32> {
-        let answer = self.inner.flip_pitch(query, airborne, pressing);
-        self.record(
-            query.car.life,
-            Question::FlipPitch,
-            Some(query.index),
-            answer,
-            |a| a.map(Choice::FlipPitch),
-        )
-    }
-
-    fn dodge_start(&mut self, query: &FitQuery) -> Option<DodgePlan> {
-        let answer = self.inner.dodge_start(query);
-        self.record(
-            query.car.life,
-            Question::DodgeStart,
-            Some(query.index),
-            answer,
-            |a| a.map(Choice::DodgeStart),
-        )
-    }
-
-    fn air_schedule(
-        &mut self,
-        query: &AirScheduleQuery,
-        press: Option<PressInFlight>,
-    ) -> Option<(AirSchedule, i32)> {
-        let answer = self.inner.air_schedule(query, press);
-        self.record(
-            query.car.life,
-            Question::AirSchedule,
-            Some(query.index),
-            answer,
-            |a| {
-                a.clone()
-                    .map(|(schedule, shift)| Choice::AirSchedule(schedule, shift))
-            },
-        )
-    }
-
-    fn ground_schedule(&mut self, query: &FitQuery, dodge_pending: bool) -> Option<GroundChoice> {
-        let answer = self.inner.ground_schedule(query, dodge_pending);
-        self.record(
-            query.car.life,
-            Question::GroundSchedule,
-            Some(query.index),
-            answer,
-            |a| a.clone().map(Choice::GroundSchedule),
-        )
-    }
-
-    fn ticks_override(&self, life: CarLife, index: usize) -> Option<u64> {
-        let answer = self.inner.ticks_override(life, index);
-        self.record(life, Question::TicksOverride, Some(index), answer, |a| {
-            a.map(Choice::TicksOverride)
-        })
-    }
-
-    fn dodge_handled(&self, life: CarLife, index: usize) -> bool {
-        let answer = self.inner.dodge_handled(life, index);
-        self.record(life, Question::DodgeHandled, Some(index), answer, |a| {
-            a.then_some(Choice::DodgeHandled)
-        })
-    }
-
-    fn control_shift(&self, life: CarLife) -> Option<i64> {
-        let answer = self.inner.control_shift(life);
-        self.record(life, Question::ControlShift, None, answer, |a| {
-            a.map(Choice::ControlShift)
-        })
+        f: Option<usize>,
+        q: Question,
+        ans: Option<T>,
+        map: impl FnOnce(&T) -> Choice,
+    ) -> Option<T> {
+        let c = ans.as_ref().map(map);
+        self.save(life, q, f, c);
+        ans
     }
 }
 
@@ -222,77 +129,48 @@ impl<'r> RecordedInference<'r> {
         }
     }
 
-    fn answer(&self, life: CarLife, question: Question) -> Option<&'r Choice> {
+    fn answer(&self, life: CarLife, q: Question) -> Option<&'r Choice> {
         self.recording
             .choices
-            .get(&self.counter.next(life, question))
-            .map(|(_, choice)| choice)
+            .get(&self.counter.next(life, q))
+            .map(|(_, c)| c)
     }
 }
 
-impl Inference for RecordedInference<'_> {
-    fn air_controls(
-        &mut self,
-        _index: usize,
-        car: &NetworkCar,
-        _controls: &CarControls,
-    ) -> Option<(AirControls, AirControlSource)> {
-        match self.answer(car.life, Question::AirControls) {
-            Some(Choice::AirControls(controls, source)) => Some((*controls, *source)),
-            _ => None,
+macro_rules! infer_wrappers {
+    ($($q:ident ($($mut_kw:tt)?) fn $m:ident ($($arg:ident : $ty:ty),*) -> $ret:ty { rec($life:expr, $fr:expr, $call:ident, $map:expr) | $pat:pat => $out:expr })*) => {
+        impl Inference for Recorder<'_> {$(
+            fn $m(&$($mut_kw)? self, $($arg: $ty),*) -> $ret {
+                let ans = self.inner.$call($($arg),*);
+                self.rec($life, $fr, Question::$q, ans, $map)
+            }
+        )*
+            fn dodge_handled(&self, life: CarLife, i: usize) -> bool {
+                let a = self.inner.dodge_handled(life, i);
+                self.save(life, Question::DodgeHandled, Some(i), a.then_some(Choice::DodgeHandled));
+                a
+            }
         }
-    }
-
-    fn flip_pitch(&mut self, query: &FitQuery, _airborne: bool, _pressing: bool) -> Option<f32> {
-        match self.answer(query.car.life, Question::FlipPitch) {
-            Some(Choice::FlipPitch(pitch)) => Some(*pitch),
-            _ => None,
+        impl Inference for RecordedInference<'_> {$(
+            fn $m(&$($mut_kw)? self, $($arg: $ty),*) -> $ret {
+                let ans = self.answer($life, Question::$q);
+                let _ = ($($arg,)*);
+                match ans { Some($pat) => Some($out), _ => None }
+            }
+        )*
+            fn dodge_handled(&self, life: CarLife, _: usize) -> bool {
+                matches!(self.answer(life, Question::DodgeHandled), Some(Choice::DodgeHandled))
+            }
         }
-    }
+    };
+}
 
-    fn dodge_start(&mut self, query: &FitQuery) -> Option<DodgePlan> {
-        match self.answer(query.car.life, Question::DodgeStart) {
-            Some(Choice::DodgeStart(plan)) => Some(*plan),
-            _ => None,
-        }
-    }
-
-    fn air_schedule(
-        &mut self,
-        query: &AirScheduleQuery,
-        _press: Option<PressInFlight>,
-    ) -> Option<(AirSchedule, i32)> {
-        match self.answer(query.car.life, Question::AirSchedule) {
-            Some(Choice::AirSchedule(schedule, shift)) => Some((schedule.clone(), *shift)),
-            _ => None,
-        }
-    }
-
-    fn ground_schedule(&mut self, query: &FitQuery, _dodge_pending: bool) -> Option<GroundChoice> {
-        match self.answer(query.car.life, Question::GroundSchedule) {
-            Some(Choice::GroundSchedule(choice)) => Some(choice.clone()),
-            _ => None,
-        }
-    }
-
-    fn ticks_override(&self, life: CarLife, _index: usize) -> Option<u64> {
-        match self.answer(life, Question::TicksOverride) {
-            Some(Choice::TicksOverride(ticks)) => Some(*ticks),
-            _ => None,
-        }
-    }
-
-    fn dodge_handled(&self, life: CarLife, _index: usize) -> bool {
-        matches!(
-            self.answer(life, Question::DodgeHandled),
-            Some(Choice::DodgeHandled)
-        )
-    }
-
-    fn control_shift(&self, life: CarLife) -> Option<i64> {
-        match self.answer(life, Question::ControlShift) {
-            Some(Choice::ControlShift(shift)) => Some(*shift),
-            _ => None,
-        }
-    }
+infer_wrappers! {
+    AirControls(mut) fn air_controls(i: usize, c: &NetworkCar, ctl: &CarControls) -> Option<(AirControls, AirControlSource)> { rec(c.life, Some(i), air_controls, |&(a, s)| Choice::AirControls(a, s)) | Choice::AirControls(a, s) => (*a, *s) }
+    FlipPitch(mut) fn flip_pitch(q: &FitQuery, air: bool, press: bool) -> Option<f32> { rec(q.car.life, Some(q.index), flip_pitch, |&p| Choice::FlipPitch(p)) | Choice::FlipPitch(p) => *p }
+    DodgeStart(mut) fn dodge_start(q: &FitQuery) -> Option<DodgePlan> { rec(q.car.life, Some(q.index), dodge_start, |&p| Choice::DodgeStart(p)) | Choice::DodgeStart(p) => *p }
+    AirSchedule(mut) fn air_schedule(q: &AirScheduleQuery, p: Option<PressInFlight>) -> Option<(AirSchedule, i32)> { rec(q.car.life, Some(q.index), air_schedule, |(s, sh)| Choice::AirSchedule(s.clone(), *sh)) | Choice::AirSchedule(s, sh) => (s.clone(), *sh) }
+    GroundSchedule(mut) fn ground_schedule(q: &FitQuery, dp: bool) -> Option<GroundChoice> { rec(q.car.life, Some(q.index), ground_schedule, |g| Choice::GroundSchedule(g.clone())) | Choice::GroundSchedule(g) => g.clone() }
+    TicksOverride() fn ticks_override(life: CarLife, i: usize) -> Option<u64> { rec(life, Some(i), ticks_override, |&t| Choice::TicksOverride(t)) | Choice::TicksOverride(t) => *t }
+    ControlShift() fn control_shift(life: CarLife) -> Option<i64> { rec(life, None, control_shift, |&s| Choice::ControlShift(s)) | Choice::ControlShift(s) => *s }
 }

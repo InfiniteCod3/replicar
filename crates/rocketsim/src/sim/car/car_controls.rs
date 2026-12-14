@@ -12,7 +12,6 @@ use crate::shared::round_ties_even;
 /// 24 ticks to end the charge. `boost` and `handbrake` stay active while held.
 /// `steer` doubles as ground yaw; in air use `yaw/pitch/roll` (-1..1).
 #[derive(Debug, Clone, Copy, PartialEq, PartialOrd)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct CarControls {
     pub throttle: f32,
     pub steer: f32,

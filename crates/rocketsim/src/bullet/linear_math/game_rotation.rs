@@ -22,7 +22,8 @@ const ANGULAR_MOTION_THRESHOLD: f32 = FRAC_PI_4;
 /// The columns must form a rotation matrix. This conversion keeps the scalar
 /// branch order used when a rigid body imports a transform.
 #[must_use]
-pub(crate) fn bullet_quat_from_basis_columns(fwd: Vec3A, right: Vec3A, up: Vec3A) -> Quat {
+#[inline]
+pub fn bullet_quat_from_basis_columns(fwd: Vec3A, right: Vec3A, up: Vec3A) -> Quat {
     let m00 = fwd.x;
     let m01 = right.x;
     let m02 = up.x;
@@ -80,7 +81,7 @@ pub(crate) fn bullet_quat_from_basis_columns(fwd: Vec3A, right: Vec3A, up: Vec3A
 /// It keeps its own branch and multiplication order.
 #[inline]
 #[must_use]
-pub(crate) fn quat_from_basis_columns(fwd: Vec3A, right: Vec3A, up: Vec3A) -> Quat {
+pub fn quat_from_basis_columns(fwd: Vec3A, right: Vec3A, up: Vec3A) -> Quat {
     let m00 = fwd.x;
     let m01 = right.x;
     let m02 = up.x;
@@ -122,7 +123,7 @@ pub(crate) fn quat_from_basis_columns(fwd: Vec3A, right: Vec3A, up: Vec3A) -> Qu
 /// `q` must have a finite, nonzero length.
 #[inline]
 #[must_use]
-pub(crate) fn basis_columns_from_quat(q: Quat) -> Mat3A {
+pub fn basis_columns_from_quat(q: Quat) -> Mat3A {
     let quat = Vec4::from(q);
     let xyz = Vec3A::from_vec4(quat);
     let scaled = xyz * (2.0 / quat_length_squared(quat));
@@ -146,7 +147,7 @@ pub(crate) fn basis_columns_from_quat(q: Quat) -> Mat3A {
 /// normalization guarantees `|len_sq - 1| < 1e-6`.
 #[inline(always)]
 #[must_use]
-pub(crate) fn basis_columns_from_unit_quat(q: Quat) -> Mat3A {
+pub fn basis_columns_from_unit_quat(q: Quat) -> Mat3A {
     let xyz = Vec3A::from_vec4(Vec4::from(q));
     let scaled = xyz * 2.0;
 
@@ -202,7 +203,7 @@ pub(crate) fn rot_mat_from_quat(q: Quat) -> Mat3A {
 #[allow(clippy::neg_cmp_op_on_partial_ord)]
 #[inline]
 #[must_use]
-pub(crate) fn normalize_quat(q: Quat, min_len_sq: f32) -> Quat {
+pub fn normalize_quat(q: Quat, min_len_sq: f32) -> Quat {
     let len_sq = quat_length_squared(q.into());
     if !(len_sq > min_len_sq) {
         return Quat::IDENTITY;
@@ -222,7 +223,7 @@ fn quat_length_squared(q: Vec4) -> f32 {
 /// `ang_vel_world` is in radians per second. `dt` is in seconds. Derive the
 /// source orientation from the current columns and update `basis`.
 #[inline]
-pub(crate) fn integrate_orientation_basis(basis: &mut Mat3A, ang_vel_world: Vec3A, dt: f32) {
+pub fn integrate_orientation_basis(basis: &mut Mat3A, ang_vel_world: Vec3A, dt: f32) {
     let source = quat_from_basis_columns(basis.x_axis, basis.y_axis, basis.z_axis);
     integrate_orientation_from_quat(basis, source, ang_vel_world, dt);
 }
@@ -231,7 +232,7 @@ pub(crate) fn integrate_orientation_basis(basis: &mut Mat3A, ang_vel_world: Vec3
 /// or atomic feature check. Callers on `x86_64` must execute with FMA enabled
 /// to avoid software `fma()` calls inside `reduced_sin_cosf`.
 #[inline(always)]
-pub(crate) fn integrate_orientation_inline_from_quat(
+pub fn integrate_orientation_inline_from_quat(
     basis: &mut Mat3A,
     source: Quat,
     ang_vel_world: Vec3A,
@@ -247,7 +248,7 @@ pub(crate) fn integrate_orientation_inline_from_quat(
 /// `x^2 = 0.25 * dt^2 * |w|^2 <= 0.01`, falling back to exact integration
 /// outside that range or when the quaternion norm drifts beyond `1e-3`.
 #[inline(always)]
-pub(crate) fn integrate_orientation_fast(
+pub fn integrate_orientation_fast(
     basis: &mut Mat3A,
     o: Quat,
     ang_vel_world: Vec3A,
@@ -299,7 +300,7 @@ fn integrate_orientation_fast_fallback(
 
 #[cfg(all(target_arch = "x86_64", not(target_feature = "fma")))]
 #[inline(always)]
-pub(crate) fn has_fma() -> bool {
+pub fn has_fma() -> bool {
     use std::sync::atomic::{AtomicU8, Ordering};
 
     static CACHED: AtomicU8 = AtomicU8::new(0);
@@ -326,7 +327,7 @@ fn init_has_fma(cached: &std::sync::atomic::AtomicU8) -> bool {
 /// from converting the current basis, not the quaternion saved by the last
 /// transform update. Those values can round differently.
 #[inline]
-pub(crate) fn integrate_orientation_from_quat(
+pub fn integrate_orientation_from_quat(
     basis: &mut Mat3A,
     source: Quat,
     ang_vel_world: Vec3A,

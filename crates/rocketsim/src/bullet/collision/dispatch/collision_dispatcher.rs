@@ -2,7 +2,7 @@ use glam::Affine3A;
 
 use super::{
     collision_obj_wrapper::RigidBodyWrapper,
-    compound_collision_alg, convex_concave_collision_alg, convex_plane_collision_alg,
+    compound_collision_alg, convex_plane_collision_alg,
     obb_obb_collision_alg::{self, CompoundPairBounds},
     sphere_concave_collision_alg,
     sphere_obb_collision_alg::{self, SphereCompoundBounds},
@@ -11,7 +11,6 @@ use crate::{
     bullet::{
         collision::{
             broadphase::{BroadphaseProxy, GridBroadphase},
-            dispatch::convex_convex_collision_alg,
             narrowphase::persistent_manifold::{
                 ContactAddedCallback, PersistentManifold, pair_key,
             },
@@ -97,35 +96,11 @@ impl<T: Copy> Cached<T> {
     }
 }
 
-enum MeshCollision<'a> {
-    Sphere {
-        convex_obj: &'a RigidBody,
-        sphere: &'a SphereShape,
-        concave_obj: &'a RigidBody,
-        tri_mesh: &'a BvhTriangleMeshShape,
-    },
-    Convex {
-        convex_obj: &'a RigidBody,
-        concave_obj: &'a RigidBody,
-        tri_mesh: &'a BvhTriangleMeshShape,
-    },
-}
-
-impl MeshCollision<'_> {
-    fn bodies(&self) -> (&RigidBody, &RigidBody) {
-        match self {
-            Self::Sphere {
-                convex_obj,
-                concave_obj,
-                ..
-            }
-            | Self::Convex {
-                convex_obj,
-                concave_obj,
-                ..
-            } => (*convex_obj, *concave_obj),
-        }
-    }
+struct SphereMeshCollision<'a> {
+    convex_obj: &'a RigidBody,
+    sphere: &'a SphereShape,
+    concave_obj: &'a RigidBody,
+    tri_mesh: &'a BvhTriangleMeshShape,
 }
 
 impl Default for CollisionDispatcher {
@@ -451,12 +426,9 @@ impl CollisionDispatcher {
             (Shape::StaticPlane(_), _) => (col_obj_b, col_obj_a),
             (Shape::Sphere(_), Shape::Compound(_)) => (col_obj_b, col_obj_a),
             (Shape::Sphere(_), Shape::TriangleMesh(_)) => (col_obj_a, col_obj_b),
-            (Shape::TriangleMesh(_), Shape::Sphere(_) | Shape::ConvexHull(_)) => {
+            (Shape::TriangleMesh(_), Shape::Sphere(_) | Shape::Compound(_)) => {
                 (col_obj_b, col_obj_a)
             }
-            (Shape::TriangleMesh(_), Shape::Compound(_)) => (col_obj_b, col_obj_a),
-            (Shape::ConvexHull(_), Shape::Compound(_)) => (col_obj_b, col_obj_a),
-            (Shape::ConvexHull(_), _) => (col_obj_a, col_obj_b),
             (Shape::Compound(_), Shape::Sphere(_)) => (col_obj_a, col_obj_b),
             _ => (col_obj_a, col_obj_b),
         }
@@ -465,13 +437,13 @@ impl CollisionDispatcher {
     fn mesh_collision<'a>(
         col_obj_a: &'a RigidBody,
         col_obj_b: &'a RigidBody,
-    ) -> Option<MeshCollision<'a>> {
+    ) -> Option<SphereMeshCollision<'a>> {
         match (
             col_obj_a.get_collision_shape(),
             col_obj_b.get_collision_shape(),
         ) {
             (CollisionShapes::Sphere(sphere), CollisionShapes::TriangleMesh(tri_mesh)) => {
-                Some(MeshCollision::Sphere {
+                Some(SphereMeshCollision {
                     convex_obj: col_obj_a,
                     sphere,
                     concave_obj: col_obj_b,
@@ -479,39 +451,15 @@ impl CollisionDispatcher {
                 })
             }
             (CollisionShapes::TriangleMesh(tri_mesh), CollisionShapes::Sphere(sphere)) => {
-                Some(MeshCollision::Sphere {
+                Some(SphereMeshCollision {
                     convex_obj: col_obj_b,
                     sphere,
                     concave_obj: col_obj_a,
                     tri_mesh,
                 })
             }
-            (CollisionShapes::ConvexHull(_), CollisionShapes::TriangleMesh(tri_mesh)) => {
-                Some(MeshCollision::Convex {
-                    convex_obj: col_obj_a,
-                    concave_obj: col_obj_b,
-                    tri_mesh,
-                })
-            }
-            (CollisionShapes::TriangleMesh(tri_mesh), CollisionShapes::ConvexHull(_)) => {
-                Some(MeshCollision::Convex {
-                    convex_obj: col_obj_b,
-                    concave_obj: col_obj_a,
-                    tri_mesh,
-                })
-            }
             _ => None,
         }
-    }
-
-    // Miss leaves None; hit writes Some.
-    pub fn process_collision<'a, T: ContactAddedCallback>(
-        col_obj_a: &'a RigidBody,
-        col_obj_b: &'a RigidBody,
-        contact_added_callback: &'a mut T,
-        out: &mut Option<PersistentManifold>,
-    ) {
-        Self::process_collision_inner(col_obj_a, col_obj_b, || None, contact_added_callback, out);
     }
 
     fn process_collision_inner<T: ContactAddedCallback>(
@@ -523,12 +471,14 @@ impl CollisionDispatcher {
     ) {
         debug_assert!(out.is_none());
 
-        if let Some(mesh_collision) = Self::mesh_collision(col_obj_a, col_obj_b) {
-            let (convex_obj, concave_obj) = mesh_collision.bodies();
-            let mut manifold = PersistentManifold::new(convex_obj, concave_obj);
+        if let Some(mc) = Self::mesh_collision(col_obj_a, col_obj_b) {
+            let mut manifold = PersistentManifold::new(mc.convex_obj, mc.concave_obj);
 
-            if Self::process_mesh_collision_into(
-                mesh_collision,
+            if sphere_concave_collision_alg::process_collision_into(
+                mc.convex_obj,
+                mc.sphere,
+                mc.concave_obj,
+                mc.tri_mesh,
                 &mut manifold,
                 &mut *contact_added_callback,
             ) {
@@ -540,7 +490,7 @@ impl CollisionDispatcher {
 
         match col_obj_a.get_collision_shape() {
             CollisionShapes::StaticPlane(plane) => match col_obj_b.get_collision_shape() {
-                CollisionShapes::Sphere(_) | CollisionShapes::ConvexHull(_) => {
+                CollisionShapes::Sphere(_) => {
                     convex_plane_collision_alg::process_collision(
                         &RigidBodyWrapper {
                             obj: col_obj_b,
@@ -586,16 +536,6 @@ impl CollisionDispatcher {
                         compound: bounds.b,
                         child_world_trans: bounds.child_world_trans,
                     }),
-                    contact_added_callback,
-                    out,
-                ),
-                CollisionShapes::ConvexHull(_) => convex_convex_collision_alg::process_collision(
-                    &RigidBodyWrapper {
-                        obj: col_obj_a,
-                        world_trans: *col_obj_a.get_world_trans(),
-                        child_shape_override: None,
-                    },
-                    col_obj_b,
                     contact_added_callback,
                     out,
                 ),
@@ -646,82 +586,9 @@ impl CollisionDispatcher {
                     contact_added_callback,
                     out,
                 ),
-                CollisionShapes::ConvexHull(_) => compound_collision_alg::process_collision(
-                    col_obj_a,
-                    compound_a,
-                    col_obj_b,
-                    contact_added_callback,
-                    out,
-                ),
                 CollisionShapes::Triangle(_) => unreachable!(),
             },
-            CollisionShapes::ConvexHull(_) => match col_obj_b.get_collision_shape() {
-                CollisionShapes::StaticPlane(plane) => {
-                    convex_plane_collision_alg::process_collision(
-                        &RigidBodyWrapper {
-                            obj: col_obj_a,
-                            world_trans: *col_obj_a.get_world_trans(),
-                            child_shape_override: None,
-                        },
-                        col_obj_b,
-                        plane,
-                        contact_added_callback,
-                        out,
-                    );
-                }
-                CollisionShapes::Compound(compound) => compound_collision_alg::process_collision(
-                    col_obj_b,
-                    compound,
-                    col_obj_a,
-                    contact_added_callback,
-                    out,
-                ),
-                CollisionShapes::Sphere(_) => convex_convex_collision_alg::process_collision(
-                    &RigidBodyWrapper {
-                        obj: col_obj_a,
-                        world_trans: *col_obj_a.get_world_trans(),
-                        child_shape_override: None,
-                    },
-                    col_obj_b,
-                    contact_added_callback,
-                    out,
-                ),
-                _ => unreachable!(),
-            },
             CollisionShapes::Triangle(_) => unreachable!(),
-        }
-    }
-
-    fn process_mesh_collision_into<T: ContactAddedCallback>(
-        mesh_collision: MeshCollision<'_>,
-        manifold: &mut PersistentManifold,
-        contact_added_callback: &mut T,
-    ) -> bool {
-        match mesh_collision {
-            MeshCollision::Sphere {
-                convex_obj,
-                sphere,
-                concave_obj,
-                tri_mesh,
-            } => sphere_concave_collision_alg::process_collision_into(
-                convex_obj,
-                sphere,
-                concave_obj,
-                tri_mesh,
-                manifold,
-                contact_added_callback,
-            ),
-            MeshCollision::Convex {
-                convex_obj,
-                concave_obj,
-                tri_mesh,
-            } => convex_concave_collision_alg::process_collision_into(
-                convex_obj,
-                concave_obj,
-                tri_mesh,
-                manifold,
-                contact_added_callback,
-            ),
         }
     }
 
@@ -807,19 +674,21 @@ impl CollisionDispatcher {
             return;
         }
 
-        if let Some(mesh_collision) = Self::mesh_collision(rb0, rb1) {
-            let (convex_obj, concave_obj) = mesh_collision.bodies();
+        if let Some(mc) = Self::mesh_collision(rb0, rb1) {
             let persistent_idx = if let Some(cached_idx) = cached_idx {
                 cached_idx
             } else {
                 self.insert_persistent_manifold(
                     pair_key(rb0_idx, rb1_idx),
-                    PersistentManifold::new(convex_obj, concave_obj),
+                    PersistentManifold::new(mc.convex_obj, mc.concave_obj),
                 )
             };
 
-            Self::process_mesh_collision_into(
-                mesh_collision,
+            sphere_concave_collision_alg::process_collision_into(
+                mc.convex_obj,
+                mc.sphere,
+                mc.concave_obj,
+                mc.tri_mesh,
                 &mut self.persistent_manifolds[persistent_idx],
                 contact_added_callback,
             );
@@ -839,9 +708,7 @@ impl CollisionDispatcher {
             Some((compound_obj, compound_shape, other_obj))
                 if matches!(
                     other_obj.get_collision_shape(),
-                    CollisionShapes::StaticPlane(_)
-                        | CollisionShapes::TriangleMesh(_)
-                        | CollisionShapes::ConvexHull(_)
+                    CollisionShapes::StaticPlane(_) | CollisionShapes::TriangleMesh(_)
                 ) =>
             {
                 let (new_child_world_trans, cached_child_world_aabb) = if USE_CACHED_BOUNDS {

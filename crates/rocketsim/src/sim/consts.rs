@@ -98,25 +98,12 @@ pub mod arena {
         restitution: 0.3,
     };
 
-    /// Arena outer bounds (uu) including floor height (Dropshot `z=1.5`).
+    /// Soccar arena bounds (uu).
     #[must_use]
-    pub const fn get_aabb(game_mode: GameMode) -> Aabb {
-        let (max_x, max_y, max_z) = match game_mode {
-            GameMode::Hoops => (8900.0 / 3.0, 3581.0, 1820.0),
-            GameMode::Dropshot => (5075.0, 4592.0, 2024.0),
-
-            // Soccar arena
-            _ => (4096.0, 5120.0, 2048.0),
-        };
-
-        let floor_height = match game_mode {
-            GameMode::Dropshot => 1.5,
-            _ => 0.0,
-        };
-
+    pub const fn get_aabb(_game_mode: GameMode) -> Aabb {
         Aabb::new(
-            Vec3A::new(-max_x, -max_y, floor_height),
-            Vec3A::new(max_x, max_y, max_z),
+            Vec3A::new(-4096.0, -5120.0, 0.0),
+            Vec3A::new(4096.0, 5120.0, 2048.0),
         )
     }
 
@@ -418,10 +405,10 @@ pub mod car {
         pub const REST_Z: f32 = 17.0;
         pub const RESPAWN_Z: f32 = 36.0;
 
-        /// Kickoff spots per mode (Blue side; Orange is mirrored 180°).
+        /// Kickoff spots (Blue side; Orange is mirrored 180°).
         /// Extra cars overflow to [`get_respawn_locations`] with a +250 uu Y shift.
         #[must_use]
-        pub const fn get_kickoff_spawn_locations(game_mode: GameMode) -> &'static [CarSpawnPos] {
+        pub const fn get_kickoff_spawn_locations(_game_mode: GameMode) -> &'static [CarSpawnPos] {
             pub const LOCATIONS_SOCCAR: [CarSpawnPos; 5] = [
                 CarSpawnPos::new(-2048., -2560., FRAC_PI_4 * 1.),
                 CarSpawnPos::new(2048., -2560., FRAC_PI_4 * 3.),
@@ -429,33 +416,7 @@ pub mod car {
                 CarSpawnPos::new(256., -3840., FRAC_PI_4 * 2.),
                 CarSpawnPos::new(0., -4608., FRAC_PI_4 * 2.),
             ];
-            pub const LOCATIONS_HOOPS: [CarSpawnPos; 5] = [
-                CarSpawnPos::new(-1536., -3072., FRAC_PI_4 * 2.),
-                CarSpawnPos::new(1536., -3072., FRAC_PI_4 * 2.),
-                CarSpawnPos::new(-256., -2816., FRAC_PI_4 * 2.),
-                CarSpawnPos::new(256., -2816., FRAC_PI_4 * 2.),
-                CarSpawnPos::new(0., -3200., FRAC_PI_4 * 2.),
-            ];
-            pub const LOCATIONS_DROPSHOT: [CarSpawnPos; 5] = [
-                CarSpawnPos::new(-1867., -2380., FRAC_PI_4 * 1.),
-                CarSpawnPos::new(1867., -2380., FRAC_PI_4 * 3.),
-                CarSpawnPos::new(-256., -3576., FRAC_PI_4 * 2.),
-                CarSpawnPos::new(256., -3576., FRAC_PI_4 * 2.),
-                CarSpawnPos::new(0., -4088., FRAC_PI_4 * 2.),
-            ];
-            pub const LOCATIONS_HEATSEEKER: [CarSpawnPos; 4] = [
-                CarSpawnPos::new(-1000., -4620., FRAC_PI_2),
-                CarSpawnPos::new(1000., -4620., FRAC_PI_2),
-                CarSpawnPos::new(-2000., -4620., FRAC_PI_2),
-                CarSpawnPos::new(2000., -4620., FRAC_PI_2),
-            ];
-
-            match game_mode {
-                GameMode::Hoops => &LOCATIONS_HOOPS,
-                GameMode::Dropshot => &LOCATIONS_DROPSHOT,
-                GameMode::Heatseeker => &LOCATIONS_HEATSEEKER,
-                _ => &LOCATIONS_SOCCAR,
-            }
+            &LOCATIONS_SOCCAR
         }
 
         pub const RESPAWN_TIME: f32 = 3.0;
@@ -464,33 +425,16 @@ pub mod car {
         pub(crate) const BODY_RESPAWN_HEIGHTS_UU: [f32; 7] =
             [36.02, 36.01, 38.84, 36.0, 37.53, 35.05, 36.0];
 
-        /// Demo-respawn spots per mode (Blue side; Orange is mirrored 180°).
+        /// Demo-respawn spots (Blue side; Orange is mirrored 180°).
         #[must_use]
-        pub const fn get_respawn_locations(game_mode: GameMode) -> &'static [CarSpawnPos] {
+        pub const fn get_respawn_locations(_game_mode: GameMode) -> &'static [CarSpawnPos] {
             const LOCATIONS_SOCCAR: [CarSpawnPos; 4] = [
                 CarSpawnPos::new(-2304., -4608., FRAC_PI_2),
                 CarSpawnPos::new(-2688., -4608., FRAC_PI_2),
                 CarSpawnPos::new(2304., -4608., FRAC_PI_2),
                 CarSpawnPos::new(2688., -4608., FRAC_PI_2),
             ];
-            const LOCATIONS_HOOPS: [CarSpawnPos; 4] = [
-                CarSpawnPos::new(-1920., -3072., FRAC_PI_2),
-                CarSpawnPos::new(-1152., -3072., FRAC_PI_2),
-                CarSpawnPos::new(1920., -3072., FRAC_PI_2),
-                CarSpawnPos::new(1152., -3072., FRAC_PI_2),
-            ];
-            const LOCATIONS_DROPSHOT: [CarSpawnPos; 4] = [
-                CarSpawnPos::new(-2176., -3410., FRAC_PI_2),
-                CarSpawnPos::new(-1152., -3100., FRAC_PI_2),
-                CarSpawnPos::new(2176., -3410., FRAC_PI_2),
-                CarSpawnPos::new(1152., -3100., FRAC_PI_2),
-            ];
-
-            match game_mode {
-                GameMode::Hoops => &LOCATIONS_HOOPS,
-                GameMode::Dropshot => &LOCATIONS_DROPSHOT,
-                _ => &LOCATIONS_SOCCAR,
-            }
+            &LOCATIONS_SOCCAR
         }
     }
 }
@@ -498,20 +442,12 @@ pub mod car {
 /// Ball/puck radius, mass, drag, bounce, and kickoff-launch tuning.
 pub mod ball {
     use super::PhysicsCoefs;
-    use crate::{GameMode, consts::snowday};
+    use crate::GameMode;
 
-    /// Ball radius in uu per mode (Snowday returns the puck radius).
+    /// Ball radius in uu (Soccar sphere).
     #[must_use]
-    pub const fn get_radius(game_mode: GameMode) -> f32 {
-        pub const RADIUS_SOCCAR: f32 = 91.24999;
-        pub const RADIUS_HOOPS: f32 = 96.3831;
-        pub const RADIUS_DROPSHOT: f32 = 100.2565;
-        match game_mode {
-            GameMode::Hoops => RADIUS_HOOPS,
-            GameMode::Dropshot => RADIUS_DROPSHOT,
-            GameMode::Snowday => snowday::PUCK_RADIUS,
-            _ => RADIUS_SOCCAR,
-        }
+    pub const fn get_radius(_game_mode: GameMode) -> f32 {
+        91.24999
     }
 
     /// Ref: <https://www.reddit.com/r/RocketLeague/comments/bmje9l/comment/emxkwrl/?context=3>
@@ -527,10 +463,6 @@ pub mod ball {
         restitution: 0.6,
     };
 
-    /// Z impulse applied to hoops ball on kickoff
-    pub const HOOPS_LAUNCH_Z_VEL: f32 = 1000.0;
-    pub const HOOPS_LAUNCH_DELAY: f32 = 0.265;
-
     pub const MAX_SPEED: f32 = 6000.0;
 
     pub mod car_hit_impulse {
@@ -538,12 +470,10 @@ pub mod ball {
         pub const MAX_DELTA_VEL_UU: f32 = 4600.0;
 
         pub const Z_SCALE_NORMAL: f32 = 0.35;
-        pub const Z_SCALE_HOOPS_GROUND: f32 = Z_SCALE_NORMAL * 1.55;
-        pub const Z_SCALE_HOOPS_NORMAL_Z_THRESH: f32 = 0.1;
     }
 }
 
-/// Goal dimensions/scoring thresholds (uu) for Soccar and Hoops.
+/// Soccar goal dimensions/scoring thresholds (uu).
 pub mod goal {
     use glam::Vec3A;
 
@@ -553,8 +483,6 @@ pub mod goal {
     pub const SOCCAR_GOAL_HEIGHT: f32 = 642.775; // https://wiki.rlbot.org/v4/botmaking/useful-game-values/
     pub const SOCCAR_GOAL_HALF_WIDTH: f32 = 892.755; // https://wiki.rlbot.org/v4/botmaking/useful-game-values/
     pub const SOCCAR_GOAL_DEPTH: f32 = 880.0; // https://wiki.rlbot.org/v4/botmaking/useful-game-values/
-
-    pub const HOOPS_GOAL_SCORE_THRESHOLD_Z: f32 = 270.0;
 
     /// Soccar goal volume for `goal_team` (uu, includes depth behind the line).
     #[must_use]
@@ -720,104 +648,10 @@ pub mod curves {
     ]);
 }
 
-/// Heatseeker seek speeds, turn blends, wall-bounce rules, kickoff state.
-pub mod heatseeker {
-    use std::f32::consts::PI;
-
-    use glam::Vec3A;
-
-    /// Initial target speed from kickoff (goes to 2985 after the first touch)
-    pub const INITIAL_TARGET_SPEED: f32 = 2900.0;
-    /// Increase of target speed each touch
-    pub const TARGET_SPEED_INCREMENT: f32 = 85.0;
-    /// Minimum time between touches to speed up
-    pub const MIN_SPEEDUP_INTERVAL: f32 = 1.0;
-    /// Y of target point in goal
-    pub const TARGET_Y: f32 = 5120.0;
-    /// Height of target point in goal
-    pub const TARGET_Z: f32 = 320.0;
-    /// Interpolation of horizontal (X+Y) turning
-    pub const HORIZONTAL_BLEND: f32 = 1.45;
-    /// Interpolation of vertical (Z) turning
-    pub const VERTICAL_BLEND: f32 = 0.78;
-    /// Interpolation of acceleration towards target speed
-    pub const SPEED_BLEND: f32 = 0.3;
-    /// Maximum pitch angle of turning
-    pub const MAX_TURN_PITCH: f32 = 7000.0 * PI / (1 << 15) as f32;
-    /// Maximum speed the ball can seek at (different from `ball::MAX_SPEED`).
-    pub const MAX_SPEED: f32 = 4600.0;
-    /// Threshold of wall collision Y backwall distance to change goal targets
-    pub const WALL_BOUNCE_CHANGE_Y_THRESH: f32 = 300.0;
-    /// Threshold of Y normal to trigger bounce-back
-    pub const WALL_BOUNCE_CHANGE_Y_NORMAL: f32 = 0.5;
-    /// Scale of the extra wall bounce impulse
-    pub const WALL_BOUNCE_FORCE_SCALE: f32 = 1.0 / 3.0;
-    /// Fraction of upward bounce impulse that goes straight up
-    pub const WALL_BOUNCE_UP_FRAC: f32 = 0.3;
-    pub const BALL_START_POS: Vec3A = Vec3A::new(-1000., -2220., 92.75);
-    pub const BALL_START_VEL: Vec3A = Vec3A::new(0., -65., 650.);
-}
-
-/// Snowday puck shape, mass, stick force, and bounce coefficients.
-pub mod snowday {
-    use super::PhysicsCoefs;
-
-    /// Real puck radius varies a bit from point to point, but it shouldn't matter
-    pub const PUCK_RADIUS: f32 = 114.25;
-    pub const PUCK_HEIGHT: f32 = 62.5;
-    /// Number of points on each circle of the cylinder
-    pub const PUCK_CIRCLE_POINT_AMOUNT: u8 = 20;
-    pub const PUCK_MASS_BT: f32 = 50.0;
-    pub const PUCK_GROUND_STICK_FORCE: f32 = 70.0;
-    pub const PUCK_COEFS: PhysicsCoefs = PhysicsCoefs {
-        friction: 0.1,
-        restitution: 0.3,
-    };
-}
-
-/// Dropshot launch, charge thresholds, damage timing, and tile geometry.
-pub mod dropshot {
-    use super::{BT_TO_UU, Vec3A};
-
-    pub const BALL_LAUNCH_Z_VEL: f32 = 985.0;
-    pub const BALL_LAUNCH_DELAY: f32 = 0.26;
-    /// Minimum downward speed to damage tiles
-    pub const MIN_DOWNWARD_SPEED_TO_DAMAGE: f32 = 250.0;
-    /// Minimum car->ball delta speed required to accumulate absorbed force
-    pub const MIN_CHARGE_HIT_SPEED: f32 = 500.0;
-    /// Minimum absorbed force to charge/"break open" the ball
-    pub const MIN_ABSORBED_FORCE_FOR_CHARGE: f32 = 2500.0;
-    /// Minimum absorbed force to super-charge the ball
-    pub const MIN_ABSORBED_FORCE_FOR_SUPERCHARGE: f32 = 11000.0;
-    /// Minimum time between damaging tiles
-    pub const MIN_DAMAGE_INTERVAL: f32 = 0.1;
-    pub const TILE_WIDTH_X: f32 = TILE_HEXAGON_VERTS_BT[1].to_array()[0] * 2.0 * BT_TO_UU;
-    pub const ROW_OFFSET_Y: f32 = (TILE_HEXAGON_VERTS_BT[3].to_array()[1]
-        + TILE_HEXAGON_VERTS_BT[4].to_array()[1])
-        * BT_TO_UU;
-    pub const TILE_OFFSET_Y: f32 = 2.54736 * BT_TO_UU;
-    pub const NUM_TILES_PER_TEAM: usize = 70;
-    pub const TEAM_AMOUNT: i32 = 2;
-    /// Number descends each row
-    pub const TILES_IN_FIRST_ROW: u8 = 13;
-    pub const TILES_IN_LAST_ROW: u8 = 7;
-    pub const NUM_TILE_ROWS: u8 = TILES_IN_FIRST_ROW - TILES_IN_LAST_ROW + 1;
-    pub const TILE_HEXAGON_AABB_MAX: Vec3A = Vec3A::new(7.6643, 8.85, 0.);
-    pub const TILE_HEXAGON_VERTS_BT: [Vec3A; 6] = [
-        Vec3A::new(0.0, -8.85, 0.),
-        Vec3A::new(7.6643, -4.425, 0.),
-        Vec3A::new(7.6643, 4.425, 0.),
-        Vec3A::new(0.0, 8.85, 0.),
-        Vec3A::new(-7.6643, 4.425, 0.),
-        Vec3A::new(-7.6643, -4.425, 0.),
-    ];
-}
-
-/// Boost-pad hitbox sizes, cooldowns/amounts, and per-mode layouts (uu).
+/// Boost-pad hitbox sizes, cooldowns/amounts, and Soccar layout (uu).
 pub mod boost_pads {
     use super::{GameMode, UU_TO_BT, Vec3A};
 
-    // TODO: Do something about repetitive small/big pairs
     /// Pad trigger cylinder height (uu).
     pub const CYL_HEIGHT: f32 = 95.0;
     pub const CYL_RAD_BIG: f32 = 208.0;
@@ -846,11 +680,9 @@ pub mod boost_pads {
     pub const BOOST_AMOUNT_BIG: f32 = 100.0;
     pub const BOOST_AMOUNT_SMALL: f32 = 12.0;
 
-    /// Pad positions (uu) for a mode/size class. Soccar layouts cover
-    /// Heatseeker/Snowday/Dropshot fallbacks; Hoops has its own 14+6.
-    /// Order is arena order (do not rely on big/small grouping).
+    /// Soccar pad positions (uu) in arena order.
     #[must_use]
-    pub const fn get_locations(game_mode: GameMode, is_big: bool) -> &'static [Vec3A] {
+    pub const fn get_locations(_game_mode: GameMode, is_big: bool) -> &'static [Vec3A] {
         const LOCS_SMALL_SOCCAR: [Vec3A; 28] = [
             Vec3A::new(0., -4240., 70.),
             Vec3A::new(-1792., -4184., 70.),
@@ -890,46 +722,10 @@ pub mod boost_pads {
             Vec3A::new(3072., -4096., 73.),
         ];
 
-        const LOCS_SMALL_HOOPS: [Vec3A; 14] = [
-            Vec3A::new(1536., -1024., 64.),
-            Vec3A::new(-1280., -2304., 64.),
-            Vec3A::new(0., -2816., 64.),
-            Vec3A::new(-1536., -1024., 64.),
-            Vec3A::new(1280., -2304., 64.),
-            Vec3A::new(-512., 512., 64.),
-            Vec3A::new(-1536., 1024., 64.),
-            Vec3A::new(1536., 1024., 64.),
-            Vec3A::new(1280., 2304., 64.),
-            Vec3A::new(0., 2816., 64.),
-            Vec3A::new(512., 512., 64.),
-            Vec3A::new(512., -512., 64.),
-            Vec3A::new(-512., -512., 64.),
-            Vec3A::new(-1280., 2304., 64.),
-        ];
-        const LOCS_BIG_HOOPS: [Vec3A; 6] = [
-            Vec3A::new(-2176., 2944., 72.),
-            Vec3A::new(2176., -2944., 72.),
-            Vec3A::new(-2176., -2944., 72.),
-            Vec3A::new(-2432., 0., 72.),
-            Vec3A::new(2432., 0., 72.),
-            Vec3A::new(2175.99, 2944., 72.),
-        ];
-
-        match game_mode {
-            GameMode::Hoops => {
-                if is_big {
-                    &LOCS_BIG_HOOPS
-                } else {
-                    &LOCS_SMALL_HOOPS
-                }
-            }
-            _ => {
-                if is_big {
-                    &LOCS_BIG_SOCCAR
-                } else {
-                    &LOCS_SMALL_SOCCAR
-                }
-            }
+        if is_big {
+            &LOCS_BIG_SOCCAR
+        } else {
+            &LOCS_SMALL_SOCCAR
         }
     }
 }

@@ -32,11 +32,7 @@ impl Team {
     /// The team of a replay team number: 0 blue, 1 orange, anything else `None`.
     #[must_use]
     pub fn from_number(number: u8) -> Option<Self> {
-        match number {
-            0 => Some(Self::Blue),
-            1 => Some(Self::Orange),
-            _ => None,
-        }
+        [Self::Blue, Self::Orange].get(usize::from(number)).copied()
     }
 
     /// 0 for blue, 1 for orange.
