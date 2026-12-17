@@ -13,7 +13,8 @@ use rocketsim::{
 
 use crate::air;
 use crate::fast_air::{
-    BallClearance, FreeAirCar, ball_can_touch_any_surface, in_free_air_oriented, quantize_axis_byte,
+    BallClearance, FreeAirCar, ball_can_touch_any_surface, in_free_air_oriented,
+    quantize_axis_byte, quantize_axis_input,
 };
 use crate::fast_mesh::{FastMeshCar, SoccarStaticWorld, soccar_static_world};
 use crate::fast_pads::{FastBoostPads, SOCCAR_NUM_PADS};
@@ -38,17 +39,18 @@ pub(crate) const DISC_REACH: usize = 6;
 pub(crate) const DISC_MOVES: usize = 2;
 pub(crate) const BOOST_PER_TICK: f32 = 100.0 / 3.0 / 120.0;
 /// Multi-interval window bounds for continuous trajectory LM.
-const CONT_MAX_UPDATES: usize = 6;
+const CONT_MAX_UPDATES: usize = UPDATE_WEIGHTS.len();
 const CONT_MAX_TICKS: usize = 64;
-const CONT_COMPACT_UPDATES: usize = 4;
 const CONT_COMPACT_TICKS: usize = 42;
-/// Compact horizon bounds for the Pass-0 pure-Rust fast-stepper median (`p50`) polish tier.
+/// Shorter horizon for small corrections on the fast physics path.
 const FAST_POLISH_UPDATES: usize = 3;
 const FAST_POLISH_TICKS: usize = 34;
 /// Minimum distance (UU) to any other active car for single-car trajectory refinement.
 pub(crate) const FAR_CAR: f32 = 200.0;
 /// Ball proximity radius (UU) below which ball non-regression is strictly verified.
 pub(crate) const BALL_GUARD_DIST: f32 = 260.0;
+/// Exclude other players’ touches near the fitted car from isolated solves.
+const OTHER_TOUCH_DIST: f32 = 600.0;
 /// Squared car-pad distance threshold (UU^2) with safety margin.
 pub(crate) const PAD_SKIP_DIST_SQ: f32 = 360.0 * 360.0;
 /// Flip-reset exclusion margin (ticks) around any interval so flip-reset rows stay untouched.
@@ -69,10 +71,6 @@ const FAST_SKIP_POS_UU: f32 = 0.045;
 const FAST_SKIP_VEL_TAIL_UUS: f32 = 0.90;
 const FAST_SKIP_ROT_RAD: f32 = 0.09 * std::f32::consts::PI / 180.0;
 const FAST_SKIP_ANG_RADS: f32 = 0.035;
-/// Lowered `SteerRamp` / `ThrottleRamp` thresholds for pure-Rust fast windows (`!need_pads`).
-const FAST_RAMP_POS_UU: f32 = 0.18;
-const FAST_RAMP_ROT_RAD: f32 = 0.30 * std::f32::consts::PI / 180.0;
-/// Separating compact (`dim <= 4`, 2 iters) vs high-error (`dim <= 8`, 3 iters) windows.
 pub(crate) const HIGH_ERR_POS: f32 = 0.45;
 pub(crate) const HIGH_ERR_ROT_RAD: f32 = 0.65 * std::f32::consts::PI / 180.0;
 pub(crate) const THREE_ITER_POS: f32 = 0.75;
@@ -85,17 +83,21 @@ pub(crate) const HUBER_KNEE: f32 = 24.0;
 /// Finite-difference step.
 pub(crate) const FD_STEP: f32 = 0.08;
 /// Maximum optimization parameters per window.
-pub(crate) const MAX_DIM: usize = 8;
-/// Per-update lookahead weights across `k = 1..=CONT_MAX_UPDATES`.
-pub(crate) const UPDATE_WEIGHTS: [f32; CONT_MAX_UPDATES] = [1.0, 0.90, 0.80, 0.70, 0.60, 0.50];
+// A mixed interval can use two ground and three air axes. Ramps are
+// exclusive to ground intervals and air throttle to airborne intervals.
+pub(crate) const MAX_DIM: usize = 5;
+/// Keep the first update most influential, then taper over the next five.
+pub(crate) const UPDATE_WEIGHTS: [f32; 6] = [1.0, 0.90, 0.80, 0.70, 0.60, 0.50];
 /// Minimum improvement required to accept a continuous LM edit.
 pub(crate) const MIN_LOSS_GAIN: f32 = 0.05;
 pub(crate) const MIN_ERR_GAIN: f32 = 0.02;
 pub(crate) const MIN_REL_GAIN: f32 = 0.02;
-/// Lowered acceptance gates for the Pass-0 pure-Rust fast-stepper median (`p50`) polish band.
-const FAST_MIN_LOSS_GAIN: f32 = 0.008;
-const FAST_MIN_ERR_GAIN: f32 = 0.004;
-const FAST_MIN_REL_GAIN: f32 = 0.03;
+// Small, isolated control changes can remove persistent drift even when
+// the first packet is already close. Contact fits retain stricter limits.
+const LM_MIN_LOSS_GAIN: f32 = 0.001;
+const LM_MIN_ERR_GAIN: f32 = 0.001;
+const LM_MIN_REL_GAIN: f32 = 0.005;
+const LM_FD_STEP: f32 = 0.024;
 /// Stage 1 discrete probe-screening threshold fraction relative to `best_gain.max(min_gain)`.
 const STAGE1_PROBE_GAIN_FRAC: f32 = 0.65;
 /// Strict boost tolerance for both continuous LM and Stage 1 discrete boost moves.
@@ -376,7 +378,9 @@ pub(crate) fn state_error(state: &CarState, target: &Car, boost_weight: f32) -> 
     } else {
         0.0
     };
-    let total = pos + 0.1 * vel + 30.0 * rot + 3.0 * ang + boost;
+    // Convert radians to roughly the displacement at the nose of a car.
+    // Even a small heading error affects later acceleration and touches.
+    let total = pos + 0.1 * vel + 85.0 * rot + 3.0 * ang + boost;
     if total.is_finite() {
         total
     } else {
@@ -392,9 +396,10 @@ pub(crate) fn residual_12(
     ta: Vec3A,
 ) -> Option<[f32; 12]> {
     let dp = (s.phys.pos - tp) * 2.0;
-    let dv = (s.phys.vel - tv) * 0.2;
-    let dr = air::rotation_vector(s.phys.rot_mat, tr) * (1.0 / 0.008_726_646);
-    let dw = (clamped_omega(s.phys.ang_vel) - ta) * 20.0;
+    let dv = (s.phys.vel - tv) * 0.30;
+    // Favor the orientation reached at each packet over instantaneous spin.
+    let dr = air::rotation_vector(s.phys.rot_mat, tr) * (1.0 / 0.008_726_646) * 1.5;
+    let dw = (clamped_omega(s.phys.ang_vel) - ta) * 10.0;
     let r = [
         dp.x, dp.y, dp.z, dv.x, dv.y, dv.z, dr.x, dr.y, dr.z, dw.x, dw.y, dw.z,
     ];
@@ -447,12 +452,16 @@ fn interval_eligible(frames: &[Frame], p: usize, a: usize, b: usize) -> bool {
         let near = fr.state.cars.iter().enumerate().any(|(o, oc)| {
             o != p && oc.is_some_and(|c| (Vec3A::from(c.body.position) - pos).length() < FAR_CAR)
         });
-        let other = fr
+        // A touch across the field should not interrupt a car's continuous
+        // trajectory. Nearby interactions still belong to the scene solver.
+        let other_touch = fr
             .game
             .ball_contacts
             .iter()
-            .any(|c| c.player.is_some_and(|pl| usize::from(pl) != p));
-        if prev_pos.is_some_and(|prev| (pos - prev).length() > lim) || near || other {
+            .any(|c| c.player.is_some_and(|pl| usize::from(pl) != p))
+            && pos.distance_squared(Vec3A::from(fr.state.ball.body.position))
+                < OTHER_TOUCH_DIST * OTHER_TOUCH_DIST;
+        if prev_pos.is_some_and(|prev| (pos - prev).length() > lim) || near || other_touch {
             return false;
         }
         prev_pos = Some(pos);
@@ -1341,14 +1350,6 @@ fn ball_clearance_for_mesh(
     }
 }
 
-fn copy_prefix_slice<T: Copy>(dst: &mut Vec<T>, src: &[T], len: usize) -> bool {
-    let ok = src.len() >= len;
-    if ok {
-        dst.extend_from_slice(&src[..len]);
-    }
-    ok
-}
-
 struct FastRollSnaps {
     air: Vec<FreeAirCar>,
     plane: Vec<FastPlaneCar>,
@@ -1384,19 +1385,6 @@ impl FastRollSnaps {
     #[inline]
     fn snap_len(&self) -> usize {
         self.air.len().max(self.plane.len()).max(self.mesh.len())
-    }
-    fn copy_prefix_from(&mut self, src: &Self, len: usize) {
-        self.clear();
-        if len == 0
-            || !(copy_prefix_slice(&mut self.air, &src.air, len)
-                || copy_prefix_slice(&mut self.plane, &src.plane, len)
-                || copy_prefix_slice(&mut self.mesh, &src.mesh, len))
-        {
-            return;
-        }
-        copy_prefix_slice(&mut self.pads, &src.pads, len);
-        self.pads_checked = src.pads_checked && (src.pads.is_empty() || self.pads.len() == len);
-        self.ball_clear_exact = src.ball_clear_exact;
     }
 }
 
@@ -2045,13 +2033,12 @@ impl TrajArena {
         need_ball: bool,
         car: &mut Vec<CarState>,
         mut ball: Option<&mut Vec<BallState>>,
-        snaps: &mut FastRollSnaps,
+        mut snaps: Option<&mut FastRollSnaps>,
         ckpts: [usize; 2],
         fast_only: bool,
     ) -> Option<ProbeMode> {
-        snaps.clear();
         let meta = RollMeta::new(snap, tape, need_ball, ball.is_some(), None);
-        let fbuf = RollBufs::new(car, ball.as_deref_mut(), Some(snaps));
+        let fbuf = RollBufs::new(car, ball.as_deref_mut(), snaps.as_deref_mut());
         if !meta.np {
             let r = self.roll_guarded::<true, _>(
                 snap,
@@ -2067,7 +2054,9 @@ impl TrajArena {
                 return Some(ProbeMode::Fast);
             }
         }
-        snaps.clear();
+        if let Some(fs) = snaps {
+            fs.clear();
+        }
         if fast_only {
             return None;
         }
@@ -2502,7 +2491,6 @@ pub(crate) enum ParamKind {
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Param {
     pub(crate) kind: ParamKind,
-    pub(crate) lo: usize,
     pub(crate) hi: usize,
     pub(crate) prior_w: f32,
     pub(crate) first_fd_sign: f32,
@@ -2529,6 +2517,24 @@ fn param_target_slot(
     }
 }
 
+// RocketSim rounds axes to asymmetric 8-bit values. Accumulate the part of
+// a constant correction that did not survive rounding, so several small
+// requests can produce one real change instead of vanishing at every tick.
+// Keep the original replay value if the requested input byte is unchanged.
+#[inline]
+fn adjust_axis(slot: &mut f32, delta: f32, limit: f32, remainder: &mut f32) {
+    let old = quantize_axis_input(*slot);
+    let target = (old + delta).clamp(-limit, limit) + *remainder;
+    let input = target.clamp(-limit, limit);
+    let new = quantize_axis_input(input);
+    // Bound feedback at saturation (including the tighter air-roll cap).
+    const HALF_STEP: f32 = 0.5 / 127.0;
+    *remainder = (target - new).clamp(-HALF_STEP, HALF_STEP);
+    if new != old {
+        *slot = input;
+    }
+}
+
 pub(crate) fn apply_params_into(
     base_tape: &[Controls],
     params: &[Param],
@@ -2540,165 +2546,88 @@ pub(crate) fn apply_params_into(
     out.clear();
     out.extend_from_slice(base_tape);
     for (j, param) in params.iter().enumerate() {
-        let (val, span) = (u[j], param.hi.saturating_sub(param.lo));
+        let (val, span) = (u[j], param.hi);
         if val == 0.0 || span == 0 {
             continue;
         }
         let inv_span = 1.0 / span as f32;
         let is_ramp = matches!(param.kind, ParamKind::SteerRamp | ParamKind::ThrottleRamp);
-        for k in param.lo..param.hi {
+        // Only constant offsets on editable ground and rotation axes should
+        // share rounding error. Air throttle can be interrupted by boost.
+        let distribute = span > 1 && !is_ramp && !matches!(param.kind, ParamKind::AirThrottle);
+        let mut remainder = 0.0;
+        for k in 0..param.hi {
             let (gm, jm) = (gnd_mask[k], jump_edge_mask[k]);
             if let Some((slot, lim)) = param_target_slot(*param, &mut out[k], gm, jm) {
                 let delta = if is_ramp {
-                    val * (2.0 * ((k - param.lo) as f32 + 0.5) * inv_span - 1.0)
+                    val * (2.0 * (k as f32 + 0.5) * inv_span - 1.0)
                 } else {
                     val
                 };
-                *slot = (*slot + delta).clamp(-lim, lim);
+                if distribute {
+                    adjust_axis(slot, delta, lim, &mut remainder);
+                } else {
+                    *slot = (*slot + delta).clamp(-lim, lim);
+                }
             }
         }
     }
 }
 
+/// Optimize the controls we will actually commit. Later updates still constrain
+/// the fit, with their controls fixed. Otherwise the solver can compensate for
+/// a poor first interval with a future edit that will be discarded or refit.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn build_params(
+pub(crate) fn build_params_into(
     l0: usize,
-    l1: usize,
-    total: usize,
     base_tape: &[Controls],
     gnd_mask: &[bool],
     jump_edge_mask: &[bool],
-    end0_gnd: bool,
     cancel_sign: f32,
     want_air_rot: bool,
     want_air_throttle: bool,
-    high_err: bool,
-) -> (Vec<Param>, usize) {
-    let mut params = Vec::with_capacity(MAX_DIM);
-    let interval0_params = build_params_into(
-        l0,
-        l1,
-        total,
-        base_tape,
-        gnd_mask,
-        jump_edge_mask,
-        end0_gnd,
-        cancel_sign,
-        want_air_rot,
-        want_air_throttle,
-        high_err,
-        high_err,
-        &mut params,
-    );
-    (params, interval0_params)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn build_params_into(
-    l0: usize,
-    l1: usize,
-    total: usize,
-    base_tape: &[Controls],
-    gnd_mask: &[bool],
-    jump_edge_mask: &[bool],
-    end0_gnd: bool,
-    cancel_sign: f32,
-    want_air_rot: bool,
-    want_air_throttle: bool,
-    high_err: bool,
     want_ramps: bool,
     params: &mut Vec<Param>,
-) -> usize {
+) {
     params.clear();
-    let count_gnd = |lo: usize, hi: usize| (lo..hi).filter(|&k| gnd_mask[k]).count();
-    let count_air = |lo: usize, hi: usize| {
-        (lo..hi)
-            .filter(|&k| !gnd_mask[k] && !jump_edge_mask[k])
-            .count()
-    };
-    let count_air_nob = |lo: usize, hi: usize| {
-        (lo..hi)
-            .filter(|&k| !gnd_mask[k] && !base_tape[k].boost)
-            .count()
-    };
-    let push = |params: &mut Vec<Param>, kind, lo, hi, prior_w, first_fd_sign, cap_roll_no_tag| {
+    let mut push = |kind, prior_w, first_fd_sign, cap_roll_no_tag| {
         params.push(Param {
             kind,
-            lo,
-            hi,
+            hi: l0,
             prior_w,
             first_fd_sign,
             cap_roll_no_tag,
         });
     };
-    let push_gnd = |params: &mut Vec<Param>, lo: usize, hi: usize, pw: f32| {
-        push(params, ParamKind::Steer, lo, hi, pw, 1.0, false);
-        push(params, ParamKind::Throttle, lo, hi, pw, 1.0, false);
-    };
-    let push_air = |params: &mut Vec<Param>, lo: usize, hi: usize, pw: f32, pitch_sign: f32| {
-        let zero_r = base_tape[lo..hi].iter().all(|c| c.roll.abs() < 0.05);
-        push(params, ParamKind::Pitch, lo, hi, pw, pitch_sign, false);
-        push(params, ParamKind::Yaw, lo, hi, pw, 1.0, false);
+    let ground = gnd_mask[..l0].iter().filter(|&&g| g).count();
+    let air = (0..l0)
+        .filter(|&k| !gnd_mask[k] && !jump_edge_mask[k])
+        .count();
+    if ground > 0 {
+        push(ParamKind::Steer, 0.25, 1.0, false);
+        push(ParamKind::Throttle, 0.25, 1.0, false);
+        if want_ramps && ground >= 6 && air == 0 {
+            push(ParamKind::SteerRamp, 0.35, 1.0, false);
+            push(ParamKind::ThrottleRamp, 0.35, 1.0, false);
+        }
+    }
+    if want_air_rot && air > 0 {
+        let pitch_sign = if cancel_sign != 0.0 { cancel_sign } else { 1.0 };
+        let zero_roll = base_tape[..l0].iter().all(|c| c.roll.abs() < 0.05);
+        push(ParamKind::Pitch, 0.30, pitch_sign, false);
+        push(ParamKind::Yaw, 0.30, 1.0, false);
         push(
-            params,
             ParamKind::Roll,
-            lo,
-            hi,
-            if zero_r { 0.50 } else { pw },
+            if zero_roll { 0.50 } else { 0.30 },
             1.0,
-            zero_r,
+            zero_roll,
         );
-    };
-
-    let (gnd_0, air_0) = (count_gnd(0, l0), count_air(0, l0));
-    let pitch_sign = if cancel_sign != 0.0 { cancel_sign } else { 1.0 };
-    if gnd_0 >= 2 {
-        push_gnd(params, 0, l0, 0.25);
-        if want_ramps && gnd_0 >= 6 && air_0 == 0 {
-            push(params, ParamKind::SteerRamp, 0, l0, 0.35, 1.0, false);
-            push(params, ParamKind::ThrottleRamp, 0, l0, 0.35, 1.0, false);
-        }
     }
-    if air_0 >= 2 && want_air_rot && params.len() + 3 <= MAX_DIM {
-        push_air(params, 0, l0, 0.30, pitch_sign);
+    if want_air_throttle && ground == 0 && base_tape[..l0].iter().filter(|c| !c.boost).count() >= 2
+    {
+        push(ParamKind::AirThrottle, 0.35, 1.0, false);
     }
-    if want_air_throttle && gnd_0 == 0 && count_air_nob(0, l0) >= 2 && params.len() < MAX_DIM {
-        push(params, ParamKind::AirThrottle, 0, l0, 0.35, 1.0, false);
-    }
-    let interval0_params = params.len();
-    if interval0_params == 0 {
-        return 0;
-    }
-
-    if air_0 == 0 {
-        if high_err {
-            if count_gnd(l0, l1) >= 2 && params.len() + 2 <= MAX_DIM {
-                push_gnd(params, l0, l1, 0.30);
-            }
-            if total > l1 && count_gnd(l1, total) >= 2 && params.len() + 2 <= MAX_DIM {
-                push_gnd(params, l1, total, 0.32);
-            }
-        } else if count_gnd(l0, total) >= 2 && params.len() + 2 <= MAX_DIM {
-            push_gnd(params, l0, total, 0.30);
-        }
-    } else if gnd_0 == 0 {
-        if want_air_rot && count_air(l0, total) >= 2 && params.len() + 3 <= MAX_DIM {
-            push_air(params, l0, total, 0.34, 1.0);
-        }
-        if count_gnd(l0, total) >= 2 && params.len() + 2 <= MAX_DIM {
-            push_gnd(params, l0, total, 0.32);
-        }
-        if want_air_throttle && count_air_nob(l0, total) >= 2 && params.len() < MAX_DIM {
-            push(params, ParamKind::AirThrottle, l0, total, 0.38, 1.0, false);
-        }
-    } else if end0_gnd {
-        if count_gnd(l0, total) >= 2 && params.len() + 2 <= MAX_DIM {
-            push_gnd(params, l0, total, 0.32);
-        }
-    } else if want_air_rot && count_air(l0, total) >= 2 && params.len() + 3 <= MAX_DIM {
-        push_air(params, l0, total, 0.34, 1.0);
-    }
-    interval0_params
+    debug_assert!(params.len() <= MAX_DIM);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2720,12 +2649,12 @@ fn broyden_step_zero_mask(
     for (k, &seed_c) in seed.iter().enumerate() {
         let (mut c_old, mut c_new) = (seed_c, seed_c);
         for (j, &pr) in params.iter().enumerate() {
-            if k < pr.lo || k >= pr.hi {
+            if k >= pr.hi {
                 continue;
             }
             let sc = if matches!(pr.kind, ParamKind::SteerRamp | ParamKind::ThrottleRamp) {
-                let inv_span = 1.0 / (pr.hi - pr.lo) as f32;
-                2.0 * ((k - pr.lo) as f32 + 0.5) * inv_span - 1.0
+                let inv_span = 1.0 / pr.hi as f32;
+                2.0 * (k as f32 + 0.5) * inv_span - 1.0
             } else {
                 1.0
             };
@@ -2838,7 +2767,9 @@ pub(crate) fn eval_window_cont(
         err += t.weight * e.is_finite().then_some(e)?;
     }
     if !ball_targets.is_empty() {
-        let bw = 0.70 / (ball_targets.len() as f32).sqrt();
+        // A pre-touch fit has only a few post-touch observations. Give the
+        // resulting ball trajectory comparable influence to the car targets.
+        let bw = 1.8 / (ball_targets.len() as f32).sqrt();
         for bt in ball_targets {
             let bs = ball_rolled.get(bt.idx)?;
             let (dp, dv) = (
@@ -3397,20 +3328,15 @@ impl EditMasks {
 
 #[derive(Default)]
 struct RollPools {
-    base_buf: Vec<CarState>,
-    base_ball_buf: Vec<BallState>,
     base_rolled: Vec<CarState>,
     base_ball_rolled: Vec<BallState>,
     trial_buf: Vec<CarState>,
     trial_ball_buf: Vec<BallState>,
     cur_rolled: Vec<CarState>,
-    seed_rolled: Vec<CarState>,
     cont_rolled0: Vec<CarState>,
     probe_rolled: Vec<CarState>,
     probe_ball: Vec<BallState>,
     base_snaps: FastRollSnaps,
-    cur_snaps: FastRollSnaps,
-    trial_snaps: FastRollSnaps,
     probe_snaps: FastRollSnaps,
     full_tape: Vec<Controls>,
 }
@@ -3421,56 +3347,51 @@ impl RollPools {
         snap: &FrameSnap,
         len: usize,
         cb: bool,
-        ck: [usize; 2],
+        save_prefix: bool,
     ) -> bool {
         self.base_snaps.clear();
-        let b = cb.then_some(&mut self.base_ball_buf);
-        let bufs = RollBufs::new(&mut self.base_buf, b, Some(&mut self.base_snaps));
+        self.base_ball_rolled.clear();
+        let b = cb.then_some(&mut self.base_ball_rolled);
+        let bufs = RollBufs::new(
+            &mut self.base_rolled,
+            b,
+            save_prefix.then_some(&mut self.base_snaps),
+        );
         let _ = arena.roll_guarded::<false, _>(
             snap,
             &self.full_tape[..len],
             cb,
             bufs,
             None,
-            RollMode::Full(ck),
+            RollMode::Full([0, 0]),
             |_, _| true,
         );
         arena.last_roll_used_bullet()
     }
-    fn copy_base_rolled(&mut self, total: usize, cb: bool) {
-        copy_slice(&mut self.base_rolled, &self.base_buf[..total]);
-        self.base_ball_rolled.clear();
-        if cb {
-            self.base_ball_rolled
-                .extend_from_slice(&self.base_ball_buf[..total]);
-        }
-    }
-    fn roll_cand<const P: bool, F: FnMut(&[CarState], Option<&BallState>) -> bool>(
+    // Only switch searches change a suffix. Continuous controls always start
+    // at tick zero, so they use roll_guarded directly without snapshots.
+    fn roll_switch<const P: bool, F: FnMut(&[CarState], Option<&BallState>) -> bool>(
         &mut self,
         arena: &mut TrajArena,
         snap: &FrameSnap,
         tape: &[Controls],
-        (from, cb, stop, [uc, pfx, bul, ckpt, fast, sn]): (usize, bool, Option<usize>, [bool; 6]),
+        (from, cb, stop, [pfx, bul, fast]): (usize, bool, Option<usize>, [bool; 3]),
         ensure: Option<(&[Controls], &mut bool)>,
         mut guard: F,
     ) -> (PrefixRoll, BallState, bool) {
         if from > 0 {
-            let (rc, rb, rs) = match (P, uc) {
-                (true, _) => (
+            let (rc, rb, rs) = if P {
+                (
                     &self.probe_rolled,
                     cb.then(|| &self.probe_ball[..]),
                     &self.probe_snaps,
-                ),
-                (false, true) => (
-                    &self.cur_rolled,
-                    cb.then(|| &self.base_ball_rolled[..self.cur_rolled.len()]),
-                    &self.cur_snaps,
-                ),
-                (false, false) => (
+                )
+            } else {
+                (
                     &self.base_rolled,
                     cb.then(|| &self.base_ball_rolled[..]),
                     &self.base_snaps,
-                ),
+                )
             };
             let tried_fast_pfx = pfx && rs.snap_len() >= tape.len();
             let (mut r, mut be) = if tried_fast_pfx {
@@ -3495,7 +3416,6 @@ impl RollPools {
             if r == PrefixRoll::Fallback && bul {
                 if let Some((pt, tried)) = ensure
                     && !*tried
-                    && !ckpt
                     && let Some(l) = stop
                     && l > 1
                 {
@@ -3514,7 +3434,7 @@ impl RollPools {
                     tb,
                     stop,
                     &mut guard,
-                    ckpt,
+                    false,
                 );
             }
             if r != PrefixRoll::Fallback {
@@ -3529,7 +3449,7 @@ impl RollPools {
         let bufs = RollBufs::new(
             &mut self.trial_buf,
             cb.then_some(&mut self.trial_ball_buf),
-            sn.then_some(&mut self.trial_snaps),
+            None,
         );
         let r = arena.roll_guarded::<P, _>(snap, tape, cb, bufs, stop, rm, guard);
         (r.0, r.1, !P && arena.last_roll_used_bullet())
@@ -3637,65 +3557,63 @@ fn run_player_pass(
     pass2: bool,
     s: &mut TrajScratch,
 ) {
-    let (n_int, mut dirty_at, mut i) = (updates.len() - 1, None, 0usize);
-    while i < n_int {
-        if !elig[i] {
-            (dirty_at, i) = (None, i + 1);
+    // Solve from the end so that the lookahead uses controls already fitted
+    // to their own packets. Only the first interval of each window is edited.
+    for i in (0..elig.len()).rev() {
+        let (a, b) = (updates[i], updates[i + 1]);
+        if !elig[i]
+            || !elig.get(i + 1).copied().unwrap_or(false)
+            || has_own_ball_contact(frames, p, a, b)
+        {
             continue;
         }
-        let (a, b, was_dirty) = (updates[i], updates[i + 1], dirty_at == Some(updates[i]));
-        let (next_elig, mut w_max) = (i + 1 < n_int && elig[i + 1], 1usize);
-        dirty_at = None;
+        let mut w_max = 1;
         while w_max < CONT_MAX_UPDATES
-            && i + w_max < n_int
+            && i + w_max < elig.len()
             && elig[i + w_max]
             && updates[i + w_max + 1] - a <= CONT_MAX_TICKS
         {
             w_max += 1;
         }
-        let (edited, step_i) = if !has_own_ball_contact(frames, p, a, b)
-            && w_max >= 2
-            && !(pass2
-                && !was_dirty
+        if w_max < 2
+            || (pass2
                 && s.masks.clean_window(
                     p,
                     a,
                     updates[i + w_max],
                     updates[i.saturating_sub(1)],
                     updates[i + 2],
-                )) {
-            refine_window(
-                frames,
-                arena,
-                (p, i, w_max, next_elig, was_dirty, pass2),
-                updates,
-                elig,
-                s,
-                &mut dirty_at,
-            )
-        } else {
-            (false, 1)
-        };
-        if was_dirty
-            && !edited
-            && let Some(sd) = propagate_interval(
+                ))
+            || !refine_window(frames, arena, (p, i, w_max, pass2), updates, s)
+        {
+            continue;
+        }
+        // A change to a hidden clock or wheel contact can affect the next
+        // interval even though the packet pose is fixed. Replay forward until
+        // those internals agree again, without refitting the controls.
+        for j in i + 1..elig.len() {
+            if !elig[j] {
+                break;
+            }
+            let (a, b) = (updates[j], updates[j + 1]);
+            let Some(shifted) = propagate_interval(
                 frames,
                 arena,
                 p,
                 a,
                 b,
-                next_elig,
+                elig.get(j + 1).copied().unwrap_or(false),
                 &mut s.lm.probe_tape,
                 &mut s.roll.trial_buf,
-            )
-        {
+            ) else {
+                break;
+            };
             s.done.internals_propagated += 1;
-            if pass2 {
-                s.masks.mark(true, p, a, b);
+            s.masks.mark(pass2, p, a, b);
+            if !shifted {
+                break;
             }
-            dirty_at = sd.then_some(b);
         }
-        i += step_i;
     }
 }
 
@@ -3709,50 +3627,49 @@ fn boost_within(a: &[CarState], b: &[CarState]) -> bool {
         .all(|(x, y)| (x.boost - y.boost).abs() <= PARETO_BOOST_STRICT)
 }
 
+/// Whether a committed edit changed internals at the next server update.
 fn refine_window(
     frames: &mut [Frame],
     arena: &mut TrajArena,
-    (p, i, w_max, next_elig, was_dirty, pass2): (usize, usize, usize, bool, bool, bool),
+    (p, i, w_max, pass2): (usize, usize, usize, bool),
     updates: &[usize],
-    elig: &[bool],
     s: &mut TrajScratch,
-    dirty_at: &mut Option<usize>,
-) -> (bool, usize) {
+) -> bool {
     let (a, b, end_max) = (updates[i], updates[i + 1], updates[i + w_max]);
     let (Some(&start_car), Some(&target_b)) = (car_at(frames, a, p), car_at(frames, b, p)) else {
-        return (false, 1);
+        return false;
     };
     s.roll.full_tape.clear();
     for r in a..end_max {
         let Some(c) = car_at(frames, r, p) else {
-            return (false, 1);
+            return false;
         };
         s.roll.full_tape.push(c.controls);
     }
     let Some(snap) = arena.snap_from_frame(frames, a, end_max, p) else {
-        return (false, 1);
+        return false;
     };
-    let (l0, l1) = (b - a, updates[i + 2] - a);
+    let l0 = b - a;
     let cb_max = min_ball_dist(frames, p, a, end_max) < BALL_GUARD_DIST;
     arena.begin_window();
     let base_used_bullet = s
         .roll
-        .roll_base(arena, &snap, s.roll.full_tape.len(), cb_max, [l0, l1]);
+        .roll_base(arena, &snap, s.roll.full_tape.len(), cb_max, !pass2);
     let mut w_valid = 0usize;
     for k in 1..=w_max {
         let Some(tc) = car_at(frames, updates[i + k], p) else {
             break;
         };
-        let st = &s.roll.base_buf[updates[i + k] - a - 1];
+        let st = &s.roll.base_rolled[updates[i + k] - a - 1];
         let pe = (st.phys.pos - Vec3A::from(tc.body.position)).length();
         if !end_matches_car(st, tc) || !pe.is_finite() || pe > MAX_WINDOW_POS_ERR {
             break;
         }
         w_valid = k;
     }
-    if w_valid < 2 || !interval_same_ok(frames, p, b, &s.roll.base_buf[..l0]) {
+    if w_valid < 2 || !interval_same_ok(frames, p, b, &s.roll.base_rolled[..l0]) {
         arena.end_window();
-        return (false, 1);
+        return false;
     }
     s.done.windows_checked += 1;
     let (end, start_gnd) = (updates[i + w_valid], start_car.internals.is_on_ground);
@@ -3765,7 +3682,10 @@ fn refine_window(
     let strict_wall_gnd = orig_tr0.0 > 0
         && start_car.body.position[2] > 150.0
         && !s.roll.full_tape[..l0].iter().any(|c| c.jump);
-    s.roll.copy_base_rolled(total, check_ball);
+    s.roll.base_rolled.truncate(total);
+    s.roll
+        .base_ball_rolled
+        .truncate(if check_ball { total } else { 0 });
     s.lm.ball_targets.clear();
     if check_ball && has_own_ball_contact(frames, p, b + 1, end) {
         fill_preview_ball_targets(frames, p, a, b, end, total, &mut s.lm.ball_targets);
@@ -3791,11 +3711,9 @@ fn refine_window(
         a,
         b,
         l0,
-        l1,
         i,
         w_valid,
         total,
-        next_elig,
         updates,
         snap,
         start_car,
@@ -3810,7 +3728,6 @@ fn refine_window(
         errs,
         base_end0: s.roll.base_rolled[l0 - 1],
         base_used_bullet,
-        was_dirty,
     };
     let disc = if pass2 {
         (false, false)
@@ -3818,7 +3735,7 @@ fn refine_window(
         run_stage1_discrete(frames, arena, &mut ctx, s)
     };
     let lm_out = run_stage2_lm(frames, arena, &ctx, disc.0, s);
-    let out = commit_window(frames, arena, &ctx, disc, lm_out, elig, s, dirty_at);
+    let out = commit_window(frames, &ctx, disc, lm_out, s);
     arena.end_window();
     out
 }
@@ -3889,10 +3806,10 @@ impl<'a> DiscRun<'a> {
                 [pfx, bul, false],
             )
         };
-        let cfg = (lo, cb, Some(l0), [false, pfx, bul, false, fast, false]);
+        let cfg = (lo, cb, Some(l0), [pfx, bul, fast]);
         let ens = Some((&lm.cur_tape[..], &mut self.pfx_tried[usize::from(P)]));
         let (r, be, fb_bul) =
-            roll.roll_cand::<P, _>(arena, &c.snap, &self.s.cand_tape, cfg, ens, |c0, b| {
+            roll.roll_switch::<P, _>(arena, &c.snap, &self.s.cand_tape, cfg, ens, |c0, b| {
                 ball0_ok(rb_l0, b) && c.s1_car_ok::<P>(frames, c0, &ref_e0, chk_b0, relax, &mut pf)
             });
         self.saw_bullet |= fb_bul;
@@ -3983,7 +3900,7 @@ impl<'a> DiscRun<'a> {
                         c.check_ball,
                         &mut r.probe_rolled,
                         pb,
-                        &mut r.probe_snaps,
+                        Some(&mut r.probe_snaps),
                         [0, 0],
                         false,
                     )
@@ -4224,8 +4141,7 @@ fn run_stage1_discrete(
         let roll = &mut s.roll;
         roll.full_tape[..l0].copy_from_slice(&s.lm.cur_tape[..l0]);
         (arena.bullet_cache.prefix_len, arena.bullet_cache.ckpt_count) = (0, 0);
-        c.base_used_bullet = roll.roll_base(arena, &c.snap, c.total, c.check_ball, [l0, c.l1]);
-        roll.copy_base_rolled(c.total, c.check_ball);
+        c.base_used_bullet = roll.roll_base(arena, &c.snap, c.total, c.check_ball, false);
         c.base_end0 = roll.base_rolled[l0 - 1];
         c.errs = scan_window_errors(
             frames,
@@ -4247,11 +4163,9 @@ struct WindowCtx<'a> {
     a: usize,
     b: usize,
     l0: usize,
-    l1: usize,
     i: usize,
     w_valid: usize,
     total: usize,
-    next_elig: bool,
     updates: &'a [usize],
     snap: FrameSnap,
     start_car: Car,
@@ -4266,7 +4180,6 @@ struct WindowCtx<'a> {
     errs: (f32, f32, f32, f32, bool),
     base_end0: CarState,
     base_used_bullet: bool,
-    was_dirty: bool,
 }
 
 impl WindowCtx<'_> {
@@ -4281,13 +4194,17 @@ impl WindowCtx<'_> {
             car0,
         )
     }
-    fn pok(&self, car: &[CarState]) -> bool {
-        pareto_end0_ok(
+    fn first_interval_ok(&self, car: &[CarState]) -> bool {
+        // Continuous edits must improve the whole window. Use smooth bounds
+        // here so a tiny step across a tier boundary does not veto the fit.
+        pareto_end0_core(
             &car[self.l0 - 1],
             &self.base_end0,
             &self.target_b,
             false,
             true,
+            (0.65, 6.0, 0.012, 0.4, 1.6, PARETO_BOOST_STRICT),
+            false,
         )
     }
     fn s1_car_ok<const PROBE: bool>(
@@ -4336,6 +4253,7 @@ struct LmWin<'a> {
     has_touch_lm: bool,
     base_ball_end_err: f32,
     need_pads_lm: bool,
+    current_used_bullet: bool,
     median_polish: bool,
 }
 
@@ -4385,27 +4303,29 @@ impl<'a> LmWin<'a> {
         );
         tapes_equal_quantized(&lm.probe_tape, &lm.cur_tape)
     }
-    fn fd_step<const P: bool>(
-        &mut self,
-        ar: &mut TrajArena,
-        lo: usize,
-        flags: [bool; 6],
-    ) -> PrefixRoll {
+    fn fd_step<const P: bool>(&mut self, ar: &mut TrajArena, mode: RollMode) -> PrefixRoll {
         let (c, cb) = (self.ctx, self.ctx.check_ball);
         let br = if P {
             &self.roll.probe_ball
         } else {
             &self.roll.base_ball_rolled
         };
-        let (rb0, cfg) = (
-            cb.then(|| br[c.l0 - 1]),
-            (lo, cb, cb.then_some(c.l0), flags),
+        let rb0 = cb.then(|| br[c.l0 - 1]);
+        let bufs = RollBufs::new(
+            &mut self.roll.trial_buf,
+            cb.then_some(&mut self.roll.trial_ball_buf),
+            None,
         );
-        self.roll
-            .roll_cand::<P, _>(ar, &c.snap, &self.lm.probe_tape, cfg, None, |_, b| {
-                !cb || ball0_ok(rb0, b)
-            })
-            .0
+        ar.roll_guarded::<P, _>(
+            &c.snap,
+            &self.lm.probe_tape,
+            cb,
+            bufs,
+            cb.then_some(c.l0),
+            mode,
+            |_, b| !cb || ball0_ok(rb0, b),
+        )
+        .0
     }
     fn braking_cliff_seed(
         &mut self,
@@ -4438,7 +4358,7 @@ impl<'a> LmWin<'a> {
             }
             let tb = c.check_ball.then_some(&mut self.roll.trial_ball_buf);
             let be = arena.roll_into(&c.snap, &self.lm.probe_tape, &mut self.roll.trial_buf, tb);
-            let Some(err) = (self.post_ok(&be) && c.pok(&self.roll.trial_buf))
+            let Some(err) = (self.post_ok(&be) && c.first_interval_ok(&self.roll.trial_buf))
                 .then(|| self.eval_cont(false))
                 .flatten()
             else {
@@ -4450,11 +4370,9 @@ impl<'a> LmWin<'a> {
                 let (lm, roll) = (&mut self.lm, &mut self.roll);
                 std::mem::swap(&mut lm.res, &mut lm.trial_res);
                 copy_slice(&mut lm.seed_tape, &lm.probe_tape);
-                copy_slice(&mut lm.cont_tape, &lm.probe_tape);
-                copy_slice(&mut roll.seed_rolled, &roll.trial_buf);
+                copy_slice(&mut lm.cont_tape, &lm.probe_tape[..l0]);
                 copy_slice(&mut roll.cont_rolled0, &roll.trial_buf[..l0]);
-                roll.base_snaps.clear();
-                arena.bullet_cache.ckpt_count = 0;
+                self.current_used_bullet = true;
             }
         }
         seeded
@@ -4463,7 +4381,10 @@ impl<'a> LmWin<'a> {
         let (c, dim, res_dim) = (self.ctx, self.lm.params.len(), self.lm.res.len());
         let (l0, cb, mut fd_state, mut zmask) = (c.l0, c.check_ball, None, 0u8);
         for j in 0..dim {
-            let (pr, first_step) = (self.lm.params[j], self.lm.params[j].first_fd_sign * FD_STEP);
+            let (pr, first_step) = (
+                self.lm.params[j],
+                self.lm.params[j].first_fd_sign * LM_FD_STEP,
+            );
             let (mut found_col, mut col_nz) = (false, false);
             for step in [first_step, -first_step] {
                 let mut up = *u;
@@ -4476,7 +4397,7 @@ impl<'a> LmWin<'a> {
                     &self.roll.cur_rolled,
                     &self.lm.cur_tape,
                     &self.lm.probe_tape,
-                    pr.lo,
+                    0,
                     pr.hi,
                 ) {
                     break;
@@ -4485,9 +4406,7 @@ impl<'a> LmWin<'a> {
                     let (r, mp) = (&self.roll, self.median_polish);
                     let ok = (mp || j + 1 < dim)
                         && (!self.need_pads_lm
-                            || (r.cur_snaps.snap_len() < self.total_lm
-                                && self.total_lm == r.full_tape.len()));
-                    let ck = if mp { [0, 0] } else { [l0, c.l1] };
+                            || (self.current_used_bullet && self.total_lm == r.full_tape.len()));
                     let m = ok.then(|| {
                         arena.roll_into_probe_base(
                             &c.snap,
@@ -4495,24 +4414,36 @@ impl<'a> LmWin<'a> {
                             cb,
                             &mut self.roll.probe_rolled,
                             cb.then_some(&mut self.roll.probe_ball),
-                            &mut self.roll.probe_snaps,
-                            ck,
+                            None,
+                            [0, 0],
                             mp,
                         )
                     });
                     fd_state = Some(m.flatten().filter(|_| self.eval_cont(true).is_some()));
                 }
-                let (mut used_p, mut ex_ckpt) = (false, Some(true));
-                if let Some(Some(mode)) = fd_state {
-                    let f = matches!(mode, ProbeMode::Fast);
-                    let r = self.fd_step::<true>(arena, pr.lo, [false, f, !f, true, f, false]);
-                    used_p = r == PrefixRoll::Completed;
-                    ex_ckpt = (f && r == PrefixRoll::Fallback).then_some(false);
+                let used_p = if let Some(Some(mode)) = fd_state {
+                    let mode = match mode {
+                        ProbeMode::Fast => RollMode::FastOnly,
+                        ProbeMode::Bullet => RollMode::BulletOnly,
+                    };
+                    match self.fd_step::<true>(arena, mode) {
+                        PrefixRoll::Completed => true,
+                        PrefixRoll::AbortedAtGuard => continue,
+                        PrefixRoll::Fallback => false,
+                    }
+                } else {
+                    false
+                };
+                if !used_p {
+                    let mode = if self.median_polish {
+                        RollMode::FastOnly
+                    } else {
+                        RollMode::Full([0, 0])
+                    };
+                    if self.fd_step::<false>(arena, mode) != PrefixRoll::Completed {
+                        continue;
+                    }
                 }
-                let fd_ok = ex_ckpt.map_or(used_p, |ckpt| {
-                    let fl = [true, true, ckpt, ckpt, self.median_polish, false];
-                    self.fd_step::<false>(arena, pr.lo, fl) == PrefixRoll::Completed
-                });
                 let rb = if used_p {
                     &self.roll.probe_ball
                 } else {
@@ -4520,7 +4451,7 @@ impl<'a> LmWin<'a> {
                 };
                 let bu_ok =
                     !cb || ball_untouched_ok(&self.roll.trial_ball_buf[l0 - 1], &rb[l0 - 1]);
-                if !fd_ok || !bu_ok || self.eval_cont(false).is_none() {
+                if !bu_ok || self.eval_cont(false).is_none() {
                     continue;
                 }
                 let rr = if used_p {
@@ -4549,7 +4480,7 @@ impl<'a> LmWin<'a> {
         ls: &mut LmRunState,
         delta: &[f64; MAX_DIM],
         alphas: &[f32],
-        (last_proj, need_snaps, zmask): (bool, bool, u8),
+        (last_proj, another_iter, zmask): (bool, bool, u8),
     ) -> (bool, bool, bool) {
         let (c, frames) = (self.ctx, self.frames);
         let (dim, res_dim, l0, cb) = (self.lm.params.len(), self.lm.res.len(), c.l0, c.check_ball);
@@ -4561,20 +4492,25 @@ impl<'a> LmWin<'a> {
                 break;
             }
             let (ref_b0, mut l0_pf) = (cb.then(|| self.roll.base_ball_rolled[l0 - 1]), false);
-            let cfg = (
-                0,
-                cb,
-                Some(l0),
-                [false, false, false, false, med, need_snaps],
+            let mode = if med {
+                RollMode::FastOnly
+            } else {
+                RollMode::Full([0, 0])
+            };
+            let bufs = RollBufs::new(
+                &mut self.roll.trial_buf,
+                cb.then_some(&mut self.roll.trial_ball_buf),
+                None,
             );
-            let (r, be, _) = self.roll.roll_cand::<false, _>(
-                arena,
+            let (r, be, _) = arena.roll_guarded::<false, _>(
                 &c.snap,
                 &self.lm.probe_tape,
-                cfg,
-                None,
+                cb,
+                bufs,
+                Some(l0),
+                mode,
                 |c0, b0| {
-                    if !c.pok(c0) {
+                    if !c.first_interval_ok(c0) {
                         l0_pf = true;
                         false
                     } else {
@@ -4582,7 +4518,7 @@ impl<'a> LmWin<'a> {
                     }
                 },
             );
-            if r != PrefixRoll::Completed || !c.pok(&self.roll.trial_buf) {
+            if r != PrefixRoll::Completed || !c.first_interval_ok(&self.roll.trial_buf) {
                 if r == PrefixRoll::Completed || l0_pf {
                     pf = true;
                     if !last_proj {
@@ -4602,7 +4538,7 @@ impl<'a> LmWin<'a> {
             let converged = actual_red < 0.10 * f64::from(ls.cur_loss);
             (ls.jac_valid, ls.jac_is_broyden) = (false, false);
             let (roll, lm) = (&mut *self.roll, &mut *self.lm);
-            if need_snaps && !converged {
+            if another_iter && !converged {
                 let mut s = [0.0f32; MAX_DIM];
                 (0..dim).for_each(|j| s[j] = u_new[j] - ls.u[j]);
                 let jac = &mut lm.jac[..dim * res_dim];
@@ -4645,16 +4581,11 @@ impl<'a> LmWin<'a> {
             (ls.u, ls.cur_loss) = (u_new, new_loss);
             std::mem::swap(&mut lm.res, &mut lm.trial_res);
             std::mem::swap(&mut lm.cur_tape, &mut lm.probe_tape);
-            if need_snaps {
-                std::mem::swap(&mut roll.cur_snaps, &mut roll.trial_snaps);
-            } else {
-                roll.cur_snaps.clear();
-            }
-            arena.bullet_cache.ckpt_count = 0;
-            copy_slice(&mut roll.cur_rolled, &roll.trial_buf);
+            self.current_used_bullet = arena.last_roll_used_bullet();
+            copy_slice(&mut roll.cur_rolled, &roll.trial_buf[..l0]);
             if ls.cur_loss < ls.best_loss && new_err < ls.best_err {
                 (ls.best_loss, ls.best_err, ls.has_cont) = (ls.cur_loss, new_err, true);
-                copy_slice(&mut lm.cont_tape, &lm.cur_tape);
+                copy_slice(&mut lm.cont_tape, &lm.cur_tape[..l0]);
                 copy_slice(&mut roll.cont_rolled0, &roll.trial_buf[..l0]);
             }
             ls.lambda = (ls.lambda * 0.5).max(1e-3);
@@ -4669,12 +4600,10 @@ impl<'a> LmWin<'a> {
         (min_lg, best_err): (f32, f32),
     ) -> (bool, f32, f32) {
         let roll = &mut self.roll;
-        roll.cur_snaps
-            .copy_prefix_from(&roll.base_snaps, self.total_lm);
         let br = if has_seed {
-            &roll.seed_rolled
+            &roll.cont_rolled0
         } else {
-            &roll.base_rolled[..self.total_lm]
+            &roll.base_rolled[..self.ctx.l0]
         };
         copy_slice(&mut roll.cur_rolled, br);
         let init_loss = loss_of(&self.lm.params, &[0.0; MAX_DIM], &self.lm.res);
@@ -4796,38 +4725,33 @@ fn run_stage2_lm(
     c: &WindowCtx<'_>,
     disc_ed: bool,
     s: &mut TrajScratch,
-) -> (bool, bool, usize, usize, usize) {
+) -> bool {
     let (roll, lm, (mp, mvt, mr, ma, bw)) = (&mut s.roll, &mut s.lm, c.errs);
     let any_b = roll.full_tape[..c.total].iter().any(|t| t.boost);
     let nopads = !c.base_used_bullet && !c.snap.need_pads(any_b);
-    let std_w = if c.pass2 {
-        bw || mp >= 0.35 || mvt >= 5.5 || mr >= 0.45_f32.to_radians()
-    } else {
-        disc_ed
-            || bw
-            || mp >= SKIP_POS_UU
-            || mvt >= SKIP_VEL_TAIL_UUS
-            || mr >= SKIP_ROT_RAD
-            || ma >= SKIP_ANG_RADS
-    };
-    let med = !c.pass2
-        && !std_w
+    // Use the same error bounds on both passes. The second pass already skips
+    // clean windows and caps small corrections at one iteration.
+    let std_w = disc_ed
+        || bw
+        || mp >= SKIP_POS_UU
+        || mvt >= SKIP_VEL_TAIL_UUS
+        || mr >= SKIP_ROT_RAD
+        || ma >= SKIP_ANG_RADS;
+    let med = !std_w
         && nopads
         && !c.check_ball
         && (mp >= FAST_SKIP_POS_UU
             || mvt >= FAST_SKIP_VEL_TAIL_UUS
             || mr >= FAST_SKIP_ROT_RAD
             || ma >= FAST_SKIP_ANG_RADS);
-    let skip_step = if std_w || med || c.was_dirty {
-        1
-    } else {
-        (c.w_valid / 2).max(1)
-    };
+    if !std_w && !med {
+        return false;
+    }
     let high_err = mp >= HIGH_ERR_POS || mr >= HIGH_ERR_ROT_RAD || bw;
     let (mut w_lm, cap) = match (high_err, med) {
         (true, _) => (c.w_valid, usize::MAX),
         (_, true) => (c.w_valid.min(FAST_POLISH_UPDATES), FAST_POLISH_TICKS),
-        _ => (c.w_valid.min(CONT_COMPACT_UPDATES), CONT_COMPACT_TICKS),
+        _ => (c.w_valid, CONT_COMPACT_TICKS),
     };
     while w_lm > 2 && c.updates[c.i + w_lm] - c.a > cap {
         w_lm -= 1;
@@ -4846,12 +4770,10 @@ fn run_stage2_lm(
     };
     let has_touch_lm = c.check_ball && has_own_ball_contact(frames, c.p, c.b + 1, end_lm);
     lm.ball_targets.retain(|bt| bt.idx < total_lm);
-    let mut out = (false, med, w_lm, total_lm, skip_step);
-    if !((std_w || med)
-        && (!med || total_lm <= FAST_POLISH_TICKS)
-        && ground_transitions(c.start_gnd, base_r) == orig_tr_lm)
+    if (med && total_lm > FAST_POLISH_TICKS)
+        || ground_transitions(c.start_gnd, base_r) != orig_tr_lm
     {
-        return out;
+        return false;
     }
     let l0 = c.l0;
     fill_window_targets(
@@ -4884,43 +4806,23 @@ fn run_stage2_lm(
         })
         .unwrap_or(0.0);
     let any_boost = base_tape.iter().any(|t| t.boost);
-    let want_air_rot = any_boost
-        || gnd_mask.iter().any(|&g| g)
-        || bw
-        || mr
-            >= if med {
-                FAST_SKIP_ROT_RAD
-            } else {
-                0.25_f32.to_radians()
-            }
-        || ma >= if med { FAST_SKIP_ANG_RADS } else { 0.08 };
-    let want_air_t = mp >= 0.20 || mvt >= 4.0;
-    let want_ramps = high_err || (nopads && (mp >= FAST_RAMP_POS_UU || mr >= FAST_RAMP_ROT_RAD));
     let one = (c.pass2 && mp < 1.0 && !bw) || med;
     let three = mp >= THREE_ITER_POS || mr >= THREE_ITER_ROT_RAD || bw;
     let lm_iters = if one { 1 } else { 2 + usize::from(three) };
-    let (min_lg, min_eg, min_rg) = if med {
-        (FAST_MIN_LOSS_GAIN, FAST_MIN_ERR_GAIN, FAST_MIN_REL_GAIN)
-    } else {
-        (MIN_LOSS_GAIN, MIN_ERR_GAIN, MIN_REL_GAIN)
-    };
-    let int0_p = build_params_into(
+    let (min_lg, min_eg, min_rg) = (LM_MIN_LOSS_GAIN, LM_MIN_ERR_GAIN, LM_MIN_REL_GAIN);
+    build_params_into(
         l0,
-        c.l1,
-        total_lm,
         base_tape,
         gnd_mask,
         jump_edge_mask,
-        c.base_end0.is_on_ground(),
         cancel_sign,
-        want_air_rot,
-        want_air_t,
-        high_err,
-        want_ramps,
+        true,
+        true,
+        false,
         &mut lm.params,
     );
-    if lm.params.is_empty() || int0_p == 0 {
-        return out;
+    if lm.params.is_empty() {
+        return false;
     }
     let Some(base_err) = eval_window_cont(
         base_r,
@@ -4932,11 +4834,11 @@ fn run_stage2_lm(
         &mut lm.res,
     )
     .filter(|&e| e > min_eg) else {
-        return out;
+        return false;
     };
     let orig_loss: f32 = lm.res.iter().map(|x| x * x).sum();
     if orig_loss <= min_lg {
-        return out;
+        return false;
     }
     s.done.windows_optimized += 1;
     copy_slice(&mut lm.seed_tape, base_tape);
@@ -4962,65 +4864,25 @@ fn run_stage2_lm(
         has_touch_lm,
         base_ball_end_err,
         need_pads_lm: c.snap.need_pads(any_boost),
+        current_used_bullet: c.base_used_bullet,
         median_polish: med,
     };
     let has_seed = can_seed && win.braking_cliff_seed(arena, &mut best_err, &mut base_loss_0);
     let (has_cont, end_err, end_loss) =
         win.run_loop(arena, (lm_iters, high_err, has_seed), (min_lg, best_err));
     let rel = (base_err - end_err) / base_err.max(1e-4);
-    out.0 =
-        has_cont && end_err < base_err - min_eg && rel >= min_rg && end_loss < orig_loss - min_lg;
-    out
+    has_cont && end_err < base_err - min_eg && rel >= min_rg && end_loss < orig_loss - min_lg
 }
 
-#[allow(clippy::too_many_arguments)]
-fn write_committed_interval(
-    frames: &mut [Frame],
-    arena: &mut TrajArena,
-    c: &WindowCtx<'_>,
-    (lo, hi, next_elig): (usize, usize, bool),
-    tape: &[Controls],
-    rolled: &[CarState],
-    target: &Car,
-    write_mid_b: bool,
-    masks: &mut EditMasks,
-    dirty_at: &mut Option<usize>,
-) {
-    let new_end = &rolled[rolled.len() - 1];
-    let write_hi = next_elig || arena.post_boundary_internals_ok(frames, hi, c.p, new_end);
-    for (step, &ctl) in tape.iter().enumerate() {
-        if let Some(Some(car)) = frames[lo + step].state.cars.get_mut(c.p) {
-            car.controls = ctl;
-        }
-        if let Some(Some(car)) = frames[lo + step + 1].state.cars.get_mut(c.p) {
-            car.previous_controls = ctl;
-        }
-    }
-    write_interval_rows(frames, c.p, lo, hi, rolled, target, write_hi, write_mid_b);
-    *dirty_at = (write_hi && internals_shifted(target, new_end)).then_some(hi);
-    masks.mark(c.pass2, c.p, lo, hi);
-}
-
-#[allow(clippy::too_many_arguments)]
 fn commit_window(
     frames: &mut [Frame],
-    arena: &mut TrajArena,
     ctx: &WindowCtx<'_>,
     (disc_ed, boost_chg): (bool, bool),
-    lm_out: (bool, bool, usize, usize, usize),
-    eligible: &[bool],
+    has_cont: bool,
     s: &mut TrajScratch,
-    dirty_at: &mut Option<usize>,
-) -> (bool, usize) {
-    let (has_cont, med, w_lm, tm, skip) = lm_out;
-    let (roll, cont, s1_tape, masks, done) = (
-        &mut s.roll,
-        &s.lm.cont_tape,
-        &mut s.cand_tape,
-        &mut s.masks,
-        &mut s.done,
-    );
-    let (l0, l1, c) = (ctx.l0, ctx.l1, ctx.updates[ctx.i + 2]);
+) -> bool {
+    let (roll, cont, masks, done) = (&s.roll, &s.lm.cont_tape, &mut s.masks, &mut s.done);
+    let l0 = ctx.l0;
     let use_cont = has_cont
         && cont[..l0] != roll.full_tape[..l0]
         && interval_moved(
@@ -5029,86 +4891,30 @@ fn commit_window(
             &cont[..l0],
         );
     let (ft, fr) = if use_cont {
-        done.intervals_edited += 1;
-        (&cont[..tm], &roll.cont_rolled0[..l0])
+        (&cont[..l0], &roll.cont_rolled0[..l0])
     } else if disc_ed {
-        (&roll.full_tape[..tm], &roll.base_rolled[..l0])
+        (&roll.full_tape[..l0], &roll.base_rolled[..l0])
     } else {
-        return (false, skip);
+        return false;
     };
     if !boost_chg && !boost_within(fr, &roll.base_rolled[..l0]) {
-        return (false, skip);
+        return false;
     }
-    write_committed_interval(
-        frames,
-        arena,
-        ctx,
-        (ctx.a, ctx.b, ctx.next_elig),
-        &ft[..l0],
-        fr,
-        &ctx.target_b,
-        boost_chg && no_boost_pickup(frames, ctx.p, ctx.a, ctx.b),
-        masks,
-        dirty_at,
-    );
-    if w_lm < 3
-        || ft[l0..l1] == roll.full_tape[l0..l1]
-        || has_own_ball_contact(frames, ctx.p, ctx.b, c)
-    {
-        return (true, 1);
+    done.intervals_edited += usize::from(use_cont);
+    let (p, a, b) = (ctx.p, ctx.a, ctx.b);
+    for (step, &ctl) in ft.iter().enumerate() {
+        if let Some(Some(car)) = frames[a + step].state.cars.get_mut(p) {
+            car.controls = ctl;
+        }
+        if let Some(Some(car)) = frames[a + step + 1].state.cars.get_mut(p) {
+            car.previous_controls = ctl;
+        }
     }
-    let (Some(&tc), Some(sb)) = (
-        car_at(frames, c, ctx.p),
-        arena.snap_from_frame(frames, ctx.b, c, ctx.p),
-    ) else {
-        return (true, 1);
-    };
-    arena.begin_window();
-    let (len1, cb1) = (
-        c - ctx.b,
-        min_ball_dist(frames, ctx.p, ctx.b, c) < BALL_GUARD_DIST,
-    );
-    let cfg = (0, cb1, None, [false, false, false, false, med, false]);
-    copy_slice(s1_tape, &roll.full_tape[l0..l1]);
-    let (r0, ob1, _) = roll.roll_cand::<false, _>(arena, &sb, s1_tape, cfg, None, |_, _| true);
-    std::mem::swap(&mut roll.base_buf, &mut roll.trial_buf);
-    if r0 != PrefixRoll::Completed || !interval_same_ok(frames, ctx.p, c, &roll.base_buf[..len1]) {
-        return (true, 1);
-    }
-    let (oe1, otr1) = (
-        roll.base_buf[len1 - 1],
-        orig_rows_transitions(frames, ctx.p, ctx.b, c),
-    );
-    let (r1, nb1, _) =
-        roll.roll_cand::<false, _>(arena, &sb, &cont[l0..l1], cfg, None, |_, _| true);
-    let tb = &roll.trial_buf[..len1];
-    let wg1 =
-        otr1.0 > 0 && ctx.target_b.body.position[2] > 150.0 && !cont[l0..l1].iter().any(|x| x.jump);
-    if r1 == PrefixRoll::Completed
-        && interval_moved(tb, &roll.base_buf[..len1], &cont[l0..l1])
-        && end_matches_car(&tb[len1 - 1], &tc)
-        && ground_window_ok(frames, ctx.p, ctx.b, sb.car.is_on_ground(), otr1, wg1, tb)
-        && boost_within(tb, &roll.base_buf[..len1])
-        && (!cb1 || ball_untouched_ok(&nb1, &ob1))
-        && pareto_end0_ok(&tb[len1 - 1], &oe1, &tc, false, true)
-    {
-        let ne_c = ctx.i + 2 < eligible.len() && eligible[ctx.i + 2];
-        write_committed_interval(
-            frames,
-            arena,
-            ctx,
-            (ctx.b, c, ne_c),
-            &cont[l0..l1],
-            tb,
-            &tc,
-            false,
-            masks,
-            dirty_at,
-        );
-        done.intervals_edited += 1;
-        return (true, 2);
-    }
-    (true, 1)
+    // A fitting window always includes a second eligible interval.
+    let write_boost = boost_chg && no_boost_pickup(frames, p, a, b);
+    write_interval_rows(frames, p, a, b, fr, &ctx.target_b, true, write_boost);
+    masks.mark(ctx.pass2, p, a, b);
+    internals_shifted(&ctx.target_b, &fr[l0 - 1])
 }
 
 #[cfg(test)]
@@ -5142,7 +4948,7 @@ mod tests {
     macro_rules! g { {$p:expr,$vl:expr,$gd:expr,$b:expr} => { mk_car($p, $vl, Mat3A::IDENTITY, $gd, $b) }; }
     macro_rules! z { {$p:expr,$vl:expr,$az:expr,$gd:expr,$b:expr} => { mk_car($p, $vl, Mat3A::from_rotation_z($az), $gd, $b) }; }
     macro_rules! bl { {$p:expr,$vl:expr,$w:expr,$t:expr} => { { let mut b = BallState::DEFAULT; (b.phys.pos, b.phys.vel, b.phys.ang_vel, b.tick_count_since_kickoff) = ($p, $vl, $w, $t); b } }; }
-    macro_rules! pm { {$k:expr,$h:expr,$w:expr,$cp:expr} => { Param { kind: $k, lo: 0, hi: $h, prior_w: $w, first_fd_sign: 1.0, cap_roll_no_tag: $cp } }; }
+    macro_rules! pm { {$k:expr,$h:expr,$w:expr,$cp:expr} => { Param { kind: $k, hi: $h, prior_w: $w, first_fd_sign: 1.0, cap_roll_no_tag: $cp } }; }
     macro_rules! ed { {$b:expr,$lo:expr,$hi:expr,$f:expr} => { { let mut out = $b.to_vec(); out[$lo..$hi].iter_mut().for_each($f); out } }; }
     macro_rules! s0 { {$tr:expr,$c:expr,$b:expr,$f:expr} => { mk_snap($tr, $c, $b, [0.0; MAX_PADS], 0, 0, $f) }; }
     macro_rules! psn { {$tr:expr,$c:expr,$b:expr,$cds:expr} => { mk_snap($tr, $c, $b, $cds, SOCCAR_NUM_PADS, (1u64 << SOCCAR_NUM_PADS) - 1, true) }; }
@@ -5490,6 +5296,100 @@ mod tests {
     }
 
     #[test]
+    fn fractional_corrections_preserve_the_mean_and_reset_at_each_interval() {
+        let base = [c! {steer:0.0003}; 9];
+        let mut out = Vec::new();
+        let ps = [
+            pm! {ParamKind::Steer, 8, 0.25, false},
+            pm! {ParamKind::Throttle, 8, 0.25, false},
+        ];
+        for sign in [-1.0, 1.0] {
+            let mut u = [0.0; MAX_DIM];
+            u[0] = sign * 0.001;
+            u[1] = -u[0];
+            apply_params_into(&base, &ps, &u, &[true; 9], &[false; 9], &mut out);
+            assert_eq!(out[..3], base[..3]);
+            assert_eq!(out[8], base[8]);
+            for (i, axis) in [
+                out.iter()
+                    .map(|c| quantize_axis_input(c.steer))
+                    .sum::<f32>(),
+                out.iter().map(|c| quantize_axis_input(c.throttle)).sum(),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                assert_eq!(axis, quantize_axis_input(8.0 * u[i]));
+            }
+        }
+    }
+
+    #[test]
+    fn one_editable_tick_is_enough_for_each_axis_group() {
+        let tape = [Controls::default(); 3];
+        let (mut ps, mut out) = (Vec::new(), Vec::new());
+        let (ground, jump) = ([true, false, false], [false, true, false]);
+        build_params_into(3, &tape, &ground, &jump, 0.0, true, true, true, &mut ps);
+        assert_eq!(ps.len(), MAX_DIM);
+        apply_params_into(&tape, &ps, &[0.1; MAX_DIM], &ground, &jump, &mut out);
+        assert_ne!(out[0].steer, 0.0);
+        assert_ne!(out[2].roll, 0.0);
+        assert_eq!(out[1], tape[1]);
+    }
+
+    #[test]
+    fn distant_ball_touch_does_not_interrupt_isolated_car_fits() {
+        let mut frames = [hb_fr!(), hb_fr!()];
+        for (i, fr) in frames.iter_mut().enumerate() {
+            fr.sim_tick = i as _;
+            fr.state.car_status = vec![CarStatus::Active];
+        }
+        frames[1].game.ball_contacts.push(rec::BallContact {
+            replay_tick: 1,
+            from_tick: 0,
+            to_tick: 1,
+            player: Some(1),
+            gap: None,
+            velocity_residual: 50.0,
+        });
+        frames[1].state.ball.body.position = [1500.0, 0.0, 0.0];
+        assert!(interval_eligible(&frames, 0, 0, 1));
+        frames[1].state.ball.body.position = [300.0, 0.0, 0.0];
+        assert!(!interval_eligible(&frames, 0, 0, 1));
+        frames[1].game.ball_contacts.clear();
+        frames[1].state.cars.push(Some(Car::default()));
+        assert!(!interval_eligible(&frames, 0, 0, 1));
+    }
+
+    #[test]
+    fn mixed_fit_changes_only_the_interval_it_commits() {
+        let base = [Controls::default(); 10];
+        let ground = [
+            true, true, false, false, false, false, true, true, true, true,
+        ];
+        let mut edges = [false; 10];
+        edges[2] = true;
+        let (mut params, mut tape) = (Vec::new(), Vec::new());
+        build_params_into(
+            6,
+            &base,
+            &ground,
+            &edges,
+            -1.0,
+            true,
+            true,
+            true,
+            &mut params,
+        );
+        assert_eq!(params.len(), MAX_DIM);
+        apply_params_into(&base, &params, &[0.2; MAX_DIM], &ground, &edges, &mut tape);
+        assert_ne!(tape[0].steer, 0.0);
+        assert_eq!(tape[2], base[2]); // Preserve the dodge direction.
+        assert_ne!(tape[3].pitch, 0.0);
+        assert_eq!(tape[6..], base[6..]);
+    }
+
+    #[test]
     fn apply_params_respects_masks_clamps_and_protects_jump_edges() {
         let mut base = vec![Controls::default(); 6];
         (base[0].throttle, base[3].jump, base[3].pitch) = (0.8, true, -1.0);
@@ -5507,7 +5407,11 @@ mod tests {
         apply_params_into(&base, &ps, &u, &gm, &jm, &mut out);
         ok! {(out[0].throttle - 1.0).abs() < 1e-6 && (out[1].throttle - 0.5).abs() < 1e-6}
         ae! {(out[2].throttle, out[0].pitch, out[3].pitch), (0.0, 0.0, -1.0)}
-        ok! {(out[2].pitch - 0.4).abs() < 1e-6 && (out[4].pitch - 0.4).abs() < 1e-6 && (out[2].roll - 0.28).abs() < 1e-6}
+        let residual = 0.4 - quantize_axis_input(0.4);
+        assert_eq!(out[2].pitch, 0.4);
+        assert_eq!(out[4].pitch, 0.4 + residual);
+        assert_eq!(out[2].roll, 0.28);
+        assert!(out.iter().all(|c| c.roll.abs() <= 0.28));
     }
 
     #[test]
@@ -5831,7 +5735,10 @@ mod tests {
         );
         bzm! {&s_pin, &gp, &gm, 0, &gnd, &gr, [0.0, 0.2, 0.15, 0.4], Some(2), 0}
         bzm! {&s_clip, &gp, &gm, 0, &gnd, &gr, [0.0, 0.0, 0.5, 0.0], None, 1}
-        bzm! {&s_z, &gp, &gm, 0, &gnd, &gr, [0.0, 0.0, 0.2, 0.001], Some(2), 2}
+        // Across four ticks 0.0005 still has no effect, while 0.001
+        // accumulates to enough for the last throttle byte to change.
+        bzm! {&s_z, &gp, &gm, 0, &gnd, &gr, [0.0, 0.0, 0.2, 0.0005], Some(2), 2}
+        bzm! {&s_z, &gp, &gm, 0, &gnd, &gr, [0.0, 0.0, 0.2, 0.001], Some(0), 5}
         bzm! {&s_pin, &gp, &gm, 2, &gnd, &gr, [0.0, 0.0, 0.1, -1.0], None, 3}
         bzm! {&s_z, &ap, &am, 1, &air, &ar, [0.2, 0.0, 0.1, 0.2], Some(1), 4}
     }
@@ -6159,7 +6066,7 @@ mod tests {
             true,
             &mut h.pc,
             Some(&mut h.pb),
-            &mut h.sn,
+            Some(&mut h.sn),
             [8, 16],
             false,
         );

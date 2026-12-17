@@ -347,11 +347,27 @@ fn verify(file: &Path, replay: Option<&Path>, meshes: &MeshArgs) -> Result<(), S
     );
     if let Some(replay) = replay {
         let meshes = meshes.load()?;
-        let converter = replicar::Converter::new(&meshes, replicar::Config::default());
         let bytes = std::fs::read(replay).map_err(|e| e.to_string())?;
-        converter
-            .resimulate(&bytes, file)
-            .map_err(|e| e.to_string())?;
+        // Match the conversion rate. Only full 120 Hz conversions refine the
+        // packet poses, so applying that pass to a frame file changes its hash.
+        let rows = match header.rows.as_str() {
+            "frames" => RowRate::Frames,
+            _ => RowRate::Ticks(header.tick_step.max(1)),
+        };
+        let check = |rate| {
+            replicar::Converter::new(&meshes, replicar::Config::default())
+                .with_rows(rate)
+                .resimulate(&bytes, file)
+        };
+        match check(rows) {
+            // Conversion::write can also downsample an already refined replay.
+            // Both attempts verify the replay, platform and state SHA-256.
+            Err(replicar::Error::Resimulation(_)) if rows != RowRate::Ticks(1) => {
+                check(RowRate::Ticks(1))
+            }
+            result => result,
+        }
+        .map_err(|e| e.to_string())?;
         println!("resimulated: the states match the file's checksum");
     }
     Ok(())
@@ -363,6 +379,53 @@ fn main() -> ExitCode {
         Err(error) => {
             eprintln!("error: {error}");
             ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn verify_reconstructs_sparse_files_at_their_original_rate() {
+        // As in the library's determinism test, use a local replay when available.
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let meshes = root.join("collision_meshes");
+        if !meshes.join("soccar").is_dir() {
+            return;
+        }
+        let Some(replay) = std::fs::read_dir(root.join("replays/train/2v2"))
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|path| path.extension().is_some_and(|e| e == "replay"))
+            .min()
+        else {
+            return;
+        };
+        let args = MeshArgs {
+            meshes: Some(meshes),
+        };
+        let meshes = args.load().unwrap();
+        let bytes = std::fs::read(&replay).unwrap();
+        let dir = root.join("target");
+        std::fs::create_dir_all(&dir).unwrap();
+        let output = dir.join(format!("verify-sparse-{}.parquet", std::process::id()));
+        for rows in [RowRate::Frames, RowRate::Ticks(4)] {
+            let mut options = WriteOptions {
+                rows,
+                ..Default::default()
+            };
+            options.groups.insert(Group::Resimulation);
+            replicar::Converter::new(&meshes, Default::default())
+                .with_rows(rows)
+                .convert_to_file(&bytes, &output, &options)
+                .unwrap();
+            let result = verify(&output, Some(&replay), &args);
+            std::fs::remove_file(&output).unwrap();
+            result.unwrap();
         }
     }
 }

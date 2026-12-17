@@ -106,9 +106,33 @@ Terms used in the tables below:
 - **`H_pos`**: Geometric mean of car position `p50` and `p90` across the 16-30, 31-60, and 61-120 tick horizons (lower is better).
 - **`H_all`**: Same geometric mean combining car position, velocity, rotation, and ball position (lower is better).
 
+### 120 Hz trajectory fitting
+
+On 24 validation replays (14 duels and 10 doubles matches), the new fit reduced combined error by **22.4%** compared with `e2df3cf`. Both builds used RocketSim 0.4.0 on Linux and scored 20,154 one-second rollouts.
+
+| Error | `e2df3cf` | Six-update fit | Reduction |
+| --- | ---: | ---: | ---: |
+| Combined (`H_all`) | 0.8570 | 0.6653 | 22.4% |
+| Car position (`H_pos`, UU) | 0.9887 | 0.7532 | 23.8% |
+| Car velocity (UU/s) | 5.0546 | 3.8820 | 23.2% |
+| Car rotation (degrees) | 0.3898 | 0.2630 | 32.5% |
+| Ball position (UU) | 0.2769 | 0.2549 | 7.9% |
+
+Each row combines the median and 90th percentile across the three horizons above. At ticks 61–120, median car position error fell from 1.032 to 0.613 UU and the 90th percentile fell from 17.85 to 15.66 UU. The solver allows a small increase in error at the next packet when that improves the longer trajectory. The table excludes ticks 1–15.
+
+### Run a local comparison
+
+With the Soccar meshes in `collision_meshes/`, run the example from the repository root using the same replay paths and order on both builds.
+
+```sh
+cargo +stable run --locked --release -p replicar --example rollout -- replays/train/2v2/*.replay
+```
+
+The example prints the state SHA-256 and conversion time per replay, then pools the errors across replays. It times `Converter::convert` separately from file I/O and scoring. Starts require a complete roster and 120 consecutive simulation ticks in one play segment. Each control row drives the next step. Only fresh packet values are scored at their reconstructed update ticks. Percentiles are taken directly from the sorted samples, so they can differ slightly from historical histogram estimates. Repeat each run to check determinism within a build. For folder throughput, time `replicar convert` with the same `--jobs` setting and fresh output directories.
+
 ### RocketSim 0.4.0 holdout results (`debc705` vs `cf964bc`)
 
-These numbers compare current `master` (`debc705`) against this fork's initial RocketSim 0.4.0 commit (`cf964bc`) on two unseen holdout sets evaluated once on Windows (`--jobs 8` pinned to 8 physical P-cores, 0 failed replays).
+These numbers compare `debc705` against this fork's initial RocketSim 0.4.0 commit (`cf964bc`) on two unseen holdout sets evaluated once on Windows (`--jobs 8` pinned to 8 physical P-cores, 0 failed replays).
 
 | Holdout set | Replays (starts) | `H_pos` delta | `H_all` delta | CPU time sum (`--jobs 8`) | Paired speedup |
 | --- | --- | --- | --- | --- | --- |
@@ -205,8 +229,8 @@ Upstream `replicar` fits controls mainly across single packet gaps. Small errors
 
 1. **Cleaner packet decoding and clock alignment.** It drops duplicate state packets emitted on Unreal keyframes and infers missing or mismatched car hitboxes from flat-floor suspension height. It also aligns car and ball update timestamps across network jitter, contact events, low-speed vertical reversals, and half-tick rounding slips in host-saved replays.
 2. **Faster single-car physics steppers and control fits.** Instead of calling Bullet for every candidate rollout, single-car searches use bit-exact pure-Rust steppers for free air, flat surfaces, and full soccar triangle meshes, plus a compact boost-pad tracker. Candidate screening and gradient probes use an unquantized fast stepper, and every accepted control change is verified with exact RocketSim ticks.
-3. **Interval and contact refinement.** After the initial 120 Hz pass, up to three refinement rounds adjust car update ticks within legal network-frame windows, slide button press and release edges, and tune ground and air controls. Multi-car and ball contacts are refined inside reduced active-car arenas.
-4. **Multi-interval trajectory refinement.** A receding-horizon pass optimizes controls over 2-6 update windows (up to 60 ticks) for both isolated cars and interacting neighborhoods. It never alters server truth ticks or recorded body and boost packets.
+3. **Interval and contact refinement.** After simulation, up to three refinement rounds adjust car update ticks within legal network-frame windows, slide button press and release edges, and tune ground and air controls. Multi-car and ball contacts are refined inside reduced active-car arenas.
+4. **Multi-interval trajectory refinement.** For isolated cars, the solver works backward through each play. It adjusts only the controls before the next update and checks the result against up to six packets. Within that interval, it carries forward rounding errors so that small changes survive RocketSim’s 8-bit control quantization. The contact solver also checks nearby cars and the ball. The original packet values remain available in the `network` group.
 5. **Vendored RocketSim 0.4.0 (`crates/rocketsim`).** The fork includes a local path copy of `rocketsim 0.4.0` that keeps `Arena::step_tick()` bit-identical to upstream and writes `"0.4.0"` to Parquet headers. It adds snapshot save and restore for prefix caching, hardware FMA tick runners, broadphase fast skips, and an unquantized probe stepper for gradient search.
 
 <details>
@@ -222,7 +246,9 @@ Upstream `replicar` fits controls mainly across single packet gaps. Small errors
 
 ## Speed and refinement toggles
 
-Post-conversion refinement runs only for full 120 Hz output (`RowRate::Ticks(1)`). On Windows at `--jobs 8` pinned to 8 physical P-cores, mean per-replay CPU time on `debc705` is `13.9 s` on the 60-replay SSL holdout set (down from `21.0 s` on `cf964bc`, `1.51x` faster) and `6.0 s` on the 26-replay mixed holdout set (down from `9.8 s`, `1.63x` faster). On `localheld` in paired simultaneous 3-vs-3 P-core runs, conversion is `1.57x` faster (`B/A = 0.638`).
+Refinement runs only for full 120 Hz output (`RowRate::Ticks(1)`). For one replay the converter can refine completed plays while simulation continues, using up to six threads in total. Work is divided only during long stoppages. The speedup depends on how many plays the match contains and how long they last. Folder conversions use `--jobs` to parallelize across files and keep each file on one worker. Both paths use the same play boundaries and restore rows in replay order.
+
+On Windows at `--jobs 8` pinned to 8 physical P-cores, mean per-replay CPU time on `debc705` is `13.9 s` on the 60-replay SSL holdout set (down from `21.0 s` on `cf964bc`, `1.51x` faster) and `6.0 s` on the 26-replay mixed holdout set (down from `9.8 s`, `1.63x` faster). On `localheld` in paired simultaneous 3-vs-3 P-core runs, conversion is `1.57x` faster (`B/A = 0.638`).
 
 To trade accuracy for faster conversion without rebuilding, set any of these environment variables:
 

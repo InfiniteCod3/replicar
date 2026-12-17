@@ -591,9 +591,22 @@ pub fn simulate(
     network: &NetworkReplay,
     ticks: Option<&UpdateTicks>,
     inference: &mut dyn Inference,
-    _meshes: &Meshes,
+    meshes: &Meshes,
     options: SimulationOptions,
     mut on_frame: impl FnMut(SimulatedFrame),
+) -> Result<Simulation, Error> {
+    simulate_with_roster(network, ticks, inference, meshes, options, |frame, _, _| {
+        on_frame(frame)
+    })
+}
+
+pub(crate) fn simulate_with_roster(
+    network: &NetworkReplay,
+    ticks: Option<&UpdateTicks>,
+    inference: &mut dyn Inference,
+    _meshes: &Meshes,
+    options: SimulationOptions,
+    mut on_frame: impl FnMut(SimulatedFrame, &[SimPlayer], &SimDiagnostics),
 ) -> Result<Simulation, Error> {
     bail_if!(network.header.game_type != "TAGame.Replay_Soccar_TA" => Err(Error::UnsupportedMode(network.header.game_type.clone())));
     let mut config = ArenaConfig::new(GameMode::Soccar);
@@ -649,7 +662,7 @@ pub fn simulate(
         ball_initialized: false,
     };
     for frame in &network.frames {
-        on_frame(sim.frame(frame)?);
+        on_frame(sim.frame(frame)?, &sim.players.players, &sim.diag);
     }
     Ok(Simulation {
         players: sim.players.players,
@@ -2208,7 +2221,15 @@ impl<'a> Simulator<'a, '_> {
     fn update_ball(&mut self, ctx: &mut FrameContext, body: &crate::decode::NetworkBody) {
         let mut ball = *self.arena.get_ball_state();
         when!(ctx.simulated && self.ball_initialized => ctx.predictions.push(Prediction { car: None, phys: ball.phys, is_on_ground: None }));
-        let mut applied = u::apply_update(&mut ball.phys, body, ctx.index, !self.ball_initialized);
+        let new = !self.ball_initialized;
+        let mut applied = u::apply_update(&mut ball.phys, body, ctx.index, new);
+        if body
+            .linear_velocity
+            .as_ref()
+            .is_some_and(|v| new || v.frame == ctx.index)
+        {
+            ball.phys.vel = u::packet_ball_velocity(ball.phys.vel);
+        }
         if_let!(Some(chg) = u::zero_sleep(&mut ball.phys, body, ctx.index) => {
             applied |= chg;
             ctx.sleeping_velocity_zeroed.push(None);

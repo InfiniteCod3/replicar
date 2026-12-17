@@ -135,7 +135,9 @@ pub fn convert_jobs(
     std::thread::scope(|s| {
         for _ in 0..threads.max(1) {
             s.spawn(|| {
-                let conv = Converter::new(meshes, config.clone()).with_rows(options.rows);
+                let conv = Converter::new(meshes, config.clone())
+                    .with_rows(options.rows)
+                    .serial();
                 while let Some(i) =
                     Some(next.fetch_add(1, Ordering::Relaxed)).filter(|&i| i < jobs.len())
                 {

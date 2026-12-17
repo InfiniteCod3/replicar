@@ -1,5 +1,7 @@
 //! The whole conversion: decode, update ticks, contact alignment, simulation, annotation, and rows.
 
+mod plays;
+
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
@@ -34,7 +36,7 @@ use crate::refine::{
 };
 use crate::resimulate::{from_group, to_group};
 use crate::simulate::{
-    HoldSource, SimPlayer, SimulatedFrame, Simulation, SimulationOptions, TickRecord, simulate,
+    HoldSource, SimPlayer, SimulatedFrame, Simulation, SimulationOptions, TickRecord,
 };
 use crate::update_ticks::{UpdateTicks, Withheld};
 use crate::{Error, Meshes};
@@ -125,6 +127,7 @@ pub struct Converter<'m> {
     meshes: &'m Meshes,
     config: Config,
     rows: RowRate,
+    workers: usize,
 }
 
 impl<'m> Converter<'m> {
@@ -134,12 +137,21 @@ impl<'m> Converter<'m> {
             meshes,
             config,
             rows: RowRate::Ticks(1),
+            workers: std::thread::available_parallelism()
+                .map_or(1, usize::from)
+                .min(6),
         }
     }
 
     #[must_use]
     pub fn with_rows(mut self, rows: RowRate) -> Self {
         self.rows = rows;
+        self
+    }
+
+    // Folder conversion already parallelizes across files with a fixed job limit.
+    pub(crate) fn serial(mut self) -> Self {
+        self.workers = 1;
         self
     }
 
@@ -194,15 +206,7 @@ impl<'m> Converter<'m> {
         }
         let mut fitted = FittedInference::new(&net, ticks.as_ref(), cfg.inference, wh);
         let mut rec = Recorder::new(&mut fitted);
-        let mut conv = run(
-            &net,
-            ticks.as_ref(),
-            &mut rec,
-            self.meshes,
-            cfg,
-            self.rows,
-            on_frame,
-        )?;
+        let mut conv = run(&net, ticks.as_ref(), &mut rec, self, cfg, on_frame)?;
         conv.resimulation = to_group(ticks.as_ref(), &rec.into_recording());
         conv.header.diagnostics = serde_json::json!({
             "decode": net.diagnostics,
@@ -265,9 +269,8 @@ impl<'m> Converter<'m> {
             &net,
             ticks.as_ref(),
             &mut RecordedInference::new(&rec),
-            self.meshes,
+            self,
             &cfg,
-            self.rows,
             |_| {},
         )?;
         bail!(
@@ -281,11 +284,57 @@ impl<'m> Converter<'m> {
     }
 }
 
-fn refine_frames(fr: &mut [Frame], players: &[SimPlayer]) {
-    let env = |k| std::env::var_os(k).is_some();
-    if env("REPLICAR_NO_REFINE") {
-        return;
+#[derive(Default)]
+struct Refinement {
+    updates: Refined,
+    presses: Presses,
+    changes: Changes,
+    contact: crate::contact_refine::ContactRefined,
+    trajectory: crate::traj_refine::TrajRefined,
+}
+
+impl Refinement {
+    fn include(&mut self, part: Self) {
+        macro_rules! add {
+            ($group:ident, $($field:ident),+) => {
+                $(self.$group.$field += part.$group.$field;)+
+            };
+        }
+        add!(updates, updates, movable, searched, moved);
+        add!(presses, presses, moved, crowded, unlike);
+        add!(changes, searched, moved);
+        add!(
+            contact,
+            updates_moved,
+            presses_moved,
+            changes_moved,
+            analog_fitted
+        );
+        add!(
+            trajectory,
+            switches_moved,
+            windows_checked,
+            windows_optimized,
+            intervals_edited,
+            internals_propagated,
+            scene_checked,
+            scene_switches,
+            scene_edited
+        );
     }
+
+    fn log(&self) {
+        if std::env::var_os("REPLICAR_REFINE_LOG").is_some() {
+            eprintln!(
+                "REFINE {:?} {:?} {:?} {:?} {:?}",
+                self.updates, self.presses, self.changes, self.contact, self.trajectory
+            );
+        }
+    }
+}
+
+fn refine_frames(fr: &mut [Frame], players: &[SimPlayer]) -> Refinement {
+    let env = |k| std::env::var_os(k).is_some();
     let hb: Vec<_> = players.iter().map(|p| p.hitbox).collect();
     let with_p = !env("REPLICAR_NO_PRESSES");
     let (mut sp, mut su, mut sc) = (Seen::new(), Seen::new(), Seen::new());
@@ -338,8 +387,12 @@ fn refine_frames(fr: &mut [Frame], players: &[SimPlayer]) {
     } else {
         Default::default()
     };
-    if env("REPLICAR_REFINE_LOG") {
-        eprintln!("REFINE {refd:?} {prs:?} {chg:?} {cr:?} {tr:?}");
+    Refinement {
+        updates: refd,
+        presses: prs,
+        changes: chg,
+        contact: cr,
+        trajectory: tr,
     }
 }
 
@@ -347,30 +400,22 @@ fn run(
     network: &Arc<NetworkReplay>,
     ticks: Option<&UpdateTicks>,
     inference: &mut dyn Inference,
-    meshes: &Meshes,
+    converter: &Converter<'_>,
     config: &Config,
-    rate: RowRate,
-    mut on_frame: impl FnMut(&SimulatedFrame),
+    on_frame: impl FnMut(&SimulatedFrame),
 ) -> Result<Conversion, Error> {
     let wh = Withheld(config.simulation.withheld.as_deref());
+    let rate = converter.rows;
     let mut rows = Rows::new(network, ticks, wh, rate);
-    let sim = simulate(
-        network,
+    let sim = plays::simulate(
+        converter,
+        &mut rows,
         ticks,
         inference,
-        meshes,
         config.simulation.clone(),
-        |f| {
-            on_frame(&f);
-            rows.push(&f);
-        },
+        on_frame,
     )?;
     let mut fr = rows.frames;
-    crate::holds::apply(&mut fr, &rows.jump_ticks);
-    crate::resets::backdate(&mut fr, sim.diagnostics.flip_resets_observed > 0);
-    if matches!(rate, RowRate::Ticks(1)) {
-        refine_frames(&mut fr, &sim.players);
-    }
     fill_pings(network, &sim, &mut fr);
     fill_stats(network, &sim, &mut fr);
     let mut hdr = header(network, &sim, rows.last_state.as_ref(), &rows.segments);

@@ -39,7 +39,10 @@ const MOVES: usize = (2 * REACH + 1) as usize;
 const RIGID_BRIDGE_PAD: usize = 2;
 const RIGID_CLEAN_ERR: f32 = 0.25;
 const ADAPTIVE_REACH: i64 = 2;
-const ADAPTIVE_REACH_ERR: f32 = 1.5;
+// A two-tick search covers ordinary timing jitter. Retain the wider
+// search for large discontinuities. A move that reaches the limit is
+// revisited on the next pass even when its neighbours have not changed.
+const ADAPTIVE_REACH_ERR: f32 = 40.0;
 const FAR_BALL: f32 = 0.0;
 const FAR_CAR: f32 = 180.0;
 const LONGEST: usize = 40;

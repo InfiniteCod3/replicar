@@ -124,6 +124,20 @@ pub(super) fn apply_update(st: &mut PhysState, b: &NetworkBody, f: FrameIndex, n
     applied
 }
 
+/// Boxcars decodes integer hundredths with a division. A subsequent unit
+/// conversion can put the result just below its original grid point. Start
+/// inside the transmitted bin so RocketSim's truncation preserves it, then
+/// use RocketSim's own signed tick-start offset. Leave off-grid components
+/// supplied by callers of `convert_network` alone.
+pub(super) fn packet_ball_velocity(vel: Vec3A) -> Vec3A {
+    use rocketsim::consts::{ball::MAX_SPEED, quantize::VEL_SCALE};
+
+    let hundredths = (vel * VEL_SCALE).round();
+    let on_grid = (hundredths / VEL_SCALE).cmpeq(vel) & vel.abs().cmplt(Vec3A::splat(MAX_SPEED));
+    let inside = vel + Vec3A::splat(0.5 / VEL_SCALE).copysign(vel);
+    Vec3A::select(on_grid, rocketsim::fast_support::velocity_uu(inside), vel)
+}
+
 pub(super) fn zero_sleep(st: &mut PhysState, b: &NetworkBody, f: FrameIndex) -> Option<bool> {
     bail_if!(fresh(&b.sleeping, f) != Some(&true) => None);
     let mut changed = false;
@@ -205,6 +219,36 @@ pub(super) fn limit_velocities(arena: &mut Arena, car_count: usize) {
 mod tests {
     use super::*;
     use crate::testkit::sent;
+
+    #[test]
+    fn packet_ball_velocity_preserves_signed_hundredths_at_tick_start() {
+        use rocketsim::consts::{BT_TO_UU, UU_TO_BT};
+        use rocketsim::fast_support::velocity_uu;
+
+        // The Bullet unit conversion and truncation used to drop a cent on
+        // some components. Check both signs, including the top of the range.
+        for raw in [1, 29, 57, 113, 51_202, 100_001, 123_456, 423_471, 599_999] {
+            let v = raw as f32 / 100.0;
+            let packet = Vec3A::new(v, -v, 0.0);
+            let corrected = packet_ball_velocity(packet);
+            let tick = velocity_uu(corrected * UU_TO_BT * BT_TO_UU);
+            assert_eq!(
+                (tick * 100.0).trunc(),
+                Vec3A::new(raw as f32, -(raw as f32), 0.0)
+            );
+            assert_eq!(packet_ball_velocity(corrected), corrected);
+        }
+    }
+
+    #[test]
+    fn packet_ball_velocity_only_corrects_in_range_packet_components() {
+        let vel = Vec3A::new(123.456, -6000.0, 42.0);
+        let corrected = packet_ball_velocity(vel);
+        assert_eq!(corrected.x, vel.x);
+        assert_eq!(corrected.y, vel.y);
+        assert_eq!(corrected.z, rocketsim::fast_support::velocity_uu(vel).z);
+        assert_eq!(packet_ball_velocity(Vec3A::ZERO), Vec3A::ZERO);
+    }
 
     #[test]
     fn only_values_of_this_frame_are_applied() {

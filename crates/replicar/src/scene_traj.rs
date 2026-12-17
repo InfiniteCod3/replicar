@@ -22,7 +22,7 @@ use crate::traj_refine::{
     MAX_INTERVAL_TICKS, MAX_TICK_STEP, MAX_UPDATE_STEP, MIN_ERR_GAIN, MIN_LOSS_GAIN, MIN_REL_GAIN,
     PARETO_BOOST_STRICT, Param, SKIP_ANG_RADS, SKIP_POS_UU, SKIP_ROT_RAD, SKIP_VEL_TAIL_UUS,
     THREE_ITER_POS, THREE_ITER_ROT_RAD, TrajRefined, UPDATE_WEIGHTS, WindowTarget,
-    apply_params_into, ball_body_error, ball_untouched_ok, body_finite, build_params, car_at,
+    apply_params_into, ball_body_error, ball_untouched_ok, body_finite, build_params_into, car_at,
     car_flags, comp_errors, flags, flip_dir_ok, ground_seq_matches, ground_transitions,
     has_flip_reset, has_own_ball_contact, huber_scale, interval_moved, interval_same_ok,
     min_ball_dist, no_boost_pickup, orig_rows_transitions, pareto_end0_ok,
@@ -1132,16 +1132,10 @@ impl SceneWork {
     fn prep_stage2(
         &mut self,
         m: &WindowMeta,
-        wu: &[usize],
         bc: &[CarState],
     ) -> Option<(Vec<Param>, bool, usize, f32)> {
         let (l0, total, pj) = (m.l0, m.total, m.prev_ctrl.is_some_and(|c| c.jump));
-        let l1 = if wu.len() >= 2 { wu[1] - m.a } else { total };
-        let (eg, tb, bw) = (
-            m.base_end0.is_on_ground(),
-            m.rec_touch || m.allow_bump.is_some(),
-            m.ball_worthy,
-        );
+        let (tb, bw) = (m.rec_touch || m.allow_bump.is_some(), m.ball_worthy);
         let ([mp, mv, mr, ma], ft) = (m.errs, &self.full_tape[..total]);
         self.gnd_mask.clear();
         self.jump_edge_mask.clear();
@@ -1177,20 +1171,19 @@ impl SceneWork {
         } else {
             2 + usize::from(mp >= THREE_ITER_POS || mr >= THREE_ITER_ROT_RAD || bw)
         };
-        let (ps, int0) = build_params(
+        let mut ps = Vec::with_capacity(MAX_DIM);
+        build_params_into(
             l0,
-            l1,
-            total,
             ft,
             &self.gnd_mask,
             &self.jump_edge_mask,
-            eg,
             cs,
             want_rot,
             want_thr,
             high_err,
+            &mut ps,
         );
-        (int0 > 0 && !ps.is_empty()).then_some((ps, high_err, lm_iters, cs))
+        (!ps.is_empty()).then_some((ps, high_err, lm_iters, cs))
     }
 
     fn apply_cand(&mut self, ps: &[Param], u: &[f32; MAX_DIM]) {
@@ -1515,7 +1508,7 @@ impl LmRun<'_> {
                     &w.cur_rolled_p,
                     &w.cur_tape,
                     &w.probe_tape,
-                    pr.lo,
+                    0,
                     pr.hi,
                 ) {
                     break;
@@ -1523,20 +1516,8 @@ impl LmRun<'_> {
                 if mode == 0 {
                     mode = 2;
                     if j + 1 < dim {
-                        let lo = ps[j..]
-                            .iter()
-                            .map(|pm| pm.lo)
-                            .min()
-                            .unwrap_or(0)
-                            .min(m.total);
-                        let hi = ps[j..]
-                            .iter()
-                            .map(|pm| pm.hi)
-                            .max()
-                            .unwrap_or(0)
-                            .min(m.total);
                         self.arena
-                            .build_probe_cache(&w.snap, lo, hi, self.cfg.other_samples);
+                            .build_probe_cache(&w.snap, 0, m.l0, self.cfg.other_samples);
                         let po = &self.arena.probe_cache.out;
                         if po.ball.len() >= m.l0
                             && po.other_end0.len() == self.arena.players
@@ -2017,8 +1998,7 @@ impl SceneState {
     ) -> Option<BallState> {
         self.ev.fill_targets(frames, m, win_updates, false);
         let (params, high_err, lm_iters, cancel_sign) =
-            self.w
-                .prep_stage2(m, win_updates, &self.ev.base_roll.cars)?;
+            self.w.prep_stage2(m, &self.ev.base_roll.cars)?;
         let base_err = self
             .ev
             .eval_cont(m, &self.ev.base_roll, &mut self.w.res_buf)?;
